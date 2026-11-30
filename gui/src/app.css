@@ -695,3 +695,40 @@ details summary {
 details[open] summary {
 	margin-bottom: 6px;
 }
+
+/* WD-3 web dashboard */
+.poll-hold {
+	font-size: 10.5px;
+	color: var(--warn);
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	padding: 1px 8px;
+	white-space: nowrap;
+}
+
+.web-tag {
+	color: var(--accent);
+}
+
+.lock-card {
+	max-width: 460px;
+	width: 100%;
+	margin: 6vh auto 0;
+	gap: 10px;
+}
+
+.lock-row {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.lock-row button {
+	align-self: flex-start;
+}
+
+.reg-key {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}

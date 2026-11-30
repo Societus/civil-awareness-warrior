@@ -2,6 +2,8 @@
 	import { invoke } from '@tauri-apps/api/core';
 	import { listen } from '@tauri-apps/api/event';
 	import SettingsDialog from '#lib/SettingsDialog.svelte';
+	import LockScreen from '#lib/LockScreen.svelte';
+	import { detectMode, captureBootstrapToken, clearSession, getTokens, setSession, api, apiData } from '#lib/transport.js';
 	import {
 		makeDemoStatus,
 		makeDemoCommunity,
@@ -11,7 +13,13 @@
 		demoPauseContributor
 	} from '#lib/demo.js';
 
-	const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+	// Three transports share this SPA (WD-3): the Tauri webview (invoke),
+	// the web dashboard (fetch /api/* with the dashboard token), and the
+	// browser demo preview (synthetic data, untouched). Detection lives in
+	// the transport shim.
+	const MODE = detectMode();
+	const inTauri = MODE === 'tauri';
+	const isWeb = MODE === 'web';
 	const demoStartedAtMs = Date.now();
 
 	/** @type {any} */
@@ -23,6 +31,16 @@
 	let error = $state('');
 	let note = $state('');
 	let busy = $state(false);
+	/** Web session state: 'connecting' | 'unlocked' | 'locked' | 'badtoken'. */
+	let webState = $state('connecting');
+	/** Auth-method flags for the lock screen (POST /api/auth/options). @type {any} */
+	let lockFlags = $state(null);
+	let webHasSession = $state(false);
+	/** Focus-gate: the status poll holds while the doc is hidden/unfocused. */
+	let pollGated = $state(false);
+	/** Web run/pause: pending label on the button + inline result line. */
+	let runPending = $state('');
+	let runResult = $state(/** @type {{ ok: boolean, text: string } | null} */ (null));
 	// ?settings in the URL opens the dialog on load — a dev affordance that
 	// lets headless-browser verification reach the dialog without clicking.
 	const openSettingsParam =
@@ -60,7 +78,8 @@
 
 	/**
 	 * Pull the lib's stats handle via get_status (2 s tick, async invoke —
-	 * the UI thread never blocks). Outside Tauri the synthetic demo status
+	 * the UI thread never blocks). On the web transport the same three
+	 * payloads arrive over /api/*; outside both, the synthetic demo status
 	 * takes the same code path so the dashboard + settings are previewable
 	 * in a browser.
 	 *
@@ -72,6 +91,7 @@
 	 * the writes, but the demo branch has none.)
 	 */
 	async function refresh() {
+		if (isWeb && webState !== 'unlocked') return; // locked/connecting: zero requests
 		try {
 			/** @type {any} */
 			let st;
@@ -83,6 +103,10 @@
 				st = await invoke('get_status');
 				vw = await invoke('get_settings_view');
 				cm = await invoke('community_stats');
+			} else if (isWeb) {
+				st = await apiData('/api/status');
+				vw = await apiData('/api/settings-view');
+				cm = await apiData('/api/community-stats');
 			} else {
 				const t = Math.max(1, Math.floor((Date.now() - demoStartedAtMs) / 1000));
 				st = makeDemoStatus(t);
@@ -94,13 +118,102 @@
 			community = cm;
 			trackLeases(st);
 		} catch (e) {
+			if (isWeb && /** @type {any} */ (e)?.status === 401) {
+				// Session expired or revoked mid-poll: re-classify the stored
+				// tokens (drops the dead session; lands on the lock screen when
+				// auth is configured) instead of flashing an error banner.
+				status = null;
+				view = null;
+				community = null;
+				await probeWeb();
+				return;
+			}
 			error = errText(e);
 		}
 	}
 
+	/**
+	 * Focus-gated polling: the 2 s tick fires ONLY while the document is
+	 * visible AND focused — zero requests when minimized or on another tab
+	 * (the operator's explicit efficiency requirement). Regaining focus
+	 * refreshes immediately instead of waiting out the interval. The
+	 * "paused (background)" pill keeps the state honest.
+	 */
+	function pollAllowed() {
+		return document.visibilityState === 'visible' && document.hasFocus();
+	}
+
+	$effect(() => {
+		const update = () => {
+			const allowed = pollAllowed();
+			pollGated = !allowed;
+			if (allowed) refresh();
+		};
+		document.addEventListener('visibilitychange', update);
+		window.addEventListener('focus', update);
+		window.addEventListener('blur', update);
+		return () => {
+			document.removeEventListener('visibilitychange', update);
+			window.removeEventListener('focus', update);
+			window.removeEventListener('blur', update);
+		};
+	});
+
+	/**
+	 * Web session probe: classify what we hold against the daemon. A
+	 * session token that reads /api/status → unlocked; a dead session is
+	 * dropped and the bootstrap re-classified (200 = no auth configured —
+	 * WD-1 back-compat —, 401 = configured → lock screen with the method
+	 * flags from /api/auth/options). Anything else → badtoken hint; there
+	 * is no demo fallback in web mode — synthetic data would lie.
+	 */
+	async function probeWeb() {
+		webState = 'connecting';
+		const { session } = getTokens();
+		try {
+			await apiData('/api/status');
+			webState = 'unlocked';
+			webHasSession = Boolean(session);
+			error = '';
+			await refresh();
+			return;
+		} catch (e) {
+			if (/** @type {any} */ (e)?.status !== 401) {
+				webState = 'badtoken';
+				error = errText(e);
+				return;
+			}
+		}
+		if (session) {
+			clearSession();
+			webHasSession = false;
+			await probeWeb();
+			return;
+		}
+		const opt = await api('/api/auth/options', { method: 'POST', body: {} });
+		if (opt.ok && opt.data && (opt.data.password_enabled || opt.data.webauthn_enabled)) {
+			lockFlags = opt.data;
+			webState = 'locked';
+		} else {
+			webState = 'badtoken';
+			error = opt.ok
+				? 'dashboard token refused — reopen the URL from the tray (Web dashboard — copy URL)'
+				: 'dashboard token invalid — reopen the URL from the tray (Web dashboard — copy URL)';
+		}
+	}
+
+	$effect(() => {
+		if (!isWeb) return;
+		captureBootstrapToken();
+		probeWeb();
+	});
+
 	$effect(() => {
 		refresh();
-		const poll = setInterval(refresh, 2000); // 1–2 s stats tick
+		const poll = setInterval(() => {
+			if (pollAllowed()) refresh();
+			else pollGated = true;
+		}, 2000); // 1–2 s stats tick, focus-gated
 		const clock = setInterval(() => (now = Date.now()), 1000); // lease timers
 		return () => {
 			clearInterval(poll);
@@ -169,6 +282,67 @@
 		}
 	}
 
+	/**
+	 * Web Start/Pause: the ONE operational write the dashboard exposes —
+	 * POST /api/run-pause, the same wire the tray menu drives. In-flight
+	 * state shows ON the button (pendingLabel swap); the outcome renders
+	 * inline next to the controls, where the eyes are.
+	 */
+	async function webRunAction() {
+		if (runPending) return;
+		const toPause = phase === 'running';
+		runPending = toPause ? 'Pausing…' : 'Starting…';
+		runResult = null;
+		error = '';
+		try {
+			const r = await apiData('/api/run-pause', {
+				method: 'POST',
+				body: { action: toPause ? 'pause' : 'start' }
+			});
+			runResult = {
+				ok: true,
+				text: `${r?.action ?? (toPause ? 'pause' : 'start')} accepted — daemon is ${r?.phase ?? 'settling'}`
+			};
+		} catch (e) {
+			runResult = { ok: false, text: errText(e) };
+		} finally {
+			runPending = '';
+			await refresh();
+		}
+	}
+
+	/** Explicit Lock: revoke the session server-side, clear it locally. */
+	async function lockNow() {
+		error = '';
+		note = '';
+		try {
+			await api('/api/auth/lock', { method: 'POST', body: {} });
+		} catch {
+			/* network error — the local session clears regardless */
+		}
+		clearSession();
+		webHasSession = false;
+		status = null;
+		view = null;
+		community = null;
+		leaseStarts.clear();
+		runResult = null;
+		settingsOpen = false;
+		await probeWeb();
+	}
+
+	/** LockScreen callback: the unlock ceremony minted a session token. */
+	/** @param {string} token @param {number | null | undefined} expiresAt */
+	async function onWebUnlocked(token, expiresAt) {
+		setSession(token, expiresAt);
+		webHasSession = true;
+		webState = 'unlocked';
+		error = '';
+		note = '';
+		runResult = null;
+		await refresh();
+	}
+
 	const phase = $derived(status?.phase ?? 'idle');
 	/** @type {any[]} */
 	const slots = $derived(status?.slots ?? []);
@@ -215,13 +389,17 @@
 	function primaryAction() {
 		if (phase === 'running' || phase === 'paused' || phase === 'error') {
 			const isRun = phase === 'running';
-			if (inTauri) {
+			if (isWeb) {
+				webRunAction();
+			} else if (inTauri) {
 				call(isRun ? 'pause_contributor' : 'start_contributor');
 			} else {
 				demoRunAction(isRun ? demoPauseContributor : demoStartContributor);
 			}
 		} else if (phase === 'starting') {
 			error = 'Startup already in progress.';
+		} else if (isWeb) {
+			webRunAction();
 		} else if (inTauri) {
 			call('start_contributor');
 		} else {
@@ -231,6 +409,7 @@
 
 	/** @returns {string} */
 	function primaryLabel() {
+		if (runPending) return runPending;
 		return phase === 'running'
 			? 'Pause'
 			: phase === 'stopping'
@@ -244,6 +423,7 @@
 
 	/** @param {Event & { currentTarget: HTMLInputElement }} e */
 	async function toggleDryRun(e) {
+		if (isWeb) return; // settings writes are Tauri-only; the web row renders read-only
 		error = '';
 		try {
 			const input = { dry_run: e.currentTarget.checked };
@@ -338,23 +518,36 @@
 			<h1>Civil Awareness Warrior</h1>
 		</div>
 		<span class="conn">
+			{#if pollGated}
+				<span class="poll-hold" role="status">paused (background)</span>
+			{/if}
 			<span class="pill {coordinatorPill}" role="status">
 				{status?.coordinator_ok === true ? 'online' : status?.coordinator_ok === false ? 'down' : 'checking…'}
 			</span>
 			<span class="conn-when">
 				{status?.last_health_ok_ms ? `last poll ${fmtClock(status.last_health_ok_ms)}` : 'contacting coordinator'}
 			</span>
-			<button class="icon-btn" aria-label="Open settings" title="Settings" onclick={() => (settingsOpen = true)}>
-				<span aria-hidden="true">⚙</span>
-			</button>
+			{#if isWeb && webHasSession}
+				<button class="icon-btn" aria-label="Lock the dashboard" title="Lock" onclick={lockNow}>
+					<span aria-hidden="true">🔒</span>
+				</button>
+			{/if}
+			{#if !(isWeb && webState === 'locked')}
+				<button class="icon-btn" aria-label="Open settings" title="Settings" onclick={() => (settingsOpen = true)}>
+					<span aria-hidden="true">⚙</span>
+				</button>
+			{/if}
 		</span>
 	</header>
 
-	{#if error || status?.error}
-		<div class="banner" role="alert">{error || status.error}</div>
-	{:else if note}
-		<div class="note" role="status">{note}</div>
-	{/if}
+	{#if isWeb && webState === 'locked'}
+		<LockScreen flags={lockFlags} onUnlocked={onWebUnlocked} />
+	{:else}
+		{#if error || status?.error}
+			<div class="banner" role="alert">{error || status.error}</div>
+		{:else if note}
+			<div class="note" role="status">{note}</div>
+		{/if}
 
 	<section class="card" aria-label="Current activity">
 		<h2>Activity</h2>
@@ -426,24 +619,38 @@
 		<button class="primary" onclick={primaryAction} disabled={busy || phase === 'starting' || phase === 'stopping'}>
 			{primaryLabel()}
 		</button>
-		<button class="danger" onclick={quit} disabled={busy}>Quit</button>
+		{#if !isWeb}
+			<button class="danger" onclick={quit} disabled={busy}>Quit</button>
+		{/if}
 	</div>
+	{#if runResult}
+		<p class="fine action-result {runResult.ok ? 'result-ok' : 'result-err'}" role="status">{runResult.text}</p>
+	{/if}
 
 	<div class="toggle-row">
-		<label for="dryrun">Dry run (no results submitted)</label>
-		<input id="dryrun" type="checkbox" checked={status?.dry_run ?? true} onchange={toggleDryRun} />
+		{#if isWeb}
+			<span class="fine">
+				Dry run: {status?.dry_run === false ? 'off — this is a live run' : 'on — staged locally, nothing submitted'} · change it in the desktop app
+			</span>
+		{:else}
+			<label for="dryrun">Dry run (no results submitted)</label>
+			<input id="dryrun" type="checkbox" checked={status?.dry_run ?? true} onchange={toggleDryRun} />
+		{/if}
 	</div>
 
 	<footer>
 		<span>app v{status?.gui_version ?? '0.1.0'} · lib v{status?.client_version ?? '—'}</span>
 		{#if inTauri}
 			<span>closing minimizes to tray</span>
+		{:else if isWeb}
+			<span class="web-tag" role="status">Web dashboard · connected to local daemon</span>
 		{:else}
 			<span class="demo-tag" role="status">demo mode — synthetic data (run npm run tauri dev for live values)</span>
 		{/if}
 	</footer>
+	{/if}
 </main>
 
 {#if settingsOpen}
-	<SettingsDialog {view} {status} onClose={() => (settingsOpen = false)} onChanged={refresh} />
+	<SettingsDialog mode={MODE} {view} {status} onClose={() => (settingsOpen = false)} onChanged={refresh} />
 {/if}
