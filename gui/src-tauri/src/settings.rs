@@ -370,6 +370,28 @@ pub struct GuiSettings {
     /// shipped keep autostart off.
     #[serde(default)]
     pub autostart: bool,
+    /// Web dashboard listener (WD-1): serve the SPA + read routes + ONE
+    /// operational write (run/pause) from the same binary on 127.0.0.1.
+    /// Default OFF — a stock install has no listening socket at all.
+    /// serde(default): pre-WD-1 settings.json files load with it off.
+    #[serde(default)]
+    pub web_dashboard_enabled: bool,
+    /// Dashboard listener port. Applies at NEXT LAUNCH (v1: the listener is
+    /// provisioned once at startup; changing the port here never rebinds a
+    /// running one). serde(default) for pre-WD-1 files.
+    #[serde(default = "default_web_dashboard_port")]
+    pub web_dashboard_port: u16,
+    /// The public hostname the operator serves the dashboard through
+    /// (e.g. the machine's ts.net name when access goes through
+    /// `tailscale serve`). Used ONLY for the Host/Origin allow-list and the
+    /// tray-copied URL — never for the bind address, which is hard-coded to
+    /// 127.0.0.1. Empty = loopback-only access. Applies at next launch.
+    #[serde(default)]
+    pub web_dashboard_host: String,
+}
+
+pub fn default_web_dashboard_port() -> u16 {
+    8420
 }
 
 impl GuiSettings {
@@ -441,6 +463,12 @@ impl GuiSettings {
             // a per-user OS login entry is a human action (the Settings
             // checkbox), same doctrine as Auto model mode being UI-only.
             autostart: false,
+            // Web dashboard (WD-1) is likewise not env-seedable: opening a
+            // listener on a volunteer's machine is a deliberate opt-in.
+            // Port/host changes take effect at the next app launch.
+            web_dashboard_enabled: false,
+            web_dashboard_port: default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         s.normalize_local_model();
         s
@@ -856,10 +884,18 @@ mod tests {
             // true on purpose: the roundtrip must prove the intent survives
             // write → load, not just the off default.
             autostart: true,
+            // WD-1: the dashboard config round-trips too (enabled ON here —
+            // the off default is covered by the legacy-file tests).
+            web_dashboard_enabled: true,
+            web_dashboard_port: 8421,
+            web_dashboard_host: "box.example.test".to_string(),
         };
         write(&dir, &s).expect("write settings");
         let loaded = load_or_create(&dir).expect("load");
         assert_eq!(loaded, s);
+        assert!(loaded.web_dashboard_enabled);
+        assert_eq!(loaded.web_dashboard_port, 8421);
+        assert_eq!(loaded.web_dashboard_host, "box.example.test");
         // The run-loop-facing mapping survives the roundtrip too.
         assert_eq!(
             loaded.capabilities.enabled_list(),
@@ -927,6 +963,12 @@ mod tests {
         assert_eq!(s.local_model.mode, LlmMode::None, "legacy files never enable a model");
         assert_eq!(s.local_model.ctx_tokens, default_ctx_tokens());
         assert!(!s.schedule.enabled, "legacy files stay 'always active'");
+        // WD-1: legacy files (and fresh installs) get the dashboard OFF on
+        // the default loopback port with no public host — a stock upgrade
+        // never opens a socket the old build didn't have.
+        assert!(!s.web_dashboard_enabled);
+        assert_eq!(s.web_dashboard_port, default_web_dashboard_port());
+        assert_eq!(s.web_dashboard_host, "");
         assert!(s.validate().is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1005,6 +1047,9 @@ mod tests {
             local_model: LocalModelCfg::default(),
 
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         assert!(base.clone().validate().is_ok());
 
@@ -1115,6 +1160,9 @@ mod tests {
             local_model: LocalModelCfg::default(),
 
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
 
         // Custom mode without an endpoint is refused.
@@ -1401,6 +1449,9 @@ mod tests {
             local_model: LocalModelCfg::default(),
 
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
 
         // Chain end: nothing stored, nothing in the env → the compile-time
@@ -1463,6 +1514,9 @@ mod tests {
             local_model: LocalModelCfg::default(),
 
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         let with_url = |url: &str| GuiSettings {
             coordinator_url: url.to_string(),

@@ -21,7 +21,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync", "time"] }
+# `net` for the web dashboard listener (WD-1): tokio::net::TcpListener is the
+# ONLY bind surface the dashboard gets (see web_dashboard::bind_loopback — the
+# host half is a hard-coded const, not a setting).
+tokio = { version = "1", features = ["sync", "time", "net"] }
 # Local Model sidecar (t_3067589d): url/sha2/futures-util already compile in
 # this tree via reqwest + the client lib; libc via tauri's deps. Direct deps
 # so the sidecar code can import them (same zero-cost precedent as chrono).
@@ -35,12 +38,28 @@ libc = "0.2"
 # huggingface.co only. (Tauri 2 core has no link-opening command.)
 tauri-plugin-opener = "2"
 tauri-plugin-autostart = "2"
+# Tray "Copy Web Dashboard URL" (WD-1): Tauri 2 core has no clipboard either;
+# this official plugin's Rust-side API writes the URL without any webview
+# permission (no capability entry — the clipboard is only ever touched from
+# Rust menu-event code).
+tauri-plugin-clipboard-manager = "2"
 # llama-server binary auto-acquisition (t_5f4b0943): archive extraction
 # only. tar+flate2 unpack the linux/macOS release tarballs, zip unpacks the
 # Windows zips. No system `tar`/`unzip` shell-outs (Windows bundles vary).
 tar = "0.4"
 flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Web dashboard listener (WD-1). Pinned to the 0.8 line: axum's API moves
+# across minors (0.7 → 0.8 changed middleware/serve signatures), and a
+# listener that guards a volunteer's machine should not drift under a
+# semver-compatible-feeling `cargo update`. Pure Rust — the Windows
+# cross-target check runs as new-dep insurance.
+axum = "0.8"
+# 32 random bytes per app session for the dashboard bootstrap token.
+# Already compiles in this tree (ring/reqwest dependency chain) — a direct
+# dep so this crate may call `fill` itself (same zero-cost precedent as
+# chrono).
+getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 # "Can I AI?" Windows probe half: DXGI DedicatedVideoMemory + GlobalMemoryStatusEx.

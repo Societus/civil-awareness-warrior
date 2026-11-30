@@ -232,15 +232,34 @@ impl AppState {
         }
     }
 
-    fn phase(&self) -> Phase {
+    /// Current phase. `pub(crate)`: the web dashboard module reads it for
+    /// its wire-capture test (production reads go through status_payload).
+    pub(crate) fn phase(&self) -> Phase {
         *guard(&self.phase)
+    }
+
+    /// Current pause reason (0 / PAUSE_USER / PAUSE_SCHEDULE). Test-only:
+    /// the web dashboard's wire-capture test asserts the HTTP pause records
+    /// the USER reason — the tray's wire. Production reads go through
+    /// status_payload's pause_reason mapping.
+    #[cfg(test)]
+    pub(crate) fn pause_reason_value(&self) -> u8 {
+        self.pause_reason.load(Ordering::Relaxed)
     }
 
     fn set_phase(&self, p: Phase) {
         *guard(&self.phase) = p;
     }
 
-    fn settings_snapshot(&self) -> GuiSettings {
+    /// The app data dir (settings.json / token file home). Shared with the
+    /// web dashboard module (WD-1) which writes `web_dashboard_token` here.
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Read-only settings copy. `pub(crate)`: the web dashboard module
+    /// (WD-1) reads the dashboard config through this at launch.
+    pub(crate) fn settings_snapshot(&self) -> GuiSettings {
         guard(&self.settings).clone()
     }
 
@@ -364,27 +383,14 @@ impl AppState {
 
     /// Rebuild the tray menu so Pause⇄Resume matches the live phase.
     /// TrayIcon has no menu getter in this tauri version (only set_menu),
-    /// so the flip rebuilds the four-item menu; the tray's event handler
-    /// keeps dispatching for the replaced menu. A no-op when `app` is None.
+    /// so the flip rebuilds the whole menu via `build_tray_menu` — the ONE
+    /// builder for the tray menu (main.rs's initial build uses it too), so
+    /// items can never drift between builds. A no-op when `app` is None.
     fn set_pause_label(&self) {
         let Some(app) = self.app.as_ref() else {
             return;
         };
-        let Some(tray) = app.tray_by_id(TRAY_ID) else {
-            return;
-        };
-        let running = matches!(self.phase(), Phase::Running | Phase::Starting);
-        let pause_label = if running { "Pause" } else { "Resume" };
-        let built = (|| -> tauri::Result<()> {
-            let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
-            let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-            let pause = MenuItem::with_id(app, "pause", pause_label, true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&show, &settings_item, &pause, &sep, &quit])?;
-            tray.set_menu(Some(menu))
-        })();
-        let _ = built;
+        refresh_tray_menu(app);
     }
 
     // -----------------------------------------------------------------------
@@ -957,22 +963,111 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn toggle_pause(app: &AppHandle) {
-    let st = app.state::<Arc<AppState>>();
-    match st.phase() {
-        Phase::Running => {
-            let _ = st.pause_user();
+/// The ONE pause/resume wire (WD-1): the tray Pause/Resume item and the web
+/// dashboard's POST /api/run-pause both land here, so there is structurally
+/// a single run loop and a single set of pause/resume code paths. `pause`
+/// is `pause_user` (the wire-verified stop path); `start` is the tray
+/// Resume arm — begin_run spawned, never awaited inline, because the
+/// sidecar health wait can take minutes and failures surface through phase
+/// + last_error which both UIs poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAction {
+    Start,
+    Pause,
+}
+
+impl RunAction {
+    pub fn parse(s: &str) -> Option<RunAction> {
+        match s.trim() {
+            "start" => Some(RunAction::Start),
+            "pause" => Some(RunAction::Pause),
+            _ => None,
         }
-        Phase::Starting | Phase::Stopping => {}
-        _ => {
-            // begin_run is async (the sidecar health wait can take minutes);
-            // the tray closure can't await — failures surface through phase +
-            // last_error, which the UI polls.
-            let st2: Arc<AppState> = st.inner().clone();
+    }
+}
+
+#[derive(Serialize)]
+pub struct RunPauseOut {
+    pub ok: bool,
+    pub action: &'static str,
+    /// Phase string as observed right after the action landed.
+    pub phase: &'static str,
+}
+
+pub fn web_run_pause(st: &Arc<AppState>, action: RunAction) -> Result<RunPauseOut, String> {
+    match action {
+        RunAction::Pause => match st.phase() {
+            Phase::Running => {
+                st.pause_user()?;
+                Ok(RunPauseOut { ok: true, action: "pause", phase: st.phase().as_str() })
+            }
+            Phase::Stopping => Err("already stopping — waiting for in-flight leases to settle".to_string()),
+            _ => Err("contributor loop is not running".to_string()),
+        },
+        RunAction::Start => {
+            match st.phase() {
+                Phase::Idle | Phase::Paused | Phase::Error => {}
+                Phase::Running => {
+                    return Err("contributor loop already active — use Pause".to_string())
+                }
+                Phase::Starting => return Err("startup already in progress".to_string()),
+                Phase::Stopping => {
+                    return Err("already stopping — waiting for in-flight leases to settle".to_string())
+                }
+            }
+            // Same spawn-shape as the tray Resume arm (failure feedback is
+            // phase + last_error, never a blocking HTTP round-trip).
+            let st2: Arc<AppState> = st.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = begin_run(&st2).await;
             });
+            Ok(RunPauseOut { ok: true, action: "start", phase: Phase::Starting.as_str() })
         }
+    }
+}
+
+pub fn toggle_pause(app: &AppHandle) {
+    let st = app.state::<Arc<AppState>>();
+    // Pause when running, resume otherwise — then let web_run_pause's own
+    // phase validation run (identical semantics to the old inline match).
+    let action = if st.phase() == Phase::Running {
+        RunAction::Pause
+    } else {
+        RunAction::Start
+    };
+    let _ = web_run_pause(st.inner(), action);
+}
+
+/// The tray menu built in ONE place — Show / Settings… / Web dashboard /
+/// Pause / Quit. main.rs builds the initial menu with this, and
+/// `set_pause_label` rebuilds with it on every phase flip, so items can
+/// never drift between builds. The Pause label follows the live phase; the
+/// dashboard item follows the listener state (`web_dashboard::tray_item`).
+pub fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let st = app.state::<Arc<AppState>>();
+    let pause_label = if matches!(st.phase(), Phase::Running | Phase::Starting) {
+        "Pause"
+    } else {
+        "Resume"
+    };
+    let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+    let (dash_label, dash_enabled) = crate::web_dashboard::tray_item(app);
+    let dash = MenuItem::with_id(app, "webdash", dash_label.as_str(), dash_enabled, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", pause_label, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    Menu::with_items(app, &[&show, &settings_item, &dash, &pause, &sep, &quit])
+}
+
+/// Re-apply the current menu to the tray (used when non-phase state the
+/// menu renders changes — the dashboard listener coming up, WD-1).
+pub fn refresh_tray_menu(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Ok(menu) = build_tray_menu(app) {
+        let _ = tray.set_menu(Some(menu));
     }
 }
 
@@ -1561,6 +1656,15 @@ pub struct SettingsView {
     /// only so the browser demo shows the same shape.
     pub bundled_models: Vec<BundledModelOut>,
     pub llm: LlmView,
+    /// WD-1: persisted web-dashboard config, mirrored read-only into the
+    /// view (snake_case like every other flat field — the webview JS and
+    /// the /api/settings-view HTTP payload see the identical shape).
+    pub web_dashboard_enabled: bool,
+    /// Applies at next launch (v1): the listener binds once at startup.
+    pub web_dashboard_port: u16,
+    /// Public hostname for the Host/Origin allow-list + tray URL; empty =
+    /// loopback-only. Never influences the bind address.
+    pub web_dashboard_host: String,
 }
 
 #[derive(Serialize)]
@@ -1734,7 +1838,11 @@ fn slot_out(i: usize, act: &SlotActivity, targets: &HashMap<String, String>) -> 
     }
 }
 
-fn settings_view(st: &AppState) -> SettingsView {
+/// The settings dialog payload — shared verbatim by the `get_settings_view`
+/// command and the web dashboard's GET /api/settings-view (WD-1), so the
+/// secret scrubbing (api_key presence-only, contract-key tail) has exactly
+/// one implementation.
+pub(crate) fn settings_view(st: &AppState) -> SettingsView {
     let s = st.settings_snapshot();
     // The dialog's key field is an "advanced" override on top of the pinned
     // binary key: `configured`/`tail` describe the STORED override (what
@@ -1763,6 +1871,14 @@ fn settings_view(st: &AppState) -> SettingsView {
         capabilities: s.capabilities.clone(),
         schedule: s.schedule.clone(),
         autostart: s.autostart,
+        // WD-1 mirror of the persisted dashboard config. Same wire contract
+        // as every other view field: flat snake_case keys, exactly what the
+        // webview JS reads (grep both sides — settings-util.js consumes the
+        // snake_case shapes). Read-only here; save_settings keeps whatever
+        // is persisted (the dialog's partial-merge never clobbers it).
+        web_dashboard_enabled: s.web_dashboard_enabled,
+        web_dashboard_port: s.web_dashboard_port,
+        web_dashboard_host: s.web_dashboard_host.clone(),
         staging_mode,
         public_key_configured: !stored_key.is_empty(),
         public_key_tail: if stored_key.len() >= 6 {
@@ -1795,7 +1911,13 @@ fn settings_view(st: &AppState) -> SettingsView {
 
 #[tauri::command]
 pub fn get_status(app: AppHandle) -> UiStatus {
-    let st = app.state::<Arc<AppState>>();
+    status_payload(&app.state::<Arc<AppState>>())
+}
+
+/// The status payload the webview polls — shared verbatim with the web
+/// dashboard's GET /api/status (WD-1): one builder, one shape, so the HTTP
+/// surface can never drift from the Tauri surface.
+pub fn status_payload(st: &AppState) -> UiStatus {
     let phase = st.phase();
     let settings = st.settings_snapshot();
     let error = guard(&st.last_error).clone();
@@ -1873,7 +1995,7 @@ pub fn get_status(app: AppHandle) -> UiStatus {
         slots,
         client_version: lh_contributor_client::client_version(),
         gui_version: env!("CARGO_PKG_VERSION"),
-        llm: llm_view(&st),
+        llm: llm_view(st),
     }
 }
 
@@ -2448,7 +2570,12 @@ async fn fetch_community(url: &str) -> Result<CommunityStats, String> {
 /// which the UI hides.
 #[tauri::command]
 pub async fn community_stats(app: AppHandle) -> Option<CommunityStats> {
-    let st = app.state::<Arc<AppState>>();
+    community_stats_payload(&app.state::<Arc<AppState>>()).await
+}
+
+/// Community totals fetch + cache, shared verbatim with the web dashboard's
+/// GET /api/community-stats (WD-1).
+pub(crate) async fn community_stats_payload(st: &Arc<AppState>) -> Option<CommunityStats> {
     if now_ms() < st.community_next_attempt_ms.load(Ordering::Relaxed) {
         return guard(&st.community).clone();
     }
@@ -2588,6 +2715,9 @@ mod tests {
             schedule: ScheduleCfg::default(),
             local_model: settings::LocalModelCfg::default(),
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         let input = SettingsInput {
             coordinator_url: None,
@@ -2653,6 +2783,9 @@ mod tests {
             schedule: ScheduleCfg::default(),
             local_model: settings::LocalModelCfg::default(),
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         let input_for = |model_id: &str| SettingsInput {
             coordinator_url: None,
@@ -2730,6 +2863,9 @@ mod tests {
             schedule: ScheduleCfg::default(),
             local_model: settings::LocalModelCfg::default(),
             autostart: true,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         let input = |autostart: Option<bool>| SettingsInput {
             coordinator_url: None,
@@ -2862,6 +2998,9 @@ mod tests {
             // no llm declaration, no sidecar, `Config.llm = None`.
             local_model: settings::LocalModelCfg::default(),
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         let st = Arc::new(AppState::new(dir.clone(), settings, None));
 
@@ -2979,6 +3118,9 @@ mod tests {
             schedule: ScheduleCfg::default(),
             local_model: settings::LocalModelCfg::default(),
             autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
         };
         let input = |key: Option<&str>| SettingsInput {
             coordinator_url: None,
