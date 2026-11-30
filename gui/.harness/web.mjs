@@ -1,0 +1,463 @@
+// WD-3 web-transport harness: mounts the REAL page/dialog/lock-screen
+// components in jsdom with a mocked daemon (fetch stub) and proves the four
+// behaviors the card names:
+//   page       — focus-gated polling (hidden/unfocused → ZERO fetches +
+//                honest "paused (background)" pill), web run/pause (pending
+//                label on the button + inline result), web-mode chrome
+//                (banner, no Quit, read-only dry run), b64url vectors
+//   lockflow   — Lock button with a live session → POST /api/auth/lock →
+//                session cleared, bootstrap kept
+//   lockscreen — password unlock: 401 / 429 + Retry-After / success →
+//                onUnlocked(token, expires_at)
+//   dialog     — the REAL dialog mounted with mode='web' renders NO write
+//                affordance (harness BITES — see the task report), auth
+//                facts rendered, registration flow: token → options →
+//                rpId/origin display → create() attempt surfaces errors
+//
+// Each phase runs in its OWN process: a compiled Svelte module builds its
+// DOM templates against the document that exists at first import, so a
+// second jsdom realm cannot reuse the first realm's module instances.
+//
+// Compile first: node .harness/compile-page.mjs
+// Run with:      node --conditions=browser .harness/web.mjs
+import { spawnSync } from 'node:child_process';
+
+const PHASES = ['page', 'lockflow', 'lockscreen', 'dialog'];
+const phaseArg = process.argv.find((a) => a.startsWith('--phase='));
+
+if (!phaseArg) {
+	// Orchestrator: one fresh process (fresh module realm) per phase.
+	let totalPass = 0;
+	let totalChecks = 0;
+	const bad = [];
+	for (const phase of PHASES) {
+		const r = spawnSync(process.execPath, ['--conditions=browser', import.meta.filename, `--phase=${phase}`], {
+			encoding: 'utf8'
+		});
+		process.stdout.write(r.stdout ?? '');
+		process.stderr.write(r.stderr ?? '');
+		const m = String(r.stdout ?? '').match(/PHASE\((\w+)\):\s*(\d+)\/(\d+)\s*PASS/);
+		if (r.status !== 0 || !m) {
+			bad.push(`${phase} (exit ${r.status ?? '?'}${m ? ', no tally' : ''})`);
+			continue;
+		}
+		totalPass += Number(m[2]);
+		totalChecks += Number(m[3]);
+	}
+	console.log(`WEB-HARNESS: ${totalPass}/${totalChecks} PASS across ${PHASES.length} phases`);
+	if (bad.length) console.log('PHASE FAILURES:', bad.join(' || '));
+	process.exit(bad.length ? 1 : 0);
+}
+
+// ── per-phase child ──────────────────────────────────────────────────────────
+const PHASE = phaseArg.split('=')[1];
+import { JSDOM } from 'jsdom';
+
+const b64u = (s) => Buffer.from(s, 'utf8').toString('base64url');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Un-awaited async work inside mounted components (effects, handlers) can
+// reject — surface it instead of dying with buffered stdout lost.
+process.on('unhandledRejection', (e) => {
+	console.error('UNHANDLED REJECTION:', e && (e.stack || e.message || String(e)));
+	process.exit(2);
+});
+
+/** @type {string[]} */
+const failures = [];
+let passes = 0;
+/** @param {boolean} ok @param {string} what @param {string} [detail] */
+function check(ok, what, detail = '') {
+	if (ok) {
+		passes += 1;
+		console.log(`PASS: ${what}`);
+	} else {
+		failures.push(`${what}${detail ? ` — ${detail}` : ''}`);
+		console.log(`FAIL: ${what}${detail ? ` — ${detail}` : ''}`);
+	}
+}
+
+/** Fresh Response per call — a Response body is single-read. */
+/** @param {any} body @param {{ status?: number, headers?: Record<string, string> }} [opts] */
+function jsonResponse(body, opts = {}) {
+	return new Response(body === null ? 'null' : JSON.stringify(body), {
+		status: opts.status ?? 200,
+		headers: { 'content-type': 'application/json', ...(opts.headers ?? {}) }
+	});
+}
+
+/** One fetch router per phase; counts calls per path. */
+function makeFetchRouter() {
+	/** @type {Map<string, number>} */
+	const counts = new Map();
+	/** @type {Array<(path: string, init: any) => Response | null>} */
+	const handlers = [];
+	const router = {
+		counts,
+		/** @param {(path: string, init: any) => Response | null} h */
+		on: (h) => handlers.push(h),
+		/** @param {string} p */
+		count: (p) => [...counts.entries()].filter(([k]) => k.includes(p)).reduce((a, [, n]) => a + n, 0),
+		fetch: /** @param {any} input @param {any} init */ async (input, init) => {
+			const path = typeof input === 'string' ? input : /** @type {any} */ (input).url;
+			const key = `${init?.method ?? 'GET'} ${path}`;
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+			for (const h of handlers) {
+				const r = h(path, init ?? {});
+				if (r) return r;
+			}
+			return jsonResponse({ ok: false, error: `unhandled ${path}` }, { status: 404 });
+		}
+	};
+	return router;
+}
+
+/** Bind a fresh jsdom as the browser globals (must precede component import). */
+/** @param {string} url */
+function freshDom(url) {
+	const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', {
+		url,
+		pretendToBeVisual: true
+	});
+	globalThis.window = dom.window;
+	globalThis.document = dom.window.document;
+	Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
+	globalThis.HTMLElement = dom.window.HTMLElement;
+	globalThis.Element = dom.window.Element;
+	globalThis.Node = dom.window.Node;
+	globalThis.Text = dom.window.Text;
+	globalThis.Comment = dom.window.Comment;
+	globalThis.DocumentFragment = dom.window.DocumentFragment;
+	globalThis.MouseEvent = dom.window.MouseEvent;
+	globalThis.Event = dom.window.Event;
+	globalThis.HTMLMediaElement = dom.window.HTMLMediaElement;
+	globalThis.localStorage = dom.window.localStorage;
+	globalThis.MutationObserver = dom.window.MutationObserver;
+	globalThis.location = dom.window.location;
+	globalThis.history = dom.window.history;
+	// NOTE: do NOT bind jsdom's atob onto globalThis — jsdom's own atob
+	// resolves the GLOBAL atob internally, so that binding recurses
+	// infinitely. Node's native atob handles the normalized b64url input.
+	globalThis.requestAnimationFrame = dom.window.requestAnimationFrame.bind(dom.window);
+	globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.window);
+	globalThis.addEventListener = dom.window.addEventListener.bind(dom.window);
+	globalThis.removeEventListener = dom.window.removeEventListener.bind(dom.window);
+	return dom;
+}
+
+const grab = () => document.getElementById('app').textContent.replace(/\s+/g, ' ').trim();
+const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+/** @param {string} text */
+const buttonByText = (text) => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === text);
+const BOOTSTRAP = 'ab'.repeat(32);
+
+/** Status payload fixture shaped like contributor::UiStatus. */
+/** @param {string} phase */
+function statusFixture(phase) {
+	return {
+		phase,
+		error: null,
+		coordinator_ok: true,
+		last_health_ok_ms: Date.now(),
+		dry_run: true,
+		concurrency: 2,
+		pause_reason: phase === 'paused' ? 'user' : null,
+		schedule_enabled: false,
+		schedule_in_window: true,
+		total_runtime_secs: 100,
+		staging: 'staging: local (dry run)',
+		credentials_present: true,
+		client_id: 'web-test',
+		stats: { chunks_completed: 1, chunks_failed: 0, chunks_verified: 2, bytes_staged: 1000, uptime_secs: 10 },
+		slots: [],
+		client_version: '0.1.0',
+		gui_version: '0.1.6',
+		llm: { status: 'off', api_key_present: false }
+	};
+}
+
+/** SettingsView payload fixture shaped like contributor::SettingsView. */
+// svelte-ignore state_referenced_locally
+/** @param {{ pwSet?: boolean, keys?: any[] }} [opts] */
+function viewFixture(opts = {}) {
+	return {
+		coordinator_url: 'https://caw.example.test',
+		concurrency: 2,
+		dry_run: true,
+		capabilities: { examination: true, ingest: true, alt_source: false, state_walk: true, search: false, classify: false },
+		schedule: { enabled: false, active_from: '09:00', active_until: '17:00' },
+		autostart: false,
+		staging_mode: 'staging: local (dry run)',
+		public_key_configured: true,
+		public_key_tail: 'e8a1c4',
+		data_dir: '/app-data',
+		credentials_path: '/app-data/credentials.json',
+		credentials_present: true,
+		client_id: 'web-test',
+		local_model: { mode: 'none' },
+		bundled_models: [],
+		llm: { status: 'off', api_key_present: true },
+		web_dashboard_enabled: true,
+		web_dashboard_port: 8420,
+		web_dashboard_host: '',
+		web_dashboard_password_set: opts.pwSet ?? true,
+		webauthn_credentials: opts.keys ?? [{ label: 'Backup YubiKey', created_at: 1730000000 }]
+	};
+}
+
+if (PHASE === 'page') {
+	// b64url vectors (the fiddly WebAuthn wire half).
+	freshDom('http://127.0.0.1:8420/');
+	const transport = await import('#lib/transport.js');
+	const hello = transport.b64urlToBytes('aGVsbG8');
+	const expected = [...'hello'].map((c) => c.charCodeAt(0));
+	check(JSON.stringify([...hello]) === JSON.stringify(expected), 'b64url decode unpadded', JSON.stringify([...hello]));
+	check(
+		JSON.stringify([...transport.b64urlToBytes('aGVsbG8=')]) === JSON.stringify(expected),
+		'b64url decode padded-equivalent'
+	);
+	// standard base64 '+/+_' → b64url '-_-_'
+	check(
+		JSON.stringify([...transport.b64urlToBytes('-_-_')]) === JSON.stringify([251, 255, 191]),
+		'b64url decode accepts - and _',
+		JSON.stringify([...transport.b64urlToBytes('-_-_')])
+	);
+
+	freshDom(`http://127.0.0.1:8420/?t=${BOOTSTRAP}&keep=1`);
+	const router = makeFetchRouter();
+	let daemonPhase = 'running';
+	router.on((path, init) => {
+		if (path.endsWith('/api/status') && (init.method ?? 'GET') === 'GET') return jsonResponse(statusFixture(daemonPhase));
+		if (path.endsWith('/api/settings-view')) return jsonResponse(viewFixture());
+		if (path.endsWith('/api/community-stats')) return jsonResponse(null);
+		if (path.endsWith('/api/run-pause') && init.method === 'POST') {
+			const body = JSON.parse(init.body);
+			if (body.action === 'pause') daemonPhase = 'paused';
+			if (body.action === 'start') daemonPhase = 'running';
+			return jsonResponse({ ok: true, action: body.action, phase: daemonPhase === 'running' ? 'starting' : 'stopping' });
+		}
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+
+	await sleep(500); // probe + initial fetches
+	check(window.location.search === '?keep=1', 'bootstrap token stripped from the URL', window.location.search);
+	const stored = JSON.parse(localStorage.getItem('lh-web-dash') ?? 'null');
+	check(stored?.bootstrap === BOOTSTRAP && stored?.origin === 'http://127.0.0.1:8420', 'bootstrap token stored origin-scoped', JSON.stringify(stored?.origin));
+	check(router.count('/api/status') > 0, 'unlocked probe reached /api/status');
+	check(grab().includes('My contribution'), 'dashboard rendered in web mode');
+
+	// Focus gate: hidden + unfocused → ZERO requests, honest indicator.
+	const doc = /** @type {any} */ (document);
+	let focused = true;
+	let visible = true;
+	Object.defineProperty(doc, 'visibilityState', { get: () => (visible ? 'visible' : 'hidden'), configurable: true });
+	doc.hasFocus = () => focused;
+	const n0 = router.count('/api/status');
+	visible = false;
+	focused = false;
+	document.dispatchEvent(new window.Event('visibilitychange'));
+	await sleep(2600); // > one 2 s tick
+	const n1 = router.count('/api/status');
+	check(n1 === n0, 'hidden+unfocused doc → ZERO status fetches across a tick', `before=${n0} after=${n1}`);
+	check(grab().includes('paused (background)'), '"paused (background)" indicator rendered while gated');
+	visible = true;
+	focused = true;
+	document.dispatchEvent(new window.Event('visibilitychange'));
+	await sleep(500); // immediate refresh on regaining focus
+	const n2 = router.count('/api/status');
+	check(n2 > n1, 'focus regained → immediate refresh', `after=${n2}`);
+	check(!grab().includes('paused (background)'), 'indicator cleared when polling resumed');
+
+	// Web run/pause: pendingLabel swap + inline result; Quit absent.
+	const pauseBtn = buttonByText('Pause');
+	check(!!pauseBtn, 'primary Pause button rendered');
+	if (pauseBtn) {
+		click(pauseBtn);
+		await sleep(400);
+		check(router.count('/api/run-pause') === 1, 'POST /api/run-pause fired once');
+		check(grab().includes('accepted — daemon is'), 'inline green result line rendered', grab().slice(-160));
+		check(!!buttonByText('Resume'), 'button flipped to Resume after pause');
+	}
+	check(!buttonByText('Quit'), 'Quit button absent in web mode');
+	check(!document.querySelector('#dryrun'), 'dry-run checkbox absent in web mode (read-only text instead)');
+	check(grab().includes('change it in the desktop app'), 'dry-run state rendered read-only');
+	check(grab().includes('Web dashboard · connected to local daemon'), 'web banner rendered');
+	check(!grab().includes('demo mode'), 'demo banner absent in web mode');
+	check(!document.querySelector('button[aria-label="Lock the dashboard"]'), 'Lock button hidden without a session (bootstrap only)');
+	unmount(page);
+}
+
+if (PHASE === 'lockflow') {
+	freshDom(`http://127.0.0.1:8420/?t=${BOOTSTRAP}`);
+	const router = makeFetchRouter();
+	router.on((path, init) => {
+		if (path.endsWith('/api/status')) return jsonResponse(statusFixture('running'));
+		if (path.endsWith('/api/auth/lock') && init.method === 'POST') return jsonResponse({ ok: true });
+		if (path.endsWith('/api/settings-view')) return jsonResponse(viewFixture({ pwSet: false, keys: [] }));
+		if (path.endsWith('/api/community-stats')) return jsonResponse(null);
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const transport = await import('#lib/transport.js');
+	transport.setSession('sess-abc', 999); // as if the unlock ceremony ran earlier
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(500);
+	const lockBtn = document.querySelector('button[aria-label="Lock the dashboard"]');
+	check(!!lockBtn, 'Lock button rendered with a live session');
+	if (lockBtn) {
+		click(lockBtn);
+		await sleep(400);
+		check(router.count('/api/auth/lock') === 1, 'POST /api/auth/lock fired');
+		const afterLock = JSON.parse(localStorage.getItem('lh-web-dash') ?? 'null');
+		check(afterLock?.session === '' && afterLock?.bootstrap === BOOTSTRAP, 'session cleared locally, bootstrap kept', JSON.stringify(afterLock));
+		check(!document.querySelector('button[aria-label="Lock the dashboard"]'), 'Lock button gone after lock');
+	}
+	unmount(page);
+}
+
+if (PHASE === 'lockscreen') {
+	freshDom('http://127.0.0.1:8420/');
+	const router = makeFetchRouter();
+	const pwQueue = [
+		{ res: jsonResponse({ ok: false, error: 'invalid credentials' }, { status: 401 }) },
+		{ res: jsonResponse({ ok: false, error: 'too many attempts — slow down' }, { status: 429, headers: { 'retry-after': '7' } }) },
+		{ res: jsonResponse({ ok: true, token: 'sess-token-1', expires_at: 123 }) }
+	];
+	router.on((path, init) => {
+		if (path.endsWith('/api/auth/options')) {
+			return jsonResponse({ challenge: b64u('0123456789abcdef0123456789abcdef'), password_enabled: true, webauthn_enabled: false });
+		}
+		if (path.endsWith('/api/auth/password')) {
+			return pwQueue.shift()?.res ?? jsonResponse({ ok: false, error: 'invalid credentials' }, { status: 401 });
+		}
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const { mount } = await import('svelte');
+	const { default: LockScreen } = await import('./lockscreen.client.js');
+	let unlockedWith = /** @type {any} */ (null);
+	mount(LockScreen, {
+		target: document.getElementById('app'),
+		props: { flags: { password_enabled: true, webauthn_enabled: false }, onUnlocked: (t, e) => (unlockedWith = { t, e }) }
+	});
+	await sleep(200);
+	check(grab().includes('Dashboard locked'), 'lock screen mounted');
+	check(!!document.querySelector('#lock-password'), 'password input rendered (password_enabled)');
+	check(!grab().includes('security key'), 'webauthn button absent when webauthn_enabled=false');
+
+	const submitPw = async () => {
+		document.querySelector('form.lock-row')?.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+		await sleep(250);
+	};
+	const pwInput = /** @type {any} */ (document.querySelector('#lock-password'));
+	pwInput.value = 'wrong';
+	pwInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+	await submitPw();
+	check(grab().includes('invalid credentials'), '401 → inline red result');
+	pwInput.value = 'still-wrong';
+	pwInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+	await submitPw();
+	check(grab().includes('wait 7 seconds'), '429 + Retry-After rendered in the result line');
+	pwInput.value = 'correct-horse';
+	pwInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+	await submitPw();
+	check(
+		unlockedWith?.t === 'sess-token-1' && unlockedWith?.e === 123,
+		'success handed token + expires_at to onUnlocked',
+		JSON.stringify(unlockedWith)
+	);
+}
+
+if (PHASE === 'dialog') {
+	freshDom('http://127.0.0.1:8420/');
+	const router = makeFetchRouter();
+	router.on((path, init) => {
+		if (path.endsWith('/api/auth/register/options') && init.method === 'POST') {
+			if (JSON.parse(init.body).token !== 'regtok-123') {
+				return jsonResponse({ ok: false, error: 'registration window invalid or expired' }, { status: 400 });
+			}
+			return jsonResponse({
+				rp: { id: 'dash.example.test', name: 'Civil Awareness Warrior dashboard' },
+				user: { id: b64u('caw-dashboard-local'), name: 'dashboard', displayName: 'Dashboard operator' },
+				challenge: b64u('fedcba9876543210fedcba9876543210'),
+				pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+				timeout: 600000,
+				attestation: 'none',
+				authenticatorSelection: { userVerification: 'preferred' },
+				excludeCredentials: []
+			});
+		}
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const { mount, unmount } = await import('svelte');
+	const { default: SettingsDialog } = await import('./dialog.client.js');
+	let closeRequested = false;
+	const dlg = mount(SettingsDialog, {
+		target: document.getElementById('app'),
+		props: {
+			view: viewFixture(),
+			status: { phase: 'running', staging: 'staging: local (dry run)', llm: { status: 'off', api_key_present: true } },
+			mode: 'web',
+			onClose: () => (closeRequested = true)
+		}
+	});
+	await sleep(300);
+	check(!!document.querySelector('[role="dialog"]'), 'dialog mounted with mode=web');
+	for (const forbidden of ['Save settings', 'Test connection', 'Check now', 'Register', 'Unregister', 'Download model', 'Free disk', 'Can I AI?', 'Remove key', 'Remove stored key']) {
+		check(!buttonByText(forbidden), `write affordance absent in web mode: "${forbidden}" button`);
+	}
+	for (const sel of ['#coord-url', '#dlg-pubkey', '#conc-range', '#lm-key', '#lm-mode', 'input[type=password]', 'input[type=range]', 'input[type=checkbox]']) {
+		check(!document.querySelector(sel), `write-only input absent in web mode: ${sel}`);
+	}
+	check(grab().includes('Dashboard password') && grab().includes('set'), 'password_set fact rendered');
+	check(grab().includes('Backup YubiKey'), 'webauthn key label rendered');
+	check(grab().includes('1 registered'), 'key count rendered');
+	check(grab().includes('configured (…e8a1c4)'), 'contract-key presence rendered');
+	check(grab().includes('stored (sent only to the endpoint)'), 'api_key_present fact rendered');
+	check(grab().includes('enabled · port 8420'), 'web dashboard config rendered');
+	check(grab().includes('Register a security key'), 'registration section rendered');
+
+	// Registration flow through the real dialog: token → options → rpId/origin.
+	const regToken = /** @type {any} */ (document.querySelector('#reg-token'));
+	check(!!regToken, 'registration token input rendered');
+	regToken.value = 'bad-token';
+	regToken.dispatchEvent(new window.Event('input', { bubbles: true }));
+	click(buttonByText('Continue'));
+	await sleep(250);
+	check(grab().includes('registration window invalid or expired'), 'invalid window token → inline red');
+	regToken.value = 'regtok-123';
+	regToken.dispatchEvent(new window.Event('input', { bubbles: true }));
+	click(buttonByText('Continue'));
+	await sleep(250);
+	check(grab().includes('dash.example.test'), 'effective rpId displayed before create()');
+	check(grab().includes('http://127.0.0.1:8420'), 'page origin displayed');
+	check(grab().includes('no WebAuthn'), 'honest no-WebAuthn hint in a WebAuthn-less environment');
+	click(buttonByText('Create key on this host'));
+	await sleep(250);
+	check(grab().includes('navigator.credentials'), 'create() failure surfaced inline (no silent dead button)');
+	check(router.count('/api/auth/register/options') === 2, 'options route called once per attempt');
+
+	// Close via the head ✕: the dialog asks the PARENT to close (onClose);
+	// the parent unmounts. Unmounting is asserted on the parent side here.
+	click(document.querySelector('button[aria-label="Close settings"]'));
+	await sleep(200);
+	check(closeRequested, 'head ✕ requested close from the parent');
+	unmount(dlg);
+	await sleep(100);
+	check(!document.querySelector('[role="dialog"]'), 'dialog unmounts cleanly');
+}
+
+console.log(`PHASE(${PHASE}): ${passes}/${passes + failures.length} PASS`);
+if (failures.length) console.log('FAILURES:', failures.join(' || '));
+process.exit(failures.length ? 1 : 0);

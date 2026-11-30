@@ -32,7 +32,15 @@ function compileTo(file, outName, importMap = {}) {
 	console.log('compiled', file, '→', outName, code.length, 'bytes');
 }
 
-compileTo('src/lib/SettingsDialog.svelte', 'dialog.client.js');
+compileTo('src/lib/RegisterKey.svelte', 'registerkey.client.js');
+compileTo('src/lib/SettingsReadOnly.svelte', 'settingsreadonly.client.js', {
+	'#lib/RegisterKey\\.svelte': './registerkey.client.js'
+});
+compileTo('src/lib/LockScreen.svelte', 'lockscreen.client.js');
+compileTo('src/lib/SettingsDialog.svelte', 'dialog.client.js', {
+	'#lib/SettingsReadOnly\\.svelte': './settingsreadonly.client.js'
+});
 compileTo('src/routes/+page.svelte', 'page.client.js', {
-	'#lib/SettingsDialog\\.svelte': './dialog.client.js'
+	'#lib/SettingsDialog\\.svelte': './dialog.client.js',
+	'#lib/LockScreen\\.svelte': './lockscreen.client.js'
 });

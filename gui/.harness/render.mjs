@@ -27,6 +27,7 @@ globalThis.DocumentFragment = dom.window.DocumentFragment;
 globalThis.MouseEvent = dom.window.MouseEvent;
 globalThis.Event = dom.window.Event;
 globalThis.localStorage = dom.window.localStorage;
+globalThis.MutationObserver = dom.window.MutationObserver;
 globalThis.requestAnimationFrame = dom.window.requestAnimationFrame.bind(dom.window);
 globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.window);
 globalThis.addEventListener = dom.window.addEventListener.bind(dom.window);
@@ -64,7 +65,7 @@ if (!live) failures.push('no live updates between polls');
 
 checkStrings(
 	[
-		'LandHunter Contributor',
+		'Civil Awareness Warrior',
 		'demo mode — synthetic data',
 		'online',
 		'last poll',
@@ -124,8 +125,8 @@ if (!gear) {
 			'Register',
 			'Unregister',
 			'Test connection',
-			'Advanced',
-			'local model opt-in',
+			'Some search-grading jobs are unavailable without a local model',
+			'Click-only check',
 			'Save settings'
 		],
 		'dialog',

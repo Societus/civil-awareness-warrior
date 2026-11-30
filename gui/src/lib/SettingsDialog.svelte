@@ -3,6 +3,7 @@
 	import { CAPABILITIES } from '#lib/capabilities.js';
 	import { scheduleInWindow, LOCAL_MODEL_MODES, LOCAL_MODEL_CAPS, LOCAL_MODEL_BUNDLED, LOCAL_MODEL_BUNDLED_DEFAULT_ID, bundledModelCaption, fmtBytes, fmtGiB } from '#lib/settings-util.js';
 	import { demoSaveSettings, demoRegister, demoUnregister } from '#lib/demo.js';
+	import SettingsReadOnly from '#lib/SettingsReadOnly.svelte';
 
 	const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -13,8 +14,22 @@
 		view = /** @type {any} */ (null),
 		status = /** @type {any} */ (null),
 		onClose = /** @type {any} */ (null),
-		onChanged = /** @type {any} */ (null)
+		onChanged = /** @type {any} */ (null),
+		mode = /** @type {any} */ (null)
 	} = $props();
+
+	// Transport mode from the parent ('tauri' | 'web' | 'demo'); a standalone
+	// mount (no prop) falls back to environment detection. 'web' — the web
+	// dashboard — renders the READ-ONLY view: no Save, no draft-probe
+	// buttons, no write-only inputs. Settings changes are Tauri-only by
+	// doctrine, so in web mode this component must not even RENDER a path
+	// that could invoke/save (the .harness read-only gate bites on exactly
+	// that).
+	// One-shot capture on purpose: the transport classification is fixed per
+	// page load (same reasoning as the initialDraft seed below).
+	// svelte-ignore state_referenced_locally
+	const effMode = mode ?? (inTauri ? 'tauri' : 'demo');
+	const webMode = effMode === 'web';
 
 	const phase = $derived(status?.phase ?? 'idle');
 	const loopActive = $derived(phase === 'running' || phase === 'starting' || phase === 'stopping');
@@ -450,6 +465,9 @@
 			<div class="note" role="status">{note}</div>
 		{/if}
 
+		{#if webMode}
+			<SettingsReadOnly {view} {status} />
+		{:else}
 		<section class="settings-section" aria-labelledby="caps-title">
 			<h3 class="section-label" id="caps-title">Capabilities</h3>
 			<p class="fine" id="caps-help">Which chunk types this machine offers. Descriptions match the coordinator's landing page.</p>
@@ -891,8 +909,9 @@
 					</section>
 
 				<div class="settings-actions">
-			<button class="primary" onclick={save} disabled={busy}>Save settings</button>
-			<button onclick={() => onClose?.()} disabled={busy}>Close</button>
-		</div>
+					<button class="primary" onclick={save} disabled={busy}>Save settings</button>
+					<button onclick={() => onClose?.()} disabled={busy}>Close</button>
+				</div>
+				{/if}
 	</div>
 </div>
