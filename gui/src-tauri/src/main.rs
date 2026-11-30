@@ -6,10 +6,10 @@ mod contributor;
 mod hardware;
 mod settings;
 mod sidecar;
+mod web_dashboard;
 
 use std::sync::Arc;
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, WindowEvent};
 
@@ -37,6 +37,9 @@ fn main() {
                 .app_name("civil-awareness-warrior")
                 .build(),
         )
+        // Tray "Copy Web Dashboard URL" (WD-1) writes the clipboard from
+        // Rust menu-event code; no webview permission is added.
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let handle = app.handle().clone();
 
@@ -76,15 +79,15 @@ fn main() {
             ));
             app.manage(state.clone());
 
-            // Tray menu: Show / Settings… / Pause (toggles to Resume at
-            // runtime) / Quit.
-            let show = MenuItem::with_id(&handle, "show", "Show", true, None::<&str>)?;
-            let open_settings =
-                MenuItem::with_id(&handle, "settings", "Settings…", true, None::<&str>)?;
-            let pause = MenuItem::with_id(&handle, "pause", "Resume", true, None::<&str>)?;
-            let quit = MenuItem::with_id(&handle, "quit", "Quit", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(&handle)?;
-            let menu = Menu::with_items(&handle, &[&show, &open_settings, &pause, &sep, &quit])?;
+            // Web dashboard listener (WD-1): provisions its managed runtime
+            // state synchronously (so the tray menu below shows the right
+            // item state), then binds 127.0.0.1:<port> asynchronously. OFF
+            // by default; failures log loudly and never trap the app.
+            web_dashboard::launch(&handle, state.clone());
+
+            // Tray menu: Show / Settings… / Web dashboard / Pause / Quit —
+            // ONE builder, shared with the Pause⇄Resume rebuild.
+            let menu = contributor::build_tray_menu(&handle)?;
 
             TrayIconBuilder::with_id(contributor::TRAY_ID)
                 .menu(&menu)
@@ -113,6 +116,7 @@ fn main() {
                         }
                         let _ = app_handle.emit("lh-settings", ());
                     }
+                    "webdash" => web_dashboard::copy_dashboard_url(app_handle),
                     "pause" => contributor::toggle_pause(app_handle),
                     "quit" => contributor::graceful_shutdown_and_exit(app_handle),
                     _ => {}
