@@ -1,14 +1,15 @@
-//! Web dashboard listener (WD-1): a read-mostly HTTP surface served by the
-//! SAME binary as the Tauri app, so volunteers can open the dashboard in a
-//! real browser (native zoom/scroll on any display) without a second
-//! process and without a second run loop.
+//! Web dashboard listener (WD-1 + WD-2): a read-mostly HTTP surface
+//! served by the SAME binary as the Tauri app, so volunteers can open the
+//! dashboard in a real browser (native zoom/scroll on any display) without
+//! a second process and without a second run loop.
 //!
-//! Trust split: the Tauri window is the only way to CHANGE settings — this
-//! surface serves status / settings-view / community-stats reads and ONE
-//! operational write (run/pause, the exact `web_run_pause` wire the tray
-//! menu uses). The auth subsystem (WebAuthn + password) is WD-2; until it
-//! lands, every /api route is gated by a per-app-session bootstrap token
-//! and every request by a Host allow-list.
+//! Trust split: the Tauri window is the only way to CHANGE settings and
+//! auth configuration — this surface serves status / settings-view /
+//! community-stats reads, ONE operational write (run/pause, the exact
+//! `web_run_pause` wire the tray menu uses), and the WD-2 auth ceremony
+//! (unlock by security key or password). The web side can never register
+//! without a one-time Tauri-minted token (10-minute window, single-use,
+//! never persisted), and can never change auth configuration at all.
 //!
 //! Defense-in-depth, in request order:
 //! 1. **Host allow-list** (all routes): `localhost:port`, `127.0.0.1:port`,
@@ -16,16 +17,25 @@
 //!    421 Misdirected Request. This is the DNS-rebinding kill: a rebinding
 //!    attack (evil.com A-record → 127.0.0.1) makes the browser send an evil
 //!    Host header, which never matches.
-//! 2. **Bootstrap token** (/api only): 32 random bytes per app session,
-//!    hex-encoded, written to `{data_dir}/web_dashboard_token` (0600).
-//!    Accepted via `?t=` query or `Authorization: Bearer`; 401 otherwise.
-//! 3. **Origin allow-list** (the POST route only): browsers always attach
-//!    Origin to POSTs; non-allowed origins get 403 (CSRF kill).
-//! 4. **JSON-only body** on the POST route (415 otherwise).
+//! 2. **Token gate** (/api only): two token classes, one middleware.
+//!    - The per-app-session BOOTSTRAP token (32 random bytes, 0600 file)
+//!      grants the lock screen + `/api/auth/*` and — ONLY while no auth
+//!      method is configured — everything else (WD-1 back-compat).
+//!    - A SESSION token minted by a successful password/WebAuthn unlock
+//!      grants everything for its TTL (default 8 h, env-capped, dead on
+//!      app exit, revoked by Lock or by any auth-config change). Accepted
+//!      via `?t=` query or `Authorization: Bearer`; 401 otherwise.
+//! 3. **Origin allow-list + JSON-only bodies** (every POST route):
+//!    browsers always attach Origin to POSTs; non-allowed origins get 403
+//!    (CSRF kill), non-JSON bodies get 415.
 //!
-//! Route table is deliberately tiny and POSTs are structurally obvious:
-//! exactly one POST route exists in this card. WD-2's ceremony grows the
-//! table next to it, never inside the run-pause handler.
+//! Route table: GET reads + run/pause from WD-1, plus the WD-2 ceremony
+//! under `/api/auth/*` — `options` (challenge mint), `password`,
+//! `webauthn/verify`, `lock`, and `register/{options,complete}` (gated by
+//! the one-time Tauri token AND an unlocked context). Registration uses
+//! the operator's real browser because WebKitGTK WebAuthn is deliberately
+//! avoided; rpId is derived from the request Host (localhost vs ts.net are
+//! distinct RPs by design) and stored per credential.
 //!
 //! Bind policy: hard-coded `127.0.0.1:<port>`. The port comes from
 //! settings; the host half is a compile-time constant with no settings
@@ -40,20 +50,22 @@
 //! re-embed step that could bake a stale `gui/build`. In dev builds the
 //! resolver transparently falls back to reading `frontendDist` from disk.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Extension, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
 use crate::contributor;
+use crate::web_auth::{self, AuthStore};
 
 /// Token file name, next to settings.json in the app data dir.
 pub const TOKEN_FILE: &str = "web_dashboard_token";
@@ -82,9 +94,12 @@ pub struct DashboardRuntime {
 
 /// Router state. `st` is the SAME AppState the tray and the webview use —
 /// every payload is the shared builder, every run/pause lands on the one
-/// wire, and no new run loop exists anywhere in this module.
+/// wire, and no new run loop exists anywhere in this module. `auth` is the
+/// WD-2 ceremony store (challenges/sessions/registration window/rate
+/// limiter + the data-dir roots for the on-disk password/credential files).
 pub(crate) struct DashboardState {
     st: Arc<contributor::AppState>,
+    auth: Arc<AuthStore>,
     token: String,
     port: u16,
     host: String,
@@ -181,6 +196,18 @@ pub fn launch(app: &tauri::AppHandle, st: Arc<contributor::AppState>) {
     let port = settings.web_dashboard_port;
     let host = settings.web_dashboard_host.trim().to_string();
 
+    // WD-2: the auth store backs the ceremony routes AND the Settings
+    // commands. Manage it synchronously (before any invoke can fire) and
+    // hand the same Arc to the listener task.
+    let auth = match app.try_state::<Arc<AuthStore>>() {
+        Some(existing) => existing.inner().clone(),
+        None => {
+            let a = Arc::new(AuthStore::new());
+            app.manage(a.clone());
+            a
+        }
+    };
+
     let token = if enabled {
         match generate_token() {
             Ok(t) => t,
@@ -214,7 +241,7 @@ pub fn launch(app: &tauri::AppHandle, st: Arc<contributor::AppState>) {
 
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = run_server(app, st).await {
+        if let Err(e) = run_server(app, st, auth).await {
             // Loud, never fatal: the tray and the app keep working.
             eprintln!("web dashboard listener failed: {e}");
         }
@@ -224,7 +251,11 @@ pub fn launch(app: &tauri::AppHandle, st: Arc<contributor::AppState>) {
 /// Bind loopback and serve until the process exits. Infallible-at-cleanup:
 /// the socket dies with the process (no graceful-shutdown ceremony needed
 /// for a listener that owns no child processes).
-async fn run_server(app: tauri::AppHandle, st: Arc<contributor::AppState>) -> Result<(), String> {
+async fn run_server(
+    app: tauri::AppHandle,
+    st: Arc<contributor::AppState>,
+    auth: Arc<AuthStore>,
+) -> Result<(), String> {
     let settings = st.settings_snapshot();
     let port = settings.web_dashboard_port;
     let host = settings.web_dashboard_host.trim().to_string();
@@ -247,14 +278,20 @@ async fn run_server(app: tauri::AppHandle, st: Arc<contributor::AppState>) -> Re
     let assets: Arc<dyn AssetSource> = Arc::new(EmbeddedAssets { app });
     let dash = Arc::new(DashboardState {
         st,
+        auth,
         token,
         port,
         host,
         assets,
     });
-    axum::serve(listener, build_router(dash))
-        .await
-        .map_err(|e| format!("web dashboard server error: {e}"))
+    // with_connect_info: the password route's rate limiter keys on the
+    // peer address, so every serve surface carries ConnectInfo.
+    axum::serve(
+        listener,
+        build_router(dash).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| format!("web dashboard server error: {e}"))
 }
 
 /// The single bind surface. `port` is the only input — the host half is the
@@ -269,15 +306,24 @@ async fn bind_loopback(port: u16) -> std::io::Result<tokio::net::TcpListener> {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn build_router(dash: Arc<DashboardState>) -> Router {
-    // /api subtree: the token gate wraps ALL of it (WD-2's ceremony will
-    // slot in as an additional layer here, never per-handler).
+    // /api subtree: the token gate wraps ALL of it. WD-2 splits the gate's
+    // verdict by token class (bootstrap vs session) and by path (auth
+    // ceremony vs data routes); the routes themselves stay flat.
     let api = Router::new()
         .route("/status", get(api_status))
         .route("/settings-view", get(api_settings_view))
         .route("/community-stats", get(api_community_stats))
-        // The ONE write route in WD-1. Every other method/path under /api
-        // is intentionally absent until WD-2 lands the auth ceremony.
+        // The ONE operational write from WD-1.
         .route("/run-pause", post(api_run_pause))
+        // WD-2 auth ceremony. `register/*` additionally demands a one-time
+        // Tauri-minted token plus an unlocked context (enforced in-handler;
+        // see api_auth_register_*).
+        .route("/auth/options", post(api_auth_options))
+        .route("/auth/password", post(api_auth_password))
+        .route("/auth/webauthn/verify", post(api_auth_webauthn_verify))
+        .route("/auth/lock", post(api_auth_lock))
+        .route("/auth/register/options", post(api_auth_register_options))
+        .route("/auth/register/complete", post(api_auth_register_complete))
         .layer(middleware::from_fn_with_state(dash.clone(), token_gate))
         .with_state(dash.clone());
 
@@ -348,17 +394,63 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 }
 
 async fn token_gate(State(dash): State<Arc<DashboardState>>, req: Request, next: Next) -> Response {
-    let bearer = req
-        .headers()
+    let provided = provided_token(req.headers(), req.uri().query());
+    let Some(t) = provided else {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid dashboard token").into_response();
+    };
+    // Two token classes, one middleware: bootstrap (per app session) and
+    // session (minted by a successful unlock).
+    let kind = if token_matches(&t, &dash.token) {
+        AuthKind::Bootstrap
+    } else if dash.auth.session_valid(&t, web_auth::now_ms()) {
+        AuthKind::Session
+    } else {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid dashboard token").into_response();
+    };
+    // The ceremony surface is reachable with either class; DATA routes
+    // take sessions — or the bootstrap token ONLY while no auth method is
+    // configured (WD-1 back-compat). Fail-closed: a corrupt auth artifact
+    // keeps the gate active (`auth_gate_active` is exists-based).
+    // NOTE on the path: `Router::nest("/api", …)` strips the prefix for
+    // the layered middleware, so accept BOTH the full ("/api/auth/…") and
+    // the stripped ("/auth/…") forms — the route set is disjoint either
+    // way and anything else is a data route.
+    let path = req.uri().path();
+    let is_auth_route = path.starts_with("/api/auth/") || path.starts_with("/auth/");
+    if !is_auth_route && kind == AuthKind::Bootstrap && web_auth::auth_gate_active(dash.st.data_dir())
+    {
+        return (StatusCode::UNAUTHORIZED, "locked — unlock required").into_response();
+    }
+    // Auth handlers read the class (registration demands an unlocked
+    // context); data handlers never need it.
+    let mut req = req;
+    req.extensions_mut().insert(AuthContext { kind });
+    next.run(req).await
+}
+
+/// Which token class authenticated this request. Inserted by the token
+/// gate as a request extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthContext {
+    pub kind: AuthKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthKind {
+    Bootstrap,
+    Session,
+}
+
+/// `Authorization: Bearer` first, then the `?t=` query form (WD-1 wire,
+/// kept working for both token classes — the dashboard SPA may hold the
+/// session in its URL during hand-off just like the bootstrap token).
+fn provided_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_string);
-    let provided = bearer.or_else(|| query_token(req.uri().query()));
-    match provided {
-        Some(t) if token_matches(&t, &dash.token) => next.run(req).await,
-        _ => (StatusCode::UNAUTHORIZED, "missing or invalid dashboard token").into_response(),
-    }
+    bearer.or_else(|| query_token(query))
 }
 
 // ---------------------------------------------------------------------------
@@ -404,25 +496,28 @@ fn allowed_origins(port: u16, configured_host: &str) -> Vec<String> {
     v
 }
 
-async fn api_run_pause(
-    State(dash): State<Arc<DashboardState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    // Browsers attach Origin to every POST (same-origin included); require
-    // it and allow-list it. curl-style clients with no Origin are refused —
-    // they can still read, but the write goes through a browser or WD-2.
+/// Shared POST gate for every browser-driven POST route: Origin
+/// allow-list, then JSON-only body. Returns Some(response) to reject.
+/// Browsers attach Origin to every POST (same-origin included); curl-style
+/// clients with no Origin are refused — they can still read, but writes
+/// go through a browser or the auth ceremony. The loopback origins exist
+/// because a bookmarked `http://127.0.0.1:port/?t=…` page is a first-class
+/// client; the configured host is allowed over https (the tailscale-serve
+/// shape) and http (operator serving plain behind the hostname) alike —
+/// the Host gate, not the scheme, pins identity here.
+fn browser_post_rejection(headers: &HeaderMap, port: u16, host: &str) -> Option<Response> {
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(|o| o.trim().to_ascii_lowercase());
-    let allowed = allowed_origins(dash.port, &dash.host);
+    let allowed = allowed_origins(port, host);
     match origin.as_deref() {
         Some(o) if allowed.iter().any(|a| a == o) => {}
-        _ => return (StatusCode::FORBIDDEN, "origin not allowed").into_response(),
+        _ => {
+            return Some((StatusCode::FORBIDDEN, "origin not allowed").into_response());
+        }
     }
 
-    // JSON-only body.
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -433,7 +528,22 @@ async fn api_run_pause(
         .trim()
         .to_ascii_lowercase();
     if ct != "application/json" {
-        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "application/json body required").into_response();
+        return Some((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "application/json body required",
+        )
+            .into_response());
+    }
+    None
+}
+
+async fn api_run_pause(
+    State(dash): State<Arc<DashboardState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
     }
 
     let parsed: Result<RunPauseIn, _> = serde_json::from_slice(&body);
@@ -466,6 +576,456 @@ async fn api_run_pause(
         )
             .into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// WD-2 auth ceremony
+//
+// Wire shapes (grep both sides when the frontend lands — WD-3):
+// - Request/response BODIES we own are flat snake_case (`token`, `label`).
+// - The objects mirroring `navigator.credentials` dictionaries keep the
+//   browser's verbatim camelCase (`clientDataJSON`, `attestationObject`,
+//   `authenticatorData`, `pubKeyCredParams`) so the frontend can forward
+//   credential.response fields unchanged — an intentional second contract
+//   on the same surface, exactly like Tauri invoke argument names.
+// - Binary fields are b64url (RFC 4648 §5, unpadded).
+//
+// Every handler here: shared browser-post gate (Origin + JSON) → parse →
+// verify → respond. Failures are uniform (`{"ok":false,
+// "error":"invalid credentials"}`) and never echo the attempted value.
+// ---------------------------------------------------------------------------
+
+fn auth_error(status: StatusCode, message: &'static str) -> Response {
+    (status, Json(serde_json::json!({ "ok": false, "error": message }))).into_response()
+}
+
+fn auth_ok(extra: serde_json::Value) -> Response {
+    let mut v = serde_json::json!({ "ok": true });
+    for (k, val) in extra.as_object().expect("object literal") {
+        v[k] = val.clone();
+    }
+    Json(v).into_response()
+}
+
+/// Registration demands an UNLOCKED context: a live session, or bootstrap
+/// access while no auth method is configured (first-key bootstrap mode).
+/// A bootstrap token with a method enabled is exactly the locked state the
+/// auth gate exists to neutralize — it never reaches registration.
+fn registration_context_allowed(ctx: AuthContext, dash: &DashboardState) -> bool {
+    match ctx.kind {
+        AuthKind::Session => true,
+        AuthKind::Bootstrap => !web_auth::auth_gate_active(dash.st.data_dir()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordIn {
+    password: Option<String>,
+}
+
+async fn api_auth_options(
+    State(dash): State<Arc<DashboardState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
+    }
+    let dir = dash.st.data_dir();
+    let pw = web_auth::password_present(dir);
+    let keys = web_auth::list_credentials(dir);
+    // A challenge is minted only when the key method can actually be used;
+    // the flags tell the lock screen what to render either way.
+    let challenge = (!keys.is_empty())
+        .then(|| dash.auth.mint_challenge(web_auth::now_ms()))
+        .flatten();
+    Json(serde_json::json!({
+        "challenge": challenge,
+        "password_enabled": pw,
+        "webauthn_enabled": !keys.is_empty(),
+    }))
+    .into_response()
+}
+
+async fn api_auth_password(
+    State(dash): State<Arc<DashboardState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
+    }
+    let source = peer.ip().to_string();
+    let now = web_auth::now_ms();
+    // Gate BEFORE hashing: a locked-out source never gets fresh Argon2
+    // work out of us, and the gate itself does the DoS bounding.
+    if let Some(wait) = dash.auth.pw_wait(&source, now) {
+        let mut resp = auth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts — slow down",
+        );
+        if let Ok(val) = HeaderValue::from_str(&format!("{}", wait.div_ceil(1000))) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return resp;
+    }
+    let parsed: Result<PasswordIn, _> = serde_json::from_slice(&body);
+    let attempt = parsed.ok().and_then(|p| p.password).unwrap_or_default();
+    if web_auth::verify_password(dash.st.data_dir(), &attempt) {
+        dash.auth.pw_record_success(&source);
+        let (token, expires_at) = dash
+            .auth
+            .mint_session(now)
+            .unwrap_or_else(|| (String::new(), 0));
+        auth_ok(serde_json::json!({ "token": token, "expires_at": expires_at }))
+    } else {
+        dash.auth.pw_record_failure(&source, now);
+        // Failure log names the class and the source — never the value.
+        eprintln!("dashboard auth: password rejected (source {source})");
+        auth_error(StatusCode::UNAUTHORIZED, "invalid credentials")
+    }
+}
+
+/// The browser's PublicKeyCredential assertion, forwarded field-for-field
+/// (camelCase dictionary names preserved — see the wire-shape note above).
+#[derive(Deserialize)]
+struct WebAuthnVerifyIn {
+    id: String,
+    response: WebAuthnRespIn,
+}
+
+#[derive(Deserialize)]
+struct WebAuthnRespIn {
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    #[serde(rename = "authenticatorData")]
+    authenticator_data: String,
+    #[serde(rename = "signature")]
+    signature: String,
+}
+
+async fn api_auth_webauthn_verify(
+    State(dash): State<Arc<DashboardState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
+    }
+    let fail = || auth_error(StatusCode::UNAUTHORIZED, "invalid credentials");
+    let Ok(parsed) = serde_json::from_slice::<WebAuthnVerifyIn>(&body) else {
+        return fail();
+    };
+    let (Some(cred_id), Some(auth_data), Some(client_data), Some(sig)) = (
+        web_auth::b64url_decode(&parsed.id),
+        web_auth::b64url_decode(&parsed.response.authenticator_data),
+        web_auth::b64url_decode(&parsed.response.client_data_json),
+        web_auth::b64url_decode(&parsed.response.signature),
+    ) else {
+        return fail();
+    };
+
+    // Credential lookup by id — the SAME uniform failure whether the id is
+    // unknown, the key is wrong, the challenge is stale, or the origin
+    // lies (no oracle for credential-id enumeration).
+    let dir = dash.st.data_dir();
+    let stored = web_auth::list_credentials(dir);
+    let Some(cred) = stored.iter().find(|c| {
+        web_auth::b64url_decode(&c.credential_id)
+            .map(|raw| web_auth::ct_eq(&raw, &cred_id))
+            .unwrap_or(false)
+    }) else {
+        return fail();
+    };
+    let Some(pubkey) = web_auth::b64url_decode(&cred.pubkey_cose) else {
+        return fail();
+    };
+
+    // rpIdHash from the authenticator must equal the rpId we stored for
+    // THIS credential — a key minted through another origin can never
+    // assert here (per-credential rpId is the design).
+    let Some(rp_hash) = web_auth::auth_data_rp_id_hash(&auth_data) else {
+        return fail();
+    };
+    if !web_auth::ct_eq(rp_hash, &sha256(cred.rp_id.as_bytes())) {
+        return fail();
+    }
+    if !web_auth::auth_data_user_present(&auth_data) {
+        return fail();
+    }
+
+    // clientDataJSON: ceremony type, origin, and the single-use challenge.
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&client_data) else {
+        return fail();
+    };
+    if v["type"] != "webauthn.get" {
+        return fail();
+    }
+    let Some(origin) = v["origin"].as_str() else {
+        return fail();
+    };
+    if !allowed_origins(dash.port, &dash.host)
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(origin))
+    {
+        return fail();
+    }
+    let Some(challenge) = v["challenge"].as_str() else {
+        return fail();
+    };
+    // Consume BEFORE signature verification: a failed guess burns the
+    // challenge, so every challenge carries at most one verification
+    // attempt. The pop under the lock is the atomicity — racing replays
+    // contend on remove().
+    if !dash.auth.consume_challenge(challenge, web_auth::now_ms()) {
+        return fail();
+    }
+
+    // ES256 over `authData ‖ SHA256(clientDataJSON)` against the stored
+    // COSE key.
+    let vk = web_auth::p256_verifying_key(&pubkey);
+    let mut message = Vec::with_capacity(auth_data.len() + 32);
+    message.extend_from_slice(&auth_data);
+    message.extend_from_slice(&sha256(&client_data));
+    match vk {
+        Some(vk) if web_auth::es256_verify(&vk, &message, &sig) => {}
+        _ => {
+            eprintln!("dashboard auth: webauthn assertion rejected");
+            return fail();
+        }
+    }
+
+    let (token, expires_at) = dash
+        .auth
+        .mint_session(web_auth::now_ms())
+        .unwrap_or_else(|| (String::new(), 0));
+    auth_ok(serde_json::json!({ "token": token, "expires_at": expires_at }))
+}
+
+async fn api_auth_lock(
+    State(dash): State<Arc<DashboardState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
+    }
+    let _ = body; // empty JSON object on the wire; nothing to parse
+    // Lock is ABOUT the caller's session: only a session token can revoke
+    // itself. A bootstrap token holds no session → uniform refusal.
+    let provided = provided_token(&headers, uri.query());
+    match provided.filter(|t| dash.auth.revoke_session(t)) {
+        Some(_) => auth_ok(serde_json::json!({})),
+        None => auth_error(StatusCode::UNAUTHORIZED, "no active session"),
+    }
+}
+
+/// The one-time registration token minted by the Tauri Settings window.
+#[derive(Deserialize)]
+struct RegisterTokenIn {
+    token: String,
+}
+
+/// create() options for `navigator.credentials.create()`. The dict keys
+/// are the BROWSER's camelCase contract; `rp.id` is derived from the
+/// request Host and stored per credential. Registration refuses raw-IP
+/// hosts: browsers reject IP RP IDs, so such options could never complete.
+async fn api_auth_register_options(
+    State(dash): State<Arc<DashboardState>>,
+    Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
+    }
+    if !registration_context_allowed(ctx, &dash) {
+        return auth_error(StatusCode::UNAUTHORIZED, "unlock before registering a key");
+    }
+    let now = web_auth::now_ms();
+    let Ok(parsed) = serde_json::from_slice::<RegisterTokenIn>(&body) else {
+        return auth_error(StatusCode::BAD_REQUEST, "registration token required");
+    };
+    if !dash.auth.registration_valid(&parsed.token, now) {
+        return auth_error(StatusCode::BAD_REQUEST, "registration window invalid or expired");
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(rp_id) = web_auth::rp_id_from_host(host) else {
+        return auth_error(
+            StatusCode::BAD_REQUEST,
+            "open the dashboard via http://localhost:<port> (or the configured hostname) — browsers refuse WebAuthn on raw IP addresses",
+        );
+    };
+    let challenge = dash.auth.mint_challenge(now);
+    let Some(challenge) = challenge else {
+        return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "challenge mint failed");
+    };
+    let existing: Vec<serde_json::Value> = web_auth::list_credentials(dash.st.data_dir())
+        .iter()
+        .map(|c| serde_json::json!({ "type": "public-key", "id": c.credential_id }))
+        .collect();
+    Json(serde_json::json!({
+        "rp": { "id": rp_id, "name": "Civil Awareness Warrior dashboard" },
+        "user": {
+            "id": web_auth::b64url_encode(b"caw-dashboard-local"),
+            "name": "dashboard",
+            "displayName": "Dashboard operator"
+        },
+        "challenge": challenge,
+        "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+        "timeout": web_auth::REGISTRATION_WINDOW_MS,
+        "attestation": "none",
+        "authenticatorSelection": { "userVerification": "preferred" },
+        "excludeCredentials": existing,
+    }))
+    .into_response()
+}
+
+/// The browser's PublicKeyCredential from create(), forwarded field-for-field.
+#[derive(Deserialize)]
+struct RegisterCompleteIn {
+    token: String,
+    #[serde(default)]
+    label: Option<String>,
+    id: String,
+    response: RegisterRespIn,
+}
+
+#[derive(Deserialize)]
+struct RegisterRespIn {
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    #[serde(rename = "attestationObject")]
+    attestation_object: String,
+}
+
+async fn api_auth_register_complete(
+    State(dash): State<Arc<DashboardState>>,
+    Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
+    }
+    if !registration_context_allowed(ctx, &dash) {
+        return auth_error(StatusCode::UNAUTHORIZED, "unlock before registering a key");
+    }
+    let now = web_auth::now_ms();
+    let fail_bad = |msg: &'static str| auth_error(StatusCode::BAD_REQUEST, msg);
+    let Ok(parsed) = serde_json::from_slice::<RegisterCompleteIn>(&body) else {
+        return fail_bad("malformed registration payload");
+    };
+    // The window token is validated (not consumed) first — it is only
+    // burned on a SUCCESSFUL store, so a transient parse/IO failure leaves
+    // the operator's window usable.
+    if !dash.auth.registration_valid(&parsed.token, now) {
+        return fail_bad("registration window invalid or expired");
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(rp_id) = web_auth::rp_id_from_host(host) else {
+        return fail_bad(
+            "open the dashboard via http://localhost:<port> (or the configured hostname) — browsers refuse WebAuthn on raw IP addresses",
+        );
+    };
+    let (Some(cred_id), Some(client_data), Some(attestation)) = (
+        web_auth::b64url_decode(&parsed.id),
+        web_auth::b64url_decode(&parsed.response.client_data_json),
+        web_auth::b64url_decode(&parsed.response.attestation_object),
+    ) else {
+        return fail_bad("malformed credential fields");
+    };
+
+    // attestationObject → authData. fmt/attStmt are deliberately NOT
+    // verified (attestation: "none"); the trust anchor is the Tauri token
+    // plus the unlocked context.
+    let Some(auth_data) = web_auth::attestation_auth_data(&attestation) else {
+        return fail_bad("malformed attestation object");
+    };
+    let Some(rp_hash) = web_auth::auth_data_rp_id_hash(auth_data) else {
+        return fail_bad("malformed authenticator data");
+    };
+    if !web_auth::ct_eq(rp_hash, &sha256(rp_id.as_bytes())) {
+        return fail_bad("authenticator rpId does not match this origin");
+    }
+    if !web_auth::auth_data_user_present(auth_data) {
+        return fail_bad("authenticator did not confirm user presence");
+    }
+    let Some((raw_cred_id, cose)) = web_auth::extract_attested(auth_data) else {
+        return fail_bad("malformed attested credential data");
+    };
+    if web_auth::cose_p256_from_bytes(cose).is_none() {
+        return fail_bad("credential public key must be ES256 (P-256)");
+    }
+    if !web_auth::ct_eq(raw_cred_id, &cred_id) {
+        return fail_bad("credential id mismatch");
+    }
+
+    // clientDataJSON: ceremony type, origin, challenge — the challenge is
+    // consumed atomically here (registration challenges share the unlock
+    // table and its TTL discipline).
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&client_data) else {
+        return fail_bad("malformed client data");
+    };
+    if v["type"] != "webauthn.create" {
+        return fail_bad("wrong ceremony type");
+    }
+    let Some(origin) = v["origin"].as_str() else {
+        return fail_bad("client data missing origin");
+    };
+    if !allowed_origins(dash.port, &dash.host)
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(origin))
+    {
+        return fail_bad("origin not allowed");
+    }
+    let Some(challenge) = v["challenge"].as_str() else {
+        return fail_bad("client data missing challenge");
+    };
+    if !dash.auth.consume_challenge(challenge, now) {
+        return fail_bad("challenge invalid or expired — re-request registration options");
+    }
+
+    let label = parsed
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("Security key")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let cred = web_auth::StoredCredential {
+        credential_id: web_auth::b64url_encode(&cred_id),
+        pubkey_cose: web_auth::b64url_encode(cose),
+        rp_id,
+        label,
+        created_at: web_auth::now_epoch_secs(),
+    };
+    let label = cred.label.clone();
+    if let Err(e) = web_auth::store_credential(dash.st.data_dir(), cred) {
+        return auth_error(StatusCode::CONFLICT, Box::leak(e.into_boxed_str()));
+    }
+    // Success burns the one-time window: exactly one key per mint.
+    dash.auth.consume_registration(&parsed.token, now);
+    auth_ok(serde_json::json!({ "label": label }))
+}
+
+/// SHA-256 for the WebAuthn digest work (rpIdHash comparison and the
+/// signature message). sha2 is already a direct dep — WD-1's download
+/// pinning uses it too.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().into()
 }
 
 /// Strip a request path to a safe relative asset path: no leading slash, no
@@ -556,6 +1116,88 @@ pub fn copy_dashboard_url(app: &tauri::AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
+// Tauri commands — the trust-anchor surface (window-only auth configuration)
+//
+// Invoke-shape contract (grep both sides when the frontend lands): JS sends
+// camelCase TOP-LEVEL keys — `invoke('remove_webauthn_key', { credentialId })`.
+// None of these commands exist on the HTTP surface; the web side can list
+// labels only (through SettingsView) and can never mutate auth config.
+// ---------------------------------------------------------------------------
+
+/// Settings ▸ "Register security key": open the ONE-TIME 10-minute
+/// registration window. The returned token is shown/copied in the dialog
+/// and pasted into the dashboard's registration form (the operator's real
+/// browser — WebKitGTK WebAuthn is deliberately avoided). Never persisted;
+/// minting again replaces the previous window; completing a registration
+/// burns it. Harmless when the listener is off (nothing can complete it).
+#[derive(Serialize)]
+pub struct KeyRegistrationOut {
+    pub token: String,
+    /// Unix seconds — display only.
+    pub expires_at: i64,
+}
+
+#[tauri::command]
+pub fn start_key_registration(app: tauri::AppHandle) -> Result<KeyRegistrationOut, String> {
+    let auth = app.state::<Arc<AuthStore>>();
+    auth.open_registration_window(web_auth::now_ms())
+        .map(|(token, expires_at)| KeyRegistrationOut { token, expires_at })
+        .ok_or_else(|| "could not mint a registration token".to_string())
+}
+
+/// A registered key as the SETTINGS WINDOW sees it (ids included — the
+/// window is the trust anchor and removal needs a stable handle). The HTTP
+/// settings-view carries labels only; this type never crosses the wire.
+#[derive(Serialize)]
+pub struct WebAuthnKeyOut {
+    pub credential_id: String,
+    pub label: String,
+    pub rp_id: String,
+    pub created_at: i64,
+}
+
+fn keys_out(dir: &Path) -> Vec<WebAuthnKeyOut> {
+    web_auth::list_credentials(dir)
+        .into_iter()
+        .map(|c| WebAuthnKeyOut {
+            credential_id: c.credential_id,
+            label: c.label,
+            rp_id: c.rp_id,
+            created_at: c.created_at,
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn list_webauthn_keys(app: tauri::AppHandle) -> Vec<WebAuthnKeyOut> {
+    let st = app.state::<Arc<contributor::AppState>>();
+    keys_out(st.data_dir())
+}
+
+/// Remove a key WITHOUT the key present — the lost-Yubikey escape hatch.
+/// Any auth-config weakening revokes live dashboard sessions.
+#[tauri::command]
+pub fn remove_webauthn_key(app: tauri::AppHandle, credential_id: String) -> Result<Vec<WebAuthnKeyOut>, String> {
+    let st = app.state::<Arc<contributor::AppState>>();
+    if !web_auth::remove_credential(st.data_dir(), &credential_id)? {
+        return Err("no such security key".to_string());
+    }
+    if let Some(auth) = app.try_state::<Arc<AuthStore>>() {
+        auth.revoke_all_sessions();
+    }
+    Ok(keys_out(st.data_dir()))
+}
+
+/// Revoke every live dashboard session after an auth-config change made
+/// through the window (password set/removed, key removed). Adding a key
+/// does NOT revoke — a live unlock stays valid.
+pub(crate) fn revoke_all_sessions(app: &tauri::AppHandle) {
+    if let Some(auth) = app.try_state::<Arc<AuthStore>>() {
+        auth.revoke_all_sessions();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests — in-process axum + reqwest against an ephemeral loopback port
 // (the FixtureServer doctrine: ephemeral port, real HTTP, no mocks of the
 // thing under test). The run/pause capture uses a bound-but-deaf socket as
@@ -610,6 +1252,7 @@ mod tests {
         base: String,
         token: String,
         port: u16,
+        auth: Arc<web_auth::AuthStore>,
         client: reqwest::Client,
     }
 
@@ -641,8 +1284,10 @@ mod tests {
         let listener = bind_loopback(0).await.expect("ephemeral bind");
         let port = listener.local_addr().expect("addr").port();
         let token = generate_token().expect("token");
+        let auth = Arc::new(web_auth::AuthStore::new());
         let dash = Arc::new(DashboardState {
             st,
+            auth: auth.clone(),
             token: token.clone(),
             port,
             host: host.to_string(),
@@ -650,14 +1295,18 @@ mod tests {
         });
         let app = build_router(dash);
         tauri::async_runtime::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("test server stopped cleanly");
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("test server stopped cleanly");
         });
         TestServer {
             base: format!("http://127.0.0.1:{port}"),
             token,
             port,
+            auth,
             client: reqwest::Client::builder().build().expect("client"),
         }
     }
@@ -1204,6 +1853,914 @@ mod tests {
         let with_host = allowed_origins(8420, "box.example.test");
         assert!(with_host.contains(&"https://box.example.test".to_string()));
         assert!(with_host.contains(&"http://box.example.test".to_string()));
+    }
+
+    // -----------------------------------------------------------------------
+    // WD-2 auth ceremony (route level)
+    //
+    // The P-256 keypair is generated IN-TEST from fixed scalars (valid:
+    // 1 and 2 are < the curve order) and the assertion/attestation COSE is
+    // crafted byte-for-byte, so the wrong-key/wrong-challenge/replay/
+    // wrong-rpId/wrong-origin legs exercise the real ES256 verification —
+    // no mocks of the thing under test (FixtureServer doctrine).
+    // -----------------------------------------------------------------------
+
+    /// Test-only canonical CBOR encoder (mirrors web_auth::tests::enc).
+    mod enc {
+        fn head(major: u8, len: u64) -> Vec<u8> {
+            let m = major << 5;
+            match len {
+                0..=23 => vec![m | len as u8],
+                24..=255 => vec![m | 24, len as u8],
+                256..=65535 => {
+                    let mut v = vec![m | 25];
+                    v.extend_from_slice(&(len as u16).to_be_bytes());
+                    v
+                }
+                _ => {
+                    let mut v = vec![m | 26];
+                    v.extend_from_slice(&(len as u32).to_be_bytes());
+                    v
+                }
+            }
+        }
+        pub fn uint(v: u64) -> Vec<u8> {
+            head(0, v)
+        }
+        pub fn nint(neg: i64) -> Vec<u8> {
+            head(1, (-neg - 1) as u64)
+        }
+        pub fn bytes(b: &[u8]) -> Vec<u8> {
+            let mut v = head(2, b.len() as u64);
+            v.extend_from_slice(b);
+            v
+        }
+        pub fn text(s: &str) -> Vec<u8> {
+            let mut v = head(3, s.len() as u64);
+            v.extend_from_slice(s.as_bytes());
+            v
+        }
+        pub fn map(mut pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+            let mut v = head(5, pairs.len() as u64);
+            for (k, val) in pairs.drain(..) {
+                v.extend(k);
+                v.extend(val);
+            }
+            v
+        }
+    }
+
+    /// The operator's real browser runs the ceremonies against localhost
+    /// (raw-IP rpIds are refused at registration — see the route), so every
+    /// ceremony request pins the Host header to the localhost form.
+    fn localhost_origin(port: u16) -> String {
+        format!("http://localhost:{port}")
+    }
+
+    /// Browser-shaped POST: JSON body, loopback origin, Host header, ?t=
+    /// token. `origin` is the full origin string (matches the Host used).
+    async fn post_json(
+        srv: &TestServer,
+        path: &str,
+        host: &str,
+        origin: &str,
+        token: Option<&str>,
+        body: String,
+    ) -> reqwest::Response {
+        let req = srv
+            .client
+            .post(format!("{}{path}", srv.base))
+            .query(&[("t", token.unwrap_or(""))])
+            .header(header::HOST, host)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body);
+        req.send().await.expect("post send")
+    }
+
+    fn fixed_scalar(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    fn sk(byte: u8) -> p256::ecdsa::SigningKey {
+        p256::ecdsa::SigningKey::from_bytes(p256::FieldBytes::from_slice(&fixed_scalar(byte)))
+            .expect("valid scalar")
+    }
+
+    fn sign_der(key: &p256::ecdsa::SigningKey, msg: &[u8]) -> Vec<u8> {
+        use p256::ecdsa::signature::SignatureEncoding;
+        let sig: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(key, msg);
+        sig.to_der().to_vec()
+    }
+
+    fn cose_key(x: &[u8], y: &[u8]) -> Vec<u8> {
+        enc::map(vec![
+            (enc::uint(1), enc::uint(2)),
+            (enc::uint(3), enc::nint(-7)),
+            (enc::nint(-1), enc::uint(1)),
+            (enc::nint(-2), enc::bytes(x)),
+            (enc::nint(-3), enc::bytes(y)),
+        ])
+    }
+
+    fn cose_for(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
+        let point = key.verifying_key().to_encoded_point(false);
+        let raw = point.as_ref();
+        cose_key(&raw[1..33], &raw[33..65])
+    }
+
+    /// clientDataJSON exactly as a browser emits it.
+    fn client_data(typ: &str, challenge: &str, origin: &str) -> String {
+        format!(
+            r#"{{"type":"{typ}","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#
+        )
+    }
+
+    /// Registration authData: rpIdHash ‖ UP ‖ count ‖ aaguid ‖ len ‖ id ‖ COSE.
+    fn reg_auth_data(rp: &str, cred_id: &[u8], cose: &[u8]) -> Vec<u8> {
+        let mut auth = Vec::new();
+        auth.extend_from_slice(&sha256(rp.as_bytes()));
+        auth.push(web_auth::FLAG_UP);
+        auth.extend_from_slice(&[0, 0, 0, 0]);
+        auth.extend_from_slice(&[0u8; 16]); // aaguid
+        auth.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+        auth.extend_from_slice(cred_id);
+        auth.extend_from_slice(cose);
+        auth
+    }
+
+    /// Unlock authData: rpIdHash ‖ UP ‖ count (exactly 37 bytes).
+    fn unlock_auth_data(rp: &str) -> Vec<u8> {
+        let mut auth = Vec::new();
+        auth.extend_from_slice(&sha256(rp.as_bytes()));
+        auth.push(web_auth::FLAG_UP);
+        auth.extend_from_slice(&[0, 0, 0, 0]);
+        auth
+    }
+
+    fn attestation_object(auth_data: &[u8]) -> Vec<u8> {
+        enc::map(vec![
+            (enc::text("fmt"), enc::text("none")),
+            (enc::text("attStmt"), enc::map(vec![])),
+            (enc::text("authData"), enc::bytes(auth_data)),
+        ])
+    }
+
+    const CRED_ID: &[u8] = &[0xA5u8; 24];
+
+    /// Register a key through the REAL routes (options → complete) using a
+    /// window token minted directly on the store. Returns the b64url id.
+    async fn register_key_via_routes(
+        srv: &TestServer,
+        dir: &Path,
+        label: &str,
+        key_byte: u8,
+    ) -> String {
+        let host = format!("localhost:{}", srv.port);
+        let origin = localhost_origin(srv.port);
+        let (token, _) = srv
+            .auth
+            .open_registration_window(web_auth::now_ms())
+            .expect("window");
+        let resp = post_json(
+            srv,
+            "/api/auth/register/options",
+            &host,
+            &origin,
+            Some(&srv.token),
+            serde_json::json!({ "token": token }).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "register options");
+        let opts: serde_json::Value = resp.json().await.expect("options json");
+        assert_eq!(opts["rp"]["id"], "localhost", "rpId derived from Host");
+        let challenge = opts["challenge"].as_str().expect("challenge").to_string();
+
+        let key = sk(key_byte);
+        let cdata = client_data("webauthn.create", &challenge, &origin);
+        let attestation = attestation_object(&reg_auth_data("localhost", CRED_ID, &cose_for(&key)));
+        let body = serde_json::json!({
+            "token": token,
+            "label": label,
+            "id": web_auth::b64url_encode(CRED_ID),
+            "response": {
+                "clientDataJSON": web_auth::b64url_encode(cdata.as_bytes()),
+                "attestationObject": web_auth::b64url_encode(&attestation),
+            },
+            "type": "public-key",
+        });
+        let resp = post_json(
+            srv,
+            "/api/auth/register/complete",
+            &host,
+            &origin,
+            Some(&srv.token),
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "register complete");
+        let out: serde_json::Value = resp.json().await.expect("complete json");
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["label"], label);
+        // Persisted shape on disk, 0600.
+        let keys = web_auth::list_credentials(dir);
+        assert_eq!(keys.len(), 1, "one credential stored");
+        assert_eq!(keys[0].label, label);
+        assert_eq!(keys[0].rp_id, "localhost");
+        web_auth::b64url_encode(CRED_ID)
+    }
+
+    /// Craft an unlock assertion and POST it. Returns the response.
+    /// `origin_hdr` is the Origin HEADER (the browser's, gate-checked);
+    /// `cdata_origin` goes INSIDE clientDataJSON (what the ceremony
+    /// verifies) — split so the forged-client-data leg can hold the header
+    /// allowed while the embedded origin lies.
+    async fn attempt_unlock(
+        srv: &TestServer,
+        cred_id_b64: &str,
+        challenge: &str,
+        origin_hdr: &str,
+        cdata_origin: &str,
+        rp: &str,
+        key_byte: u8,
+    ) -> reqwest::Response {
+        let host = format!("localhost:{}", srv.port);
+        let key = sk(key_byte);
+        let auth_data = unlock_auth_data(rp);
+        let cdata = client_data("webauthn.get", challenge, cdata_origin);
+        let mut message = auth_data.clone();
+        message.extend_from_slice(&sha256(cdata.as_bytes()));
+        let body = serde_json::json!({
+            "id": cred_id_b64,
+            "response": {
+                "clientDataJSON": web_auth::b64url_encode(cdata.as_bytes()),
+                "authenticatorData": web_auth::b64url_encode(&auth_data),
+                "signature": web_auth::b64url_encode(&sign_der(&key, &message)),
+            },
+            "type": "public-key",
+        });
+        post_json(
+            srv,
+            "/api/auth/webauthn/verify",
+            &host,
+            origin_hdr,
+            Some(&srv.token),
+            body.to_string(),
+        )
+        .await
+    }
+
+    /// Unlock challenge straight from the route.
+    async fn mint_challenge_via_route(srv: &TestServer) -> String {
+        let host = format!("localhost:{}", srv.port);
+        let resp = post_json(
+            srv,
+            "/api/auth/options",
+            &host,
+            &localhost_origin(srv.port),
+            Some(&srv.token),
+            "{}".to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "options");
+        let v: serde_json::Value = resp.json().await.expect("options json");
+        assert_eq!(v["webauthn_enabled"], true);
+        v["challenge"].as_str().expect("challenge").to_string()
+    }
+
+    #[test]
+    fn webauthn_register_then_unlock_happy_path() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-wa-happy-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            let cred_id = register_key_via_routes(&srv, &dir, "Yubikey A", 1).await;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(web_auth::keys_path(&dir))
+                    .expect("keys meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "keys file carries credentials-class perms");
+            }
+
+            // Unlock: real ES256 assertion against the stored COSE key.
+            let challenge = mint_challenge_via_route(&srv).await;
+            let origin = localhost_origin(srv.port);
+            let resp = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1)
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "unlock accepted");
+            let out: serde_json::Value = resp.json().await.expect("unlock json");
+            assert_eq!(out["ok"], true);
+            let session = out["token"].as_str().expect("session token").to_string();
+
+            // Session grants everything…
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::OK, "session reads status");
+            // …while the bootstrap token is now LOCKED OUT of data routes.
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "bootstrap locked out");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn webauthn_unlock_negative_matrix() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-wa-neg-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            let cred_id = register_key_via_routes(&srv, &dir, "key", 1).await;
+            let origin = localhost_origin(srv.port);
+
+            // Wrong KEY: same challenge, signed by a different keypair.
+            let challenge = mint_challenge_via_route(&srv).await;
+            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 2).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong key fails");
+
+            // Wrong CHALLENGE: well-formed but never minted.
+            let challenge = web_auth::b64url_encode(&[0u8; 32]);
+            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "unknown challenge fails");
+
+            // Wrong rpId: authenticator hashed "evil.test", key registered for localhost.
+            let challenge = mint_challenge_via_route(&srv).await;
+            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "evil.test", 1).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "rpId mismatch fails");
+
+            // Wrong ORIGIN inside clientDataJSON (the Origin HEADER is a
+            // different gate — a forged header is 403'd before the ceremony
+            // even runs; this leg proves the embedded origin is verified
+            // too). Header allowed, embedded origin evil.
+            let challenge = mint_challenge_via_route(&srv).await;
+            let r = attempt_unlock(
+                &srv,
+                &cred_id,
+                &challenge,
+                &origin,
+                "https://evil.example.test",
+                "localhost",
+                1,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "origin mismatch fails");
+            // A forged ORIGIN HEADER itself dies even earlier, at the
+            // browser gate (403), before any ceremony parsing.
+            let challenge = mint_challenge_via_route(&srv).await;
+            let r = attempt_unlock(
+                &srv,
+                &cred_id,
+                &challenge,
+                "https://evil.example.test",
+                &origin,
+                "localhost",
+                1,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "forged origin header 403");
+
+            // Unknown credential id.
+            let challenge = mint_challenge_via_route(&srv).await;
+            let r = attempt_unlock(
+                &srv,
+                &web_auth::b64url_encode(&[0x11u8; 24]),
+                &challenge,
+                &origin,
+                &origin,
+                "localhost",
+                1,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "unknown credential fails");
+            // …with the SAME uniform error body (no enumeration oracle).
+            let body = r.json::<serde_json::Value>().await.expect("body");
+            assert_eq!(body["error"], "invalid credentials");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn webauthn_challenge_replay_refused() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-wa-replay-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            let cred_id = register_key_via_routes(&srv, &dir, "key", 1).await;
+
+            // First verify wins…
+            let challenge = mint_challenge_via_route(&srv).await;
+            let origin = localhost_origin(srv.port);
+            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1)
+                .await;
+            assert_eq!(r.status(), StatusCode::OK, "first verify passes");
+            // …the replayed challenge is dead even for a perfect signature.
+            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1)
+                .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "replay refused");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn password_route_unlock_and_rate_limit() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-pw-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            web_auth::set_password(&dir, Some("test-dashboard-pw")).expect("set pw");
+
+            // Wrong password → uniform 401, no echo of the attempt.
+            let r = post_password(&srv, "wrong-guess").await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong password");
+            let body = r.json::<serde_json::Value>().await.expect("body");
+            assert_eq!(body["error"], "invalid credentials");
+            assert!(!body["error"].as_str().unwrap().contains("wrong-guess"));
+
+            // Gate BEFORE verify: a correct password within the growing
+            // delay window is STILL refused (429), with a Retry-After.
+            let r = post_password(&srv, "test-dashboard-pw").await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "gated before verify");
+            assert!(r.headers().get(header::RETRY_AFTER).is_some(), "Retry-After present");
+
+            // A second wrong guess is gated too (no fresh Argon2 work).
+            let r = post_password(&srv, "wrong-again").await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "still gated");
+
+            // Bootstrap is locked out of data routes the moment a password
+            // exists — even before any unlock.
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "bootstrap locked out");
+
+            // After the 1 s delay window elapses, the correct password
+            // mints a session.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let r = post_password(&srv, "test-dashboard-pw").await;
+            assert_eq!(r.status(), StatusCode::OK, "correct password accepted");
+            let body: serde_json::Value = r.json().await.expect("body");
+            let session = body["token"].as_str().expect("token").to_string();
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::OK, "session reads status");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Password unlock against the loopback form (127.0.0.1 Host/Origin).
+    async fn post_password(srv: &TestServer, pw: &str) -> reqwest::Response {
+        let host = format!("127.0.0.1:{}", srv.port);
+        let origin = format!("http://127.0.0.1:{}", srv.port);
+        post_json(
+            srv,
+            "/api/auth/password",
+            &host,
+            &origin,
+            Some(&srv.token),
+            serde_json::json!({ "password": pw }).to_string(),
+        )
+        .await
+    }
+
+    /// GET /api/status with an optional `?t=` token and/or Bearer session.
+    async fn get_status_as(
+        srv: &TestServer,
+        token: Option<&str>,
+        bearer: Option<&str>,
+    ) -> reqwest::Response {
+        let mut r = srv.client.get(format!("{}/api/status", srv.base));
+        if let Some(t) = token {
+            r = r.query(&[("t", t)]);
+        }
+        if let Some(b) = bearer {
+            r = r.header(header::AUTHORIZATION, format!("Bearer {b}"));
+        }
+        r.send().await.expect("get")
+    }
+
+    #[test]
+    fn middleware_bootstrap_backcompat_and_lockout() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-mw-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+
+            // Neither method enabled → WD-1 back-compat, verbatim.
+            let r = get_status_as(&srv, Some(&srv.token), None).await;
+            assert_eq!(r.status(), StatusCode::OK, "bootstrap back-compat (no methods)");
+
+            // Password lands → bootstrap loses data routes…
+            web_auth::set_password(&dir, Some("test-dashboard-pw")).expect("set pw");
+            let r = get_status_as(&srv, Some(&srv.token), None).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "bootstrap locked (method on)");
+            // …keeps the ceremony surface…
+            let host = format!("127.0.0.1:{}", srv.port);
+            let r = post_json(
+                &srv,
+                "/api/auth/options",
+                &host,
+                &format!("http://127.0.0.1:{}", srv.port),
+                Some(&srv.token),
+                "{}".to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "ceremony reachable while locked");
+            let v: serde_json::Value = r.json().await.expect("json");
+            assert_eq!(v["password_enabled"], true);
+            assert_eq!(v["webauthn_enabled"], false);
+            assert!(v["challenge"].is_null(), "no challenge minted for keys-off");
+            // …and registration requires an unlocked context, not just the
+            // bootstrap token.
+            let (tok, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let r = post_json(
+                &srv,
+                "/api/auth/register/options",
+                &host,
+                &format!("http://127.0.0.1:{}", srv.port),
+                Some(&srv.token),
+                serde_json::json!({ "token": tok }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "locked bootstrap cannot register");
+
+            // A session (minted on the store — the unlock ceremonies prove
+            // the mint path above) grants everything.
+            let (session, _) = srv.auth.mint_session(web_auth::now_ms()).expect("session");
+            let r = get_status_as(&srv, None, Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::OK, "session unlocks data routes");
+
+            // Garbage tokens still 401 everywhere.
+            let junk = "ab".repeat(32);
+            let r = get_status_as(&srv, Some(&junk), None).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "junk token");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn registration_window_routes_refuse_used_bogus_and_ip_hosts() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-reg-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            let host = format!("localhost:{}", srv.port);
+            let origin = localhost_origin(srv.port);
+
+            // No window open: a junk token refuses at options AND complete.
+            let junk = web_auth::b64url_encode(&[7u8; 32]);
+            let r = post_json(
+                &srv,
+                "/api/auth/register/options",
+                &host,
+                &origin,
+                Some(&srv.token),
+                serde_json::json!({ "token": junk }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "junk window token");
+            let r = post_json(
+                &srv,
+                "/api/auth/register/complete",
+                &host,
+                &origin,
+                Some(&srv.token),
+                serde_json::json!({ "token": junk, "id": "", "response": {} }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "junk token at complete");
+
+            // Raw-IP Host: registration refuses with the localhost pointer
+            // (browsers reject IP rpIds — minting unusable options would be
+            // a confusing failure).
+            let (token, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let ip_host = format!("127.0.0.1:{}", srv.port);
+            let r = post_json(
+                &srv,
+                "/api/auth/register/options",
+                &ip_host,
+                &format!("http://127.0.0.1:{}", srv.port),
+                Some(&srv.token),
+                serde_json::json!({ "token": token }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "IP host refused");
+            let body = r.json::<serde_json::Value>().await.expect("body");
+            assert!(
+                body["error"].as_str().unwrap().contains("localhost"),
+                "error points at the localhost form"
+            );
+
+            // Valid window through the routes: complete once, then the
+            // token is DEAD (used) for both further completes and options.
+            let cred_id = register_key_via_routes(&srv, &dir, "one", 1).await;
+            assert!(!cred_id.is_empty());
+            // A key now exists → the gate is active → a second registration
+            // needs an UNLOCKED session, not just the bootstrap token.
+            let r = post_json(
+                &srv,
+                "/api/auth/register/options",
+                &host,
+                &origin,
+                Some(&srv.token),
+                serde_json::json!({ "token": web_auth::b64url_encode(&[1u8; 32]) }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "locked bootstrap cannot re-register");
+            let (session, _) = srv.auth.mint_session(web_auth::now_ms()).expect("session");
+
+            // Re-complete with a FRESH window and the UNLOCKED session, same
+            // credential id → conflict (already registered), not a silent
+            // overwrite.
+            let (token2, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let resp = post_json(
+                &srv,
+                "/api/auth/register/options",
+                &host,
+                &origin,
+                Some(&session),
+                serde_json::json!({ "token": token2 }).to_string(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "fresh window still valid");
+            let opts: serde_json::Value = resp.json().await.expect("json");
+            // excludeCredentials carries the existing id.
+            assert_eq!(opts["excludeCredentials"][0]["id"], cred_id, "existing key excluded");
+            let challenge = opts["challenge"].as_str().expect("challenge").to_string();
+            let key = sk(1);
+            let cdata = client_data("webauthn.create", &challenge, &origin);
+            let attestation = attestation_object(&reg_auth_data("localhost", CRED_ID, &cose_for(&key)));
+            let body = serde_json::json!({
+                "token": token2,
+                "label": "dupe",
+                "id": cred_id,
+                "response": {
+                    "clientDataJSON": web_auth::b64url_encode(cdata.as_bytes()),
+                    "attestationObject": web_auth::b64url_encode(&attestation),
+                },
+                "type": "public-key",
+            });
+            let r = post_json(
+                &srv,
+                "/api/auth/register/complete",
+                &host,
+                &origin,
+                Some(&session),
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::CONFLICT, "duplicate credential refused");
+
+            // The window was NOT burned by the failed duplicate — retrying
+            // with a DIFFERENT credential id succeeds (transient failure
+            // recovery), and THAT success burns it.
+            let other_id: &[u8] = &[0x3Cu8; 24];
+            let challenge = mint_options_challenge(&srv, &host, &origin, &session, &token2).await;
+            let cdata = client_data("webauthn.create", &challenge, &origin);
+            let attestation = attestation_object(&reg_auth_data("localhost", other_id, &cose_for(&key)));
+            let body = serde_json::json!({
+                "token": token2,
+                "label": "two",
+                "id": web_auth::b64url_encode(other_id),
+                "response": {
+                    "clientDataJSON": web_auth::b64url_encode(cdata.as_bytes()),
+                    "attestationObject": web_auth::b64url_encode(&attestation),
+                },
+                "type": "public-key",
+            });
+            let r = post_json(
+                &srv,
+                "/api/auth/register/complete",
+                &host,
+                &origin,
+                Some(&session),
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "second key registers");
+            assert_eq!(web_auth::list_credentials(&dir).len(), 2, "two keys stored");
+            // Used token now refuses options.
+            let r = post_json(
+                &srv,
+                "/api/auth/register/options",
+                &host,
+                &origin,
+                Some(&session),
+                serde_json::json!({ "token": token2 }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "used token refuses");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Options with a SPECIFIC window token (used by the two-key leg).
+    async fn mint_options_challenge(
+        srv: &TestServer,
+        host: &str,
+        origin: &str,
+        auth_token: &str,
+        window_token: &str,
+    ) -> String {
+        let resp = post_json(
+            srv,
+            "/api/auth/register/options",
+            host,
+            origin,
+            Some(auth_token),
+            serde_json::json!({ "token": window_token }).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "options for window");
+        let v: serde_json::Value = resp.json().await.expect("json");
+        v["challenge"].as_str().expect("challenge").to_string()
+    }
+
+    #[test]
+    fn lock_route_revokes_the_calling_session() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-lock-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            web_auth::set_password(&dir, Some("test-dashboard-pw")).expect("set pw");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await; // no gate record yet
+
+            let host = format!("127.0.0.1:{}", srv.port);
+            let origin = format!("http://127.0.0.1:{}", srv.port);
+            let r = post_json(
+                &srv,
+                "/api/auth/password",
+                &host,
+                &origin,
+                Some(&srv.token),
+                serde_json::json!({ "password": "test-dashboard-pw" }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "unlock");
+            let v: serde_json::Value = r.json().await.expect("json");
+            let session = v["token"].as_str().expect("token").to_string();
+
+            // Lock with the bootstrap token: no session → refused.
+            let r = post_json(
+                &srv,
+                "/api/auth/lock",
+                &host,
+                &origin,
+                Some(&srv.token),
+                "{}".to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "bootstrap has no session to lock");
+
+            // Lock with the session itself → revoked; next read 401s.
+            let r = srv
+                .client
+                .post(format!("{}/api/auth/lock", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .header(header::HOST, host.clone())
+                .header(header::ORIGIN, origin.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .body("{}")
+                .send()
+                .await
+                .expect("lock");
+            assert_eq!(r.status(), StatusCode::OK, "lock accepted");
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "revoked session dead");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn settings_view_scrubs_auth_material() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-scrub2-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            web_auth::set_password(&dir, Some("test-dashboard-pw")).expect("set pw");
+            let cose = {
+                let key = sk(1);
+                let point = key.verifying_key().to_encoded_point(false);
+                let raw = point.as_ref();
+                cose_key(&raw[1..33], &raw[33..65])
+            };
+            web_auth::store_credential(
+                &dir,
+                web_auth::StoredCredential {
+                    credential_id: web_auth::b64url_encode(CRED_ID),
+                    pubkey_cose: web_auth::b64url_encode(&cose),
+                    rp_id: "localhost".to_string(),
+                    label: "Yubikey A".to_string(),
+                    created_at: 1_700_000_000,
+                },
+            )
+            .expect("store");
+
+            // A session (bootstrap is locked out with methods enabled).
+            let (session, _) = srv.auth.mint_session(web_auth::now_ms()).expect("session");
+            let r = srv
+                .client
+                .get(format!("{}/api/settings-view", srv.base))
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            let body = r.text().await.expect("body");
+            let v: serde_json::Value = serde_json::from_str(&body).expect("parse");
+            assert_eq!(v["web_dashboard_password_set"], true, "presence flag carried");
+            let creds = v["webauthn_credentials"].as_array().expect("array");
+            assert_eq!(creds.len(), 1);
+            assert_eq!(creds[0]["label"], "Yubikey A", "label visible");
+            assert_eq!(creds[0]["created_at"], 1_700_000_000);
+            assert!(creds[0].get("credential_id").is_none(), "id never in view");
+            assert!(creds[0].get("pubkey_cose").is_none(), "pubkey never in view");
+            // Scrub: neither the credential id, the COSE bytes, nor any
+            // password material appear anywhere in the payload.
+            assert!(!body.contains(&web_auth::b64url_encode(CRED_ID)));
+            assert!(!body.contains(&web_auth::b64url_encode(&cose)[..16]));
+            assert!(!body.contains("test-dashboard-pw"));
+            assert!(!body.contains("argon2id"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
 

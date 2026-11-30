@@ -72,6 +72,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::settings::{self, FieldError, GuiSettings, LlmMode};
 use crate::sidecar::{self, LaneState, LaneStatus, DEFAULT_MODEL};
+use crate::web_auth;
 
 pub const TRAY_ID: &str = "lh-contributor-tray";
 
@@ -1665,6 +1666,22 @@ pub struct SettingsView {
     /// Public hostname for the Host/Origin allow-list + tray URL; empty =
     /// loopback-only. Never influences the bind address.
     pub web_dashboard_host: String,
+    /// WD-2 auth facts, presence-only (same scrub discipline as
+    /// api_key_present): the password hash and the credential ids/public
+    /// keys NEVER appear anywhere in this view — the web side sees neither
+    /// secret material.
+    pub web_dashboard_password_set: bool,
+    /// Registered security keys as {label, created_at} — labels only.
+    pub webauthn_credentials: Vec<WebAuthnCredView>,
+}
+
+/// One registered security key as the (scrubbed) settings view shows it.
+/// No credential id, no public key — those exist only in the 0600 file and
+/// the Tauri window's management list.
+#[derive(Serialize)]
+pub struct WebAuthnCredView {
+    pub label: String,
+    pub created_at: i64,
 }
 
 #[derive(Serialize)]
@@ -1726,6 +1743,12 @@ pub struct SettingsInput {
     /// llm_api_key.json (0600, same protection class as credentials.json) —
     /// never settings.json, never echoed back in any view.
     pub llm_api_key: Option<String>,
+    /// Dashboard unlock password (WD-2): EXACT api-key semantics —
+    /// Some(non-empty) sets, Some("") removes, None leaves it untouched.
+    /// The value is hashed (Argon2id) into web_dashboard_auth.json (0600) —
+    /// never settings.json, never a view, never a log line. Setting or
+    /// removing revokes all live dashboard sessions.
+    pub web_dashboard_password: Option<String>,
 }
 
 /// Apply a partial update onto the current settings. Validation of the
@@ -1879,6 +1902,14 @@ pub(crate) fn settings_view(st: &AppState) -> SettingsView {
         web_dashboard_enabled: s.web_dashboard_enabled,
         web_dashboard_port: s.web_dashboard_port,
         web_dashboard_host: s.web_dashboard_host.clone(),
+        web_dashboard_password_set: web_auth::password_present(&st.data_dir),
+        webauthn_credentials: web_auth::list_credentials(&st.data_dir)
+            .into_iter()
+            .map(|c| WebAuthnCredView {
+                label: c.label,
+                created_at: c.created_at,
+            })
+            .collect(),
         staging_mode,
         public_key_configured: !stored_key.is_empty(),
         public_key_tail: if stored_key.len() >= 6 {
@@ -2472,6 +2503,14 @@ pub fn save_settings(
         settings::write_llm_key(&st.data_dir, Some(key))
             .map_err(|e| FieldError::new("llm_api_key", e))?;
     }
+    // Dashboard password (WD-2): same first-write ordering as the API key,
+    // own 0600 file, Argon2id hash only. Any set/remove also revokes every
+    // live dashboard session (config changed; unlocks must re-earn).
+    if let Some(pw) = &input.web_dashboard_password {
+        web_auth::set_password(&st.data_dir, Some(pw))
+            .map_err(|e| FieldError::new("web_dashboard_password", e))?;
+        crate::web_dashboard::revoke_all_sessions(&app);
+    }
     // Launch-at-login intent changed: write the OS entry FIRST. If the OS
     // write fails the save aborts before settings.json is touched, so the
     // file can never advertise an autostart state the OS does not actually
@@ -2739,6 +2778,7 @@ mod tests {
             local_model: None,
             autostart: None,
             llm_api_key: None,
+            web_dashboard_password: None,
         };
         let merged = merge_settings(&current, &input);
         assert!(merged.validate().is_ok());
@@ -2767,6 +2807,7 @@ mod tests {
             local_model: None,
             autostart: None,
             llm_api_key: None,
+            web_dashboard_password: None,
         };
         let merged_off = merge_settings(&current, &off);
         assert_eq!(merged_off.validate().unwrap_err().field, "capabilities");
@@ -2804,6 +2845,7 @@ mod tests {
                 ctx_tokens: None,
             }),
             llm_api_key: None,
+            web_dashboard_password: None,
             autostart: None,
         };
         // The 9B opt-in id survives the merge exactly.
@@ -2843,6 +2885,7 @@ mod tests {
                 capabilities: None,
                 schedule: None,
                     llm_api_key: None,
+                    web_dashboard_password: None,
                 autostart: None,
             },
         );
@@ -2877,6 +2920,7 @@ mod tests {
             local_model: None,
             autostart,
             llm_api_key: None,
+            web_dashboard_password: None,
         };
         assert!(merge_settings(&base, &input(None)).autostart, "absent keeps true");
         assert!(!merge_settings(&base, &input(Some(false))).autostart);
@@ -3132,6 +3176,7 @@ mod tests {
             local_model: None,
             autostart: None,
             llm_api_key: None,
+            web_dashboard_password: None,
         };
 
         // None (untouched field): the stored override survives.

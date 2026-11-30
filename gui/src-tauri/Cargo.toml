@@ -60,6 +60,16 @@ axum = "0.8"
 # dep so this crate may call `fill` itself (same zero-cost precedent as
 # chrono).
 getrandom = "0.3"
+# WD-2 auth subsystem — dashboard unlock credentials. Both crypto crates
+# are pure Rust (the Windows cross-target check runs as new-dep insurance):
+# - argon2: Argon2id verifier for the dashboard password (own 0600 file).
+# - p256: ES256 WebAuthn assertion verification against stored COSE keys.
+# - base64: already compiles in this tree (0.23.1 via reqwest/tower chains)
+#   — a direct dep for the b64url credential-id / COSE / clientDataJSON
+#   encodings, zero extra compile (same zero-cost precedent as chrono).
+argon2 = "0.5"
+p256 = "0.13"
+base64 = "0.23"
 
 [target.'cfg(windows)'.dependencies]
 # "Can I AI?" Windows probe half: DXGI DedicatedVideoMemory + GlobalMemoryStatusEx.
