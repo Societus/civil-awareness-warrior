@@ -6,6 +6,7 @@ mod contributor;
 mod hardware;
 mod settings;
 mod sidecar;
+mod web_auth;
 mod web_dashboard;
 
 use std::sync::Arc;
@@ -159,6 +160,9 @@ fn main() {
             contributor::check_binary_update,
             contributor::install_binary_update,
             contributor::remove_installed_binary,
+            web_dashboard::start_key_registration,
+            web_dashboard::list_webauthn_keys,
+            web_dashboard::remove_webauthn_key,
             hardware::check_hardware,
             contributor::quit_app
         ])
