@@ -179,3 +179,17 @@ export function b64urlToBytes(s) {
 	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
 	return out;
 }
+
+/**
+ * bytes → unpadded base64url (RFC 4648 §5) — the encode half of the
+ * WebAuthn wire. `navigator.credentials` hands back ArrayBuffers; the
+ * daemon's ceremony routes expect b64url strings for those fields.
+ * @param {ArrayBuffer | ArrayBufferView} buf
+ * @returns {string}
+ */
+export function bytesToB64url(buf) {
+	const u8 = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+	let bin = '';
+	for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+	return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}

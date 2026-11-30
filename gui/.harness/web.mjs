@@ -1,14 +1,21 @@
 // WD-3 web-transport harness: mounts the REAL page/dialog/lock-screen
-// components in jsdom with a mocked daemon (fetch stub) and proves the four
-// behaviors the card names:
-//   page       — focus-gated polling (hidden/unfocused → ZERO fetches +
-//                honest "paused (background)" pill), web run/pause (pending
-//                label on the button + inline result), web-mode chrome
-//                (banner, no Quit, read-only dry run), b64url vectors
+// components in jsdom with a mocked daemon (fetch stub) and proves the
+// behaviors the card names (plus the WD-F1/F2 red-team bites):
+//   page       — b64url decode + encode vectors, focus-gated polling
+//                (hidden/unfocused → ZERO fetches + honest "paused
+//                (background)" pill), web run/pause (pending label on the
+//                button + inline result), web-mode chrome (banner, no
+//                Quit, read-only dry run)
 //   lockflow   — Lock button with a live session → POST /api/auth/lock →
 //                session cleared, bootstrap kept
 //   lockscreen — password unlock: 401 / 429 + Retry-After / success →
-//                onUnlocked(token, expires_at)
+//                onUnlocked(token, expires_at); WD-F2 bite: a stubbed
+//                navigator.credentials returning real ArrayBuffers must
+//                reach /api/auth/webauthn/verify as non-empty b64url
+//                strings on every response.* field
+//   webhost    — WD-F1 bite: mounting from a configured-host URL carrying
+//                ?t= runs the REAL dashboard (detectMode 'web', no
+//                .demo-tag, live status fetches) — never the demo
 //   dialog     — the REAL dialog mounted with mode='web' renders NO write
 //                affordance (harness BITES — see the task report), auth
 //                facts rendered, registration flow: token → options →
@@ -22,7 +29,7 @@
 // Run with:      node --conditions=browser .harness/web.mjs
 import { spawnSync } from 'node:child_process';
 
-const PHASES = ['page', 'lockflow', 'lockscreen', 'dialog'];
+const PHASES = ['page', 'lockflow', 'lockscreen', 'webhost', 'dialog'];
 const phaseArg = process.argv.find((a) => a.startsWith('--phase='));
 
 if (!phaseArg) {
@@ -222,6 +229,18 @@ if (PHASE === 'page') {
 		'b64url decode accepts - and _',
 		JSON.stringify([...transport.b64urlToBytes('-_-_')])
 	);
+	// Encode half (WD-F2): bytes → unpadded b64url, the inverse direction.
+	check(
+		transport.bytesToB64url(new Uint8Array([251, 255, 191])) === '-_-_',
+		'bytesToB64url encodes unpadded b64url',
+		transport.bytesToB64url(new Uint8Array([251, 255, 191]))
+	);
+	check(transport.bytesToB64url(new ArrayBuffer(0)) === '', 'bytesToB64url encodes empty input');
+	const rt = crypto.getRandomValues(new Uint8Array(64));
+	check(
+		JSON.stringify([...transport.b64urlToBytes(transport.bytesToB64url(rt))]) === JSON.stringify([...rt]),
+		'bytesToB64url round-trips b64urlToBytes'
+	);
 
 	freshDom(`http://127.0.0.1:8420/?t=${BOOTSTRAP}&keep=1`);
 	const router = makeFetchRouter();
@@ -333,7 +352,7 @@ if (PHASE === 'lockscreen') {
 	];
 	router.on((path, init) => {
 		if (path.endsWith('/api/auth/options')) {
-			return jsonResponse({ challenge: b64u('0123456789abcdef0123456789abcdef'), password_enabled: true, webauthn_enabled: false });
+			return jsonResponse({ challenge: b64u('0123456789abcdef0123456789abcdef'), password_enabled: true, webauthn_enabled: true });
 		}
 		if (path.endsWith('/api/auth/password')) {
 			return pwQueue.shift()?.res ?? jsonResponse({ ok: false, error: 'invalid credentials' }, { status: 401 });
@@ -342,10 +361,10 @@ if (PHASE === 'lockscreen') {
 	});
 	globalThis.fetch = router.fetch;
 
-	const { mount } = await import('svelte');
+	const { mount, unmount } = await import('svelte');
 	const { default: LockScreen } = await import('./lockscreen.client.js');
 	let unlockedWith = /** @type {any} */ (null);
-	mount(LockScreen, {
+	const screen = mount(LockScreen, {
 		target: document.getElementById('app'),
 		props: { flags: { password_enabled: true, webauthn_enabled: false }, onUnlocked: (t, e) => (unlockedWith = { t, e }) }
 	});
@@ -375,6 +394,103 @@ if (PHASE === 'lockscreen') {
 		'success handed token + expires_at to onUnlocked',
 		JSON.stringify(unlockedWith)
 	);
+	unmount(screen);
+	await sleep(100);
+
+	// ── WD-F2 bite: the ceremony forwards b64url STRINGS, not buffers ──
+	// jsdom has no navigator.credentials; stub it with REAL ArrayBuffers,
+	// exactly what a browser hands the component. Without the bytesToB64url
+	// encode step the verify body carries raw ArrayBuffers (which
+	// JSON.stringify to {}), and every assertion below fails.
+	let capturedVerify = /** @type {any} */ (null);
+	Object.defineProperty(globalThis, 'navigator', {
+		configurable: true,
+		value: {
+			credentials: {
+				get: async () => ({
+					id: 'AAAA',
+					response: {
+						clientDataJSON: new ArrayBuffer(4),
+						authenticatorData: new ArrayBuffer(4),
+						signature: new ArrayBuffer(8)
+					}
+				})
+			}
+		}
+	});
+	router.on((path, init) => {
+		if (path.endsWith('/api/auth/webauthn/verify') && init.method === 'POST') {
+			capturedVerify = JSON.parse(init.body);
+			return jsonResponse({ ok: true, token: 'sess-key-1', expires_at: 456 });
+		}
+		return null;
+	});
+	let unlockedByKey = /** @type {any} */ (null);
+	const keyScreen = mount(LockScreen, {
+		target: document.getElementById('app'),
+		props: { flags: { password_enabled: true, webauthn_enabled: true }, onUnlocked: (t, e) => (unlockedByKey = { t, e }) }
+	});
+	await sleep(200);
+	const keyBtn = buttonByText('Unlock with security key');
+	check(!!keyBtn, 'security-key button rendered when webauthn_enabled=true');
+	check(!!navigator.credentials, 'navigator.credentials stub in place');
+	if (keyBtn) {
+		click(keyBtn);
+		await sleep(400);
+		check(
+			unlockedByKey?.t === 'sess-key-1' && unlockedByKey?.e === 456,
+			'key unlock handed token + expires_at to onUnlocked',
+			JSON.stringify(unlockedByKey)
+		);
+		check(router.count('/api/auth/webauthn/verify') === 1, 'POST /api/auth/webauthn/verify fired');
+	}
+	check(!!capturedVerify, 'verify route captured the forwarded assertion body');
+	const forwarded = capturedVerify?.response ?? {};
+	for (const field of ['clientDataJSON', 'authenticatorData', 'signature']) {
+		const v = forwarded[field];
+		check(
+			typeof v === 'string' && v.length > 0 && /^[A-Za-z0-9_-]+$/.test(v),
+			`forwarded response.${field} is a non-empty b64url string (WD-F2)`,
+			JSON.stringify(v)
+		);
+	}
+	unmount(keyScreen);
+}
+
+if (PHASE === 'webhost') {
+	// WD-F1 bite: the tray's HOST-mode URL carries the bootstrap token
+	// (dashboard_url emits https://host/?t=…), so a page mounted from a
+	// configured-host URL runs as the REAL dashboard — never the synthetic
+	// demo. Pre-fix, the product URL carried no token and this exact
+	// mount landed in demo mode (fabricated status, no daemon calls).
+	freshDom(`https://box.example.test/?t=${BOOTSTRAP}`);
+	const transport = await import('#lib/transport.js');
+	check(transport.detectMode() === 'web', 'host-mode URL with token → detectMode() === web', transport.detectMode());
+	const router = makeFetchRouter();
+	router.on((path) => {
+		if (path.endsWith('/api/status')) return jsonResponse(statusFixture('running'));
+		if (path.endsWith('/api/settings-view')) return jsonResponse(viewFixture());
+		if (path.endsWith('/api/community-stats')) return jsonResponse(null);
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(500);
+	check(!document.querySelector('.demo-tag'), 'NO .demo-tag in the DOM for a host-mode URL');
+	check(!grab().includes('demo mode'), 'no demo banner text');
+	check(grab().includes('Web dashboard · connected to local daemon'), 'web banner rendered from the configured host');
+	check(router.count('/api/status') > 0, 'host-mode page fetched LIVE status (demo never touches the wire)');
+	const stored = JSON.parse(localStorage.getItem('lh-web-dash') ?? 'null');
+	check(
+		stored?.bootstrap === BOOTSTRAP && stored?.origin === 'https://box.example.test',
+		'bootstrap token stored for the host origin',
+		JSON.stringify(stored?.origin)
+	);
+	check(grab().includes('My contribution'), 'real status rendered in host mode', grab().slice(0, 160));
+	unmount(page);
 }
 
 if (PHASE === 'dialog') {

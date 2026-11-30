@@ -76,7 +76,7 @@ const BIND_HOST: &str = "127.0.0.1";
 /// Hand-derived const on purpose: it changes only when the app's CSP model
 /// changes, and the test below pins the no-ipc property.
 pub const WEB_DASHBOARD_CSP: &str =
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'";
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
 /// Per-app-session listener facts the tray menu renders. Managed state on
 /// the AppHandle; written once by `launch` and flipped by the bind task.
@@ -167,17 +167,19 @@ fn write_token_file(dir: &Path, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The URL the tray hands to the clipboard. Host configured → the operator
-/// fronts the listener with tailscale serve (TLS at the boundary) and the
-/// URL carries NO token — tailnet identity is the gate there. Loopback →
-/// the bootstrap token rides in the query string, which is what makes a
-/// bookmarked localhost URL work before WD-2's real auth lands.
+/// The URL the tray hands to the clipboard. Host configured → tailscale
+/// serve fronts the listener (TLS at the boundary); the URL still carries
+/// the per-session bootstrap token because WD-2 gates every /api route on
+/// it — tailnet identity is the outer layer, the token reaches the lock
+/// screen like loopback. Loopback → the bootstrap token rides in the
+/// query string the same way, which is what keeps a bookmarked localhost
+/// URL working (WD-F1: identical semantics on both paths).
 pub(crate) fn dashboard_url(port: u16, host: &str, token: &str) -> String {
     let host = host.trim();
     if host.is_empty() {
         format!("http://127.0.0.1:{port}/?t={token}")
     } else {
-        format!("https://{host}")
+        format!("https://{host}/?t={token}")
     }
 }
 
@@ -333,7 +335,26 @@ pub(crate) fn build_router(dash: Arc<DashboardState>) -> Router {
         // Host allow-list wraps EVERYTHING (SPA + api): a rebinding browser
         // must not even fetch the page it would attack from.
         .layer(middleware::from_fn_with_state(dash.clone(), host_gate))
+        // Security headers sit OUTSIDE the host gate (WD-F5): every
+        // response — SPA, /api, and the gate's own 421 refusals — carries
+        // the anti-framing / anti-sniffing / no-store / no-referrer set.
+        .layer(middleware::from_fn(security_headers))
         .with_state(dash)
+}
+
+/// Headers every response carries (SPA and /api alike): framing denied,
+/// MIME sniffing denied, nothing written to a cache, no Referer echo.
+/// Handlers may set `Cache-Control` themselves (hashed immutable assets)
+/// — the middleware only fills a MISSING value (WD-F5).
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// Host-header allow-list → 421. Entries: `localhost:<port>`,
@@ -646,6 +667,33 @@ async fn api_auth_options(
     .into_response()
 }
 
+/// Limiter identity (WD-F4). Requests that arrived through `tailscale
+/// serve` (Host == the configured public host, peer == loopback) carry a
+/// `Tailscale-User-Login` header set by tailscaled — use it so remote
+/// clients get one bucket each instead of all sharing the proxy's
+/// 127.0.0.1 address (which let one client lock the operator out).
+/// Header name verified against https://tailscale.com/kb/1312/serve
+/// (Identity headers: `Tailscale-User-Login`, the requester's login
+/// name; tailscaled strips client-supplied copies of it). Direct
+/// loopback clients (any other Host) keep the peer address: a
+/// same-machine client can forge the header, but a same-machine client
+/// can also read the token file, so nothing new is lost.
+fn limiter_source(peer: &SocketAddr, headers: &HeaderMap, configured_host: &str) -> String {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let via_serve = !configured_host.trim().is_empty()
+        && host.eq_ignore_ascii_case(configured_host.trim())
+        && peer.ip().is_loopback();
+    if via_serve {
+        headers
+            .get("tailscale-user-login")
+            .and_then(|v| v.to_str().ok())
+            .map(|l| format!("ts:{l}"))
+            .unwrap_or_else(|| "ts:anon".to_string())
+    } else {
+        peer.ip().to_string()
+    }
+}
+
 async fn api_auth_password(
     State(dash): State<Arc<DashboardState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -655,7 +703,7 @@ async fn api_auth_password(
     if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
         return rejection;
     }
-    let source = peer.ip().to_string();
+    let source = limiter_source(&peer, &headers, &dash.host);
     let now = web_auth::now_ms();
     // Gate BEFORE hashing: a locked-out source never gets fresh Argon2
     // work out of us, and the gate itself does the DoS bounding.
@@ -671,7 +719,10 @@ async fn api_auth_password(
     }
     let parsed: Result<PasswordIn, _> = serde_json::from_slice(&body);
     let attempt = parsed.ok().and_then(|p| p.password).unwrap_or_default();
-    if web_auth::verify_password(dash.st.data_dir(), &attempt) {
+    // Trim the attempt exactly like the stored value (WD-F3): the set path
+    // hashes the TRIMMED string, so a stray trailing space on the attempt
+    // must not lock an operator out of the password they actually set.
+    if web_auth::verify_password(dash.st.data_dir(), attempt.trim()) {
         dash.auth.pw_record_success(&source);
         let (token, expires_at) = dash
             .auth
@@ -1049,22 +1100,25 @@ async fn spa_fallback(State(dash): State<Arc<DashboardState>>, req: Request) -> 
     // Known asset first (script/css/img URLs from the served index).
     if let Some(clean) = normalize_spa_path(path) {
         if let Some(asset) = dash.assets.lookup(&clean) {
-            return serve_html_or_asset(asset, false);
+            return serve_html_or_asset(asset, false, &clean);
         }
     }
     // SPA fallback: every unknown path gets the app shell, which routes
     // client-side. (Unknown /api/* paths land here too — they serve the
     // public shell, never data; the token gate owns the data routes.)
     match dash.assets.lookup("index.html") {
-        Some(asset) => serve_html_or_asset(asset, true),
+        Some(asset) => serve_html_or_asset(asset, true, ""),
         None => (StatusCode::NOT_FOUND, "dashboard assets missing").into_response(),
     }
 }
 
 /// Serve an asset; HTML responses (the shell and any .html) carry the
 /// conservative CSP — the app CSP minus the IPC directives a daemon page
-/// has no business having.
-fn serve_html_or_asset(asset: AssetFile, force_csp: bool) -> Response {
+/// has no business having. Hashed immutable assets get a long-lived
+/// public cache header, overriding the middleware's no-store default
+/// (the handler sets the value first; the middleware only fills a
+/// missing one) (WD-F5).
+fn serve_html_or_asset(asset: AssetFile, force_csp: bool, path: &str) -> Response {
     let is_html = asset.mime.contains("text/html");
     let mut resp = (
         [(header::CONTENT_TYPE, asset.mime.as_str())],
@@ -1075,6 +1129,12 @@ fn serve_html_or_asset(asset: AssetFile, force_csp: bool) -> Response {
         resp.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(WEB_DASHBOARD_CSP),
+        );
+    }
+    if path.starts_with("_app/immutable/") {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
     }
     resp
@@ -1799,8 +1859,13 @@ mod tests {
             dashboard_url(8420, "", "ab".repeat(32).as_str()),
             format!("http://127.0.0.1:8420/?t={}", "ab".repeat(32))
         );
-        // Configured host: https, NO token (tailnet identity is the gate).
-        assert_eq!(dashboard_url(8420, " box.example.test ", "cd".repeat(32).as_str()), "https://box.example.test");
+        // Configured host: https AND the token — WD-2 gates every /api
+        // route on it, so the remote lock screen needs the token exactly
+        // like loopback (tailnet identity stays the outer layer) (WD-F1).
+        assert_eq!(
+            dashboard_url(8420, " box.example.test ", "cd".repeat(32).as_str()),
+            format!("https://box.example.test/?t={}", "cd".repeat(32))
+        );
     }
 
     #[test]
@@ -1825,6 +1890,77 @@ mod tests {
         assert!(!WEB_DASHBOARD_CSP.contains("ipc"), "no ipc directives");
         assert!(WEB_DASHBOARD_CSP.contains("connect-src 'self'"), "same-origin fetch stays allowed");
         assert!(WEB_DASHBOARD_CSP.contains("default-src 'self'"));
+        // WD-F5: framing denied, base hijack denied, form targets pinned,
+        // plugin content denied.
+        assert!(WEB_DASHBOARD_CSP.contains("frame-ancestors 'none'"), "clickjacking denied");
+        assert!(WEB_DASHBOARD_CSP.contains("base-uri 'self'"));
+        assert!(WEB_DASHBOARD_CSP.contains("form-action 'self'"));
+        assert!(WEB_DASHBOARD_CSP.contains("object-src 'none'"));
+    }
+
+    /// WD-F5: every response — /api JSON, the SPA shell, and even the host
+    /// gate's own 421 refusals — carries the security-header set.
+    #[test]
+    fn api_spa_and_421s_carry_security_headers() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-headers-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![("index.html", "<html>shell</html>")], "").await;
+
+            let header_is = |r: &reqwest::Response, name: &'static str, want: &'static str, what: &'static str| {
+                assert_eq!(
+                    r.headers().get(name).and_then(|v| v.to_str().ok()),
+                    Some(want),
+                    "{what}"
+                );
+            };
+
+            // GET /api/status: nothing cacheable, nothing frameable.
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            header_is(&r, "cache-control", "no-store", "API bodies never persist in a cache (WD-F5)");
+            header_is(&r, "x-frame-options", "DENY", "framing denied on API responses (WD-F5)");
+            header_is(&r, "x-content-type-options", "nosniff", "MIME sniffing denied (WD-F5)");
+            header_is(&r, "referrer-policy", "no-referrer", "no Referer echo (WD-F5)");
+
+            // The SPA shell carries the same set (plus its CSP).
+            let r = srv.client.get(srv.base.clone()).send().await.expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            header_is(&r, "cache-control", "no-store", "HTML shell is no-store too");
+            header_is(&r, "x-frame-options", "DENY", "framing denied on the shell (WD-F5)");
+            assert_eq!(
+                r.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(WEB_DASHBOARD_CSP),
+                "shell keeps its CSP"
+            );
+
+            // Even the host gate's 421 refusal carries the set — the
+            // middleware wraps the gate, not just the routes beneath it.
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .header(header::HOST, "evil.example.test")
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::MISDIRECTED_REQUEST);
+            header_is(&r, "x-frame-options", "DENY", "421 refusals carry the headers too (WD-F5)");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     /// The deaf coordinator must actually hold connections open (the
@@ -2368,6 +2504,82 @@ mod tests {
             serde_json::json!({ "password": pw }).to_string(),
         )
         .await
+    }
+
+    /// WD-F4: behind `tailscale serve` every remote client shares the
+    /// 127.0.0.1 peer address, so the limiter must key on the identity
+    /// tailscaled attests (`Tailscale-User-Login`, only when the Host is
+    /// the configured serve host AND the peer is loopback). A loopback-Host
+    /// request keeps ONE shared socket bucket no matter what headers it
+    /// forges — a same-machine client can forge the header, but it can
+    /// also read the token file.
+    #[test]
+    fn password_limiter_keys_on_tailscale_identity_via_serve() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-tslim-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "box.example.test").await;
+            web_auth::set_password(&dir, Some("test-dashboard-pw")).expect("set pw");
+
+            let post_as = |login: Option<String>, host: String, origin: String, pw: String| {
+                let client = &srv.client;
+                let base = srv.base.clone();
+                let token = srv.token.clone();
+                async move {
+                    let mut req = client
+                        .post(format!("{base}/api/auth/password"))
+                        .query(&[("t", token.as_str())])
+                        .header(header::HOST, host)
+                        .header(header::ORIGIN, origin)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(serde_json::json!({ "password": pw }).to_string());
+                    if let Some(l) = login {
+                        req = req.header("tailscale-user-login", l);
+                    }
+                    req.send().await.expect("post send")
+                }
+            };
+            let serve_host = "box.example.test".to_string();
+            let serve_origin = "https://box.example.test".to_string();
+            let loop_host = format!("127.0.0.1:{}", srv.port);
+            let loop_origin = format!("http://127.0.0.1:{}", srv.port);
+
+            // alice fails once → HER bucket records a 1 s gate.
+            let r = post_as(Some("alice@example.com".to_string()), serve_host.clone(), serve_origin.clone(), "wrong-guess".to_string()).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "alice wrong password");
+            // alice's correct attempt sits inside her own gate…
+            let r = post_as(Some("alice@example.com".to_string()), serve_host.clone(), serve_origin.clone(), "test-dashboard-pw".to_string()).await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "alice gated by her own failure");
+            // …while bob is a DIFFERENT bucket: alice's failures never
+            // locked him out (pre-WD-F4, one shared 127.0.0.1 bucket meant
+            // any tailnet client could lock the operator out entirely).
+            let r = post_as(Some("bob@example.com".to_string()), serve_host.clone(), serve_origin.clone(), "test-dashboard-pw".to_string()).await;
+            assert_eq!(r.status(), StatusCode::OK, "bob unlocks despite alice's failures");
+            // A serve client with NO identity header lands in its own
+            // "ts:anon" bucket and still unlocks.
+            let r = post_as(None, serve_host.clone(), serve_origin.clone(), "test-dashboard-pw".to_string()).await;
+            assert_eq!(r.status(), StatusCode::OK, "header-less serve client has its own bucket");
+
+            // OFF-serve (loopback Host) the header is ignored: carol's
+            // failure lands on the shared 127.0.0.1 bucket…
+            let r = post_as(Some("carol@example.com".to_string()), loop_host.clone(), loop_origin.clone(), "wrong-guess".to_string()).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "loopback client wrong password");
+            // …and dave's forged identity does NOT give him a fresh
+            // bucket — the socket address still gates him.
+            let r = post_as(Some("dave@example.com".to_string()), loop_host.clone(), loop_origin.clone(), "test-dashboard-pw".to_string()).await;
+            assert_eq!(
+                r.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "loopback Host keeps one shared bucket despite forged identity headers"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     /// GET /api/status with an optional `?t=` token and/or Bearer session.
