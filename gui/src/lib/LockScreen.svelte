@@ -1,5 +1,5 @@
 <script>
-	import { api, b64urlToBytes } from '#lib/transport.js';
+	import { api, b64urlToBytes, bytesToB64url } from '#lib/transport.js';
 
 	/**
 	 * Unlock methods the server reports are enabled (from the dashboard's
@@ -82,16 +82,18 @@
 					userVerification: 'preferred'
 				}
 			});
-			// Forward the assertion fields verbatim — the response object keeps
-			// the browser's camelCase dictionary names on the wire by contract.
+			// The browser hands the assertion fields back as ArrayBuffers;
+			// the daemon's ceremony routes expect b64url strings for them
+			// (WD-F2). The camelCase dictionary names stay on the wire by
+			// contract — only the encoding changes.
 			const v = await api('/api/auth/webauthn/verify', {
 				method: 'POST',
 				body: {
 					id: cred.id,
 					response: {
-						clientDataJSON: cred.response.clientDataJSON,
-						authenticatorData: cred.response.authenticatorData,
-						signature: cred.response.signature
+						clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
+						authenticatorData: bytesToB64url(cred.response.authenticatorData),
+						signature: bytesToB64url(cred.response.signature)
 					}
 				}
 			});

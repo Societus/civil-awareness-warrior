@@ -1,5 +1,5 @@
 <script>
-	import { api, b64urlToBytes } from '#lib/transport.js';
+	import { api, b64urlToBytes, bytesToB64url } from '#lib/transport.js';
 
 	/**
 	 * Security-key registration (web dashboard side). The one-time window
@@ -85,9 +85,12 @@
 			const body = {
 				token: token.trim(),
 				id: cred.id,
+				// ArrayBuffers → unpadded b64url strings (WD-F2): the daemon
+				// parses these fields as Strings, and a raw ArrayBuffer
+				// JSON-stringifies to {}.
 				response: {
-					clientDataJSON: cred.response.clientDataJSON,
-					attestationObject: cred.response.attestationObject
+					clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
+					attestationObject: bytesToB64url(cred.response.attestationObject)
 				}
 			};
 			if (label.trim() !== '') body.label = label.trim();

@@ -199,6 +199,9 @@ pub fn set_password(dir: &Path, password: Option<&str>) -> Result<(), String> {
             Ok(())
         }
         Some(pw) => {
+            if pw.chars().count() < PW_MIN_LEN {
+                return Err(format!("dashboard password must be at least {PW_MIN_LEN} characters"));
+            }
             use argon2::{Algorithm, Argon2, Params, Version};
             let mut salt = [0u8; PW_SALT_LEN];
             getrandom::fill(&mut salt).map_err(|e| format!("salt RNG failed: {e}"))?;
@@ -625,12 +628,19 @@ pub const MAX_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Env override for the session TTL, clamped into
 /// [MIN_SESSION_TTL_MS, MAX_SESSION_TTL_MS] (default 8 h).
 pub const SESSION_TTL_ENV: &str = "LH_WEB_SESSION_TTL_SECS";
+/// Minimum accepted dashboard password length on the SET path (WD-F3).
+/// The unlock limiter is the only defence against an online brute-force,
+/// so a 1-char or 4-digit secret would make even a steep limiter moot.
+/// Removal stays exempt: `Some("")` (and whitespace-only, which trims to
+/// it) must keep deleting whatever is stored.
+pub const PW_MIN_LEN: usize = 8;
 /// Password rate limiter: growing delay per source, 1 s → 2 s → 4 s …
-/// capped at 30 s. The gate runs BEFORE the Argon2 verify so a locked-out
-/// source never gets fresh hashing work out of us.
+/// capped at 5 min (≈288 guesses/day against a static secret). The gate
+/// runs BEFORE the Argon2 verify so a locked-out source never gets fresh
+/// hashing work out of us.
 pub const PW_GATE_BASE_MS: u64 = 1000;
 pub const PW_GATE_FACTOR: u32 = 2;
-pub const PW_GATE_MAX_MS: u64 = 30_000;
+pub const PW_GATE_MAX_MS: u64 = 300_000; // was 30_000: WD-F3 raised the ceiling
 /// Challenge-table and rate-table bounds (both are pruned; the caps only
 /// matter under hostile churn that never expires entries).
 const CHALLENGE_CAP: usize = 64;
@@ -1218,8 +1228,39 @@ mod tests {
         assert!(!password_present(&dir));
         assert!(!verify_password(&dir, "second-pw"));
         // Whitespace-only trims to a removal, mirroring write_llm_key.
-        set_password(&dir, Some("third")).expect("set");
+        set_password(&dir, Some("third-pw-08")).expect("set");
         set_password(&dir, Some("   ")).expect("trim-to-clear");
+        assert!(!auth_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WD-F3: the set path refuses secrets below PW_MIN_LEN — with the
+    /// unlock limiter as the only online-brute-force defence, a 1-char or
+    /// PIN-grade password must never be configurable.
+    #[test]
+    fn set_password_rejects_short() {
+        let dir = tmp_dir("pw-short");
+        assert!(set_password(&dir, Some("a")).is_err(), "1 char refused");
+        assert!(set_password(&dir, Some("1234567")).is_err(), "7 chars refused");
+        assert!(!auth_path(&dir).exists(), "no auth file written");
+        assert!(!password_present(&dir));
+        // The boundary passes: exactly PW_MIN_LEN characters.
+        set_password(&dir, Some("12345678")).expect("exactly PW_MIN_LEN accepted");
+        assert!(password_present(&dir));
+        assert!(verify_password(&dir, "12345678"));
+        // Chars count per CHARACTER, not per byte: four 2-byte chars are
+        // 8 bytes but 4 chars → refused; eight of them pass.
+        assert!(
+            set_password(&dir, Some("ääää")).is_err(),
+            "4 chars (8 bytes) refused — the count is per char, not per byte"
+        );
+        set_password(&dir, Some("ääääääää")).expect("8 multi-byte chars accepted");
+        // Whitespace does not sneak a short secret past the check (the
+        // value is trimmed before the length test), while a whitespace-only
+        // input stays a REMOVAL — never a set, never a rejection.
+        assert!(set_password(&dir, Some("  short  ")).is_err(), "trimmed-below-min refused");
+        set_password(&dir, Some("12345678")).expect("previous password still in place");
+        set_password(&dir, Some("   ")).expect("whitespace-only remains a removal");
         assert!(!auth_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1265,7 +1306,7 @@ mod tests {
     fn auth_gate_active_tracks_both_files() {
         let dir = tmp_dir("gate");
         assert!(!auth_gate_active(&dir));
-        set_password(&dir, Some("pw")).expect("set");
+        set_password(&dir, Some("gate-pw-01")).expect("set");
         assert!(auth_gate_active(&dir), "password file alone activates the gate");
         set_password(&dir, Some("")).expect("clear");
         assert!(!auth_gate_active(&dir));
@@ -1325,15 +1366,17 @@ mod tests {
 
     #[test]
     fn rate_limiter_grows_and_caps_before_resetting() {
-        // Growth curve, pure: 1 s → 2 s → 4 s → … capped at 30 s.
+        // Growth curve, pure: 1 s → 2 s → 4 s → … capped at 5 min (WD-F3).
         assert_eq!(wait_ms(0), 0);
         assert_eq!(wait_ms(1), 1000);
         assert_eq!(wait_ms(2), 2000);
         assert_eq!(wait_ms(3), 4000);
         assert_eq!(wait_ms(4), 8000);
         assert_eq!(wait_ms(5), 16000);
-        assert_eq!(wait_ms(6), 30000, "32 s caps at 30 s");
-        assert_eq!(wait_ms(99), 30000);
+        assert_eq!(wait_ms(6), 32000);
+        assert_eq!(wait_ms(9), 256000);
+        assert_eq!(wait_ms(10), PW_GATE_MAX_MS, "512 s caps at the 5 min ceiling");
+        assert_eq!(wait_ms(99), PW_GATE_MAX_MS);
 
         let store = AuthStore::new();
         let t0 = 10_000_000u64;
