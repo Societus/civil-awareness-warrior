@@ -1,6 +1,7 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
 	import { listen } from '@tauri-apps/api/event';
+	import { untrack } from 'svelte';
 	import SettingsDialog from '#lib/SettingsDialog.svelte';
 	import LockScreen from '#lib/LockScreen.svelte';
 	import { detectMode, captureBootstrapToken, clearSession, getTokens, setSession, api, apiData } from '#lib/transport.js';
@@ -203,13 +204,26 @@
 	}
 
 	$effect(() => {
+		// CUA-3: the title is derived from the URL at load, so the pre-strip
+		// ?t=<bootstrap token> sat in the window/tab title (window lists,
+		// shoulder-surfing). Nothing else ever sets it — set it clean here.
+		if (typeof document !== 'undefined') document.title = 'Civil Awareness Warrior';
 		if (!isWeb) return;
 		captureBootstrapToken();
 		probeWeb();
 	});
 
 	$effect(() => {
-		refresh();
+		// CUA-2: the ticker is armed EXACTLY ONCE for the component's
+		// lifetime. refresh() reads `webState` before its first await, so a
+		// tracked call here would make every session-state flip re-run this
+		// effect (teardown + re-arm of the interval) — the churn the live
+		// CUA pass caught corrupting the cadence both ways after
+		// minimize→restore (silent stall / duplicate ticker). Session
+		// transitions already refresh through probeWeb/onWebUnlocked, and
+		// the tick callback runs outside tracking by nature. Contract: 2 s
+		// while visible && focused, zero otherwise, exactly one ticker.
+		untrack(refresh);
 		const poll = setInterval(() => {
 			if (pollAllowed()) refresh();
 			else pollGated = true;

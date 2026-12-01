@@ -205,6 +205,23 @@ node --conditions=browser .harness/render.mjs  # mount in jsdom; asserts live
 #     --virtual-time-budget=16000 --screenshot=out.png http://127.0.0.1:1423/
 ```
 
+### Building a runnable binary locally
+
+A bare `cargo build --release` (run inside `src-tauri/`) is **not** a
+runnable production build: without Tauri's build orchestration the binary
+starts in DEV mode — the webview loads the Vite dev-server URL
+(localhost:1420) and shows "Could not connect" unless `npm run tauri dev`
+is also running. A runnable production binary needs Tauri's CLI to build
+the frontend and embed it:
+
+```sh
+npx tauri build             # release build + installers (deb/AppImage/nsis/dmg)
+npx tauri build --no-bundle # release build only, no installers
+```
+
+CI is unaffected — the release workflow already builds through
+`npx tauri build`; only hand-built binaries are affected.
+
 Scaffolded with SvelteKit 3 / Svelte 5 / Vite 8 (Kit ≥3 config lives in
 `vite.config.js` under the `sveltekit()` plugin — `svelte.config.js` is no
 longer read). Kit 3 **removed the built-in `$lib` alias**: internal imports

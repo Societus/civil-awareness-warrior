@@ -78,7 +78,11 @@
 			// API keys never round-trip through any settings view; this field is
 			// for ENTERING a new key only (the backend stores it out-of-band in
 			// llm_api_key.json and never echoes it back).
-			llm_api_key: ''
+			llm_api_key: '',
+			// Dashboard password (WD-2 surface): write-only like the API key —
+			// this field carries a NEW password to save_settings (Argon2id-hashed
+			// into its own 0600 file) and never round-trips through any view.
+			web_dashboard_password: ''
 		};
 	}
 
@@ -129,6 +133,14 @@
 	}
 
 	async function save() {
+		// Client-side password floor (the server enforces the same minimum,
+		// web_auth::PW_MIN_LEN): refuse the save before any round trip when a
+		// typed password is short. Remove-password saves skip the check.
+		const dashPw = draft.web_dashboard_password.trim();
+		if (!removeDashPw && dashPw !== '' && dashPw.length < 8) {
+			errors = { web_dashboard_password: 'dashboard password must be at least 8 characters' };
+			return;
+		}
 		busy = true;
 		note = '';
 		errors = {};
@@ -162,6 +174,11 @@
 			// Remove key was pressed ('' → backend deletes the stored file).
 			// Untouched saves omit it entirely.
 			llm_api_key: removeLlmKey ? '' : draft.llm_api_key.trim() === '' ? undefined : draft.llm_api_key.trim(),
+			// Dashboard password: EXACT api-key semantics — a typed value
+			// sets (the backend Argon2id-hashes it into its own 0600 file
+			// and revokes every live dashboard session), Remove password
+			// sends '' (removes), blank omits entirely (untouched).
+			web_dashboard_password: removeDashPw ? '' : dashPw === '' ? undefined : dashPw,
 		};
 		try {
 			const next = inTauri ? await invoke('save_settings', { input }) : demoSaveSettings(input);
@@ -175,10 +192,12 @@
 				schedule: { ...next.schedule },
 				autostart: next.autostart,
 				local_model: { ...next.local_model },
-				llm_api_key: ''
+				llm_api_key: '',
+				web_dashboard_password: ''
 			};
 			removeLlmKey = false;
 			removeStoredKey = false;
+			removeDashPw = false;
 			note = 'Settings saved. Concurrency, capabilities and dry-run apply on the next start; the run window, the launch-at-login entry and the local-model lane are reconciled immediately (a live sidecar restarts with the new caps when needed).';
 			await onChanged?.();
 		} catch (e) {
@@ -268,6 +287,27 @@
 	// silently beats the app's pinned key forever) must be clearable from
 	// the UI — same arm-then-save pattern as the LLM key's Remove button.
 	let removeStoredKey = $state(false);
+
+	// Web dashboard (CUA-4, the WD-2 surface in the settings dialog): the
+	// password field rides the draft above; these hold the key-management
+	// state. dashKeys is the WINDOW's key list — ids included, because
+	// remove_webauthn_key needs a stable handle (the scrubbed settings view
+	// carries labels only). regWindow is the one-time registration token
+	// minted by start_key_registration: memory-only, never persisted or
+	// logged, gone when the dialog unmounts.
+	/** @type {any} */
+	let dashKeys = $state(null);
+	let dashKeysFailed = $state(false);
+	let removeDashPw = $state(false);
+	/** @type {{ token: string, expires_at: number } | null} */
+	let regWindow = $state(null);
+
+	// The window's key list goes stale when a registration completes in the
+	// browser; re-sync whenever the scrubbed view's key count disagrees.
+	$effect(() => {
+		const n = (view?.webauthn_credentials ?? []).length;
+		if (inTauri && dashKeys?.length !== n) loadDashKeys();
+	});
 
 	const CAP_HINTS = /** @type {Record<string, string>} */ ({
 		gpu: 'Offload every layer the GPU can take (--n-gpu-layers 999). No GPU? llama-server falls back to CPU — this cap never hard-fails.',
@@ -447,6 +487,74 @@
 	async function removeInstalledBinary() {
 		await lmAction('remove_installed_binary', 'Remove llama-server');
 		binaryUpdate = null;
+	}
+
+	/** Load the WINDOW's key list (ids included) for the management rows. */
+	async function loadDashKeys() {
+		if (!inTauri) return;
+		try {
+			dashKeys = /** @type {any} */ (await invoke('list_webauthn_keys'));
+			dashKeysFailed = false;
+		} catch {
+			dashKeysFailed = true;
+		}
+	}
+
+	/**
+	 * Remove a key WITHOUT the key present — the deliberate lost-key
+	 * escape hatch (the daemon signs every browser session out).
+	 * @param {any} k
+	 */
+	async function removeDashKey(k) {
+		if (!inTauri) return;
+		busy = true;
+		note = '';
+		errors = {};
+		try {
+			dashKeys = /** @type {any} */ (await invoke('remove_webauthn_key', { credentialId: k.credential_id }));
+			await onChanged?.();
+		} catch (e) {
+			errors = toFieldErrors(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	/** Mint the ONE-TIME 10-minute registration window token. */
+	async function startReg() {
+		if (!inTauri) {
+			note = 'Minting a registration token is only available in the real app — the browser demo mirrors the UI shape only.';
+			return;
+		}
+		busy = true;
+		pendingLabel = 'Register security key';
+		note = '';
+		errors = {};
+		try {
+			regWindow = /** @type {{ token: string, expires_at: number }} */ (await invoke('start_key_registration'));
+		} catch (e) {
+			errors = toFieldErrors(e);
+		} finally {
+			pendingLabel = '';
+			busy = false;
+		}
+	}
+
+	/** Copy the registration token — the only way it leaves this dialog. */
+	async function copyRegToken() {
+		try {
+			await navigator.clipboard.writeText(regWindow?.token ?? '');
+			note = 'Registration token copied — it lives only in this dialog and is never stored or logged.';
+		} catch {
+			note = 'Could not reach the clipboard — select the token text and copy it by hand.';
+		}
+	}
+
+	/** created_at / expires_at are unix seconds (display only). */
+	/** @param {number | null | undefined} secs @returns {string} */
+	function fmtKeyDate(secs) {
+		if (secs == null) return '—';
+		return new Date(secs * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 	}
 </script>
 
@@ -906,10 +1014,107 @@
 					</div>
 				{/if}
 						</div>
-					</section>
+						</section>
 
-				<div class="settings-actions">
-					<button class="primary" onclick={save} disabled={busy}>Save settings</button>
+						<section class="settings-section" aria-labelledby="dash-title">
+						<h3 class="section-label" id="dash-title">Web dashboard</h3>
+						<div class="identity-box">
+							<div class="meta-row">
+								<span>dashboard</span>
+								<b>{view?.web_dashboard_enabled ? `enabled · port ${view.web_dashboard_port}${view?.web_dashboard_host ? ` · ${view.web_dashboard_host}` : ''}` : 'disabled'}</b>
+							</div>
+							<div class="meta-row">
+								<span>unlock methods</span>
+								<b>{[view?.web_dashboard_password_set ? 'password' : null, (view?.webauthn_credentials?.length ?? 0) > 0 ? 'security key' : null].filter(Boolean).join(' + ') || 'none — the bootstrap token alone reaches the lock screen'}</b>
+							</div>
+						</div>
+						<p class="fine">
+							The dashboard serves this app's status page on localhost — pair it with
+							<code>tailscale serve</code> for remote access; the configured hostname doubles as the security-key rpId.
+						</p>
+						<div>
+							<label for="dash-password">Dashboard password</label>
+							<input
+								id="dash-password"
+								type="password"
+								bind:value={draft.web_dashboard_password}
+								placeholder={view?.web_dashboard_password_set ? 'stored — type to replace, or press Remove password' : 'sets the browser unlock password (min 8 characters)'}
+								autocomplete="new-password"
+							/>
+							{#if removeDashPw}
+								<p class="fine lm-detail">The stored password will be removed when you save.</p>
+							{:else if view?.web_dashboard_password_set}
+								<button class="danger" onclick={() => (removeDashPw = true)} disabled={busy}>Remove password</button>
+							{/if}
+							{#if errors.web_dashboard_password}
+								<p class="field-error" role="alert">{errors.web_dashboard_password}</p>
+							{/if}
+							<p class="fine">
+								The password is Argon2id-hashed into its own 0600 file — never displayed, never logged, never sent
+								anywhere. Setting or removing it signs every browser session out of the dashboard.
+							</p>
+						</div>
+						<p class="fine"><b>Security keys</b></p>
+						{#if inTauri}
+							{#if dashKeysFailed}
+								<p class="field-error" role="alert">could not read the security-key store</p>
+							{:else if dashKeys !== null && dashKeys.length === 0}
+								<p class="fine lm-detail">no security keys registered</p>
+							{:else if dashKeys !== null}
+								<div class="identity-box">
+									{#each dashKeys as k (k.credential_id)}
+										<div class="meta-row">
+											<span>{k.label || 'security key'} · {fmtKeyDate(k.created_at)}</span>
+											<button class="danger" onclick={() => removeDashKey(k)} disabled={busy}>Remove</button>
+										</div>
+									{/each}
+								</div>
+								<p class="fine lm-detail">
+									Removing a key without the key present is the deliberate lost-key escape hatch — the credential
+									stops unlocking the dashboard even though the physical key still holds it. Every browser session
+									is signed out.
+								</p>
+							{/if}
+						{:else}
+							<p class="fine lm-detail">{view?.webauthn_credentials?.length ?? 0} registered — key management is available in the real app.</p>
+						{/if}
+						<div class="settings-actions">
+							<button onclick={startReg} disabled={busy}>
+								{pendingLabel === 'Register security key' ? 'Minting…' : 'Register security key'}
+							</button>
+						</div>
+						{#if regWindow}
+							<div class="identity-box">
+								<div class="meta-row">
+									<span>window closes</span>
+									<b>{fmtKeyDate(regWindow.expires_at)}</b>
+								</div>
+							</div>
+							<div>
+								<label for="dash-reg-token">Registration window token (one-time, 10 minutes)</label>
+								<input
+									id="dash-reg-token"
+									type="text"
+									readonly
+									value={regWindow.token}
+									spellcheck="false"
+									autocomplete="off"
+									onclick={(/** @type {Event & { currentTarget: HTMLInputElement }} */ e) => e.currentTarget.select()}
+								/>
+							</div>
+							<div class="settings-actions">
+								<button onclick={copyRegToken}>Copy token</button>
+							</div>
+							<p class="fine lm-detail">
+								Open http://localhost:{view?.web_dashboard_port ?? 8420} in your browser within 10 minutes —
+								registration only works from localhost. Paste the token into this page's "Register a security key"
+								section. The token lives only in this dialog: never stored, never logged, gone when the dialog closes.
+							</p>
+						{/if}
+						</section>
+
+						<div class="settings-actions">
+						<button class="primary" onclick={save} disabled={busy}>Save settings</button>
 					<button onclick={() => onClose?.()} disabled={busy}>Close</button>
 				</div>
 				{/if}
