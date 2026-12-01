@@ -13,6 +13,16 @@
 //                navigator.credentials returning real ArrayBuffers must
 //                reach /api/auth/webauthn/verify as non-empty b64url
 //                strings on every response.* field
+//   lockfirst  — LOCK-FIRST: the raw URL (shell marker, NO token) is the
+//                dashboard: tokenless ceremony probe → lock screen with
+//                zero /api/status calls, wrong/right password round-trip,
+//                and dead stored tokens still land on the lock screen
+//                (never badtoken) after an app restart
+//   lockfirst-methodless — fresh-install state: the methodless daemon
+//                answers the probe and the configure-hint lock renders
+//   lockfirst-demo-fallback — the bite: WITHOUT the shell marker a
+//                tokenless page stays demo (zero requests) even when a
+//                daemon-shaped server would answer
 //   webhost    — WD-F1 bite: mounting from a configured-host URL carrying
 //                ?t= runs the REAL dashboard (detectMode 'web', no
 //                .demo-tag, live status fetches) — never the demo
@@ -29,7 +39,7 @@
 // Run with:      node --conditions=browser .harness/web.mjs
 import { spawnSync } from 'node:child_process';
 
-const PHASES = ['page', 'lockflow', 'lockscreen', 'webhost', 'dialog', 'operator', 'operator-tauri'];
+const PHASES = ['page', 'lockflow', 'lockscreen', 'lockfirst', 'lockfirst-methodless', 'lockfirst-demo-fallback', 'webhost', 'dialog', 'operator', 'operator-tauri'];
 const phaseArg = process.argv.find((a) => a.startsWith('--phase='));
 
 if (!phaseArg) {
@@ -120,12 +130,21 @@ function makeFetchRouter() {
 }
 
 /** Bind a fresh jsdom as the browser globals (must precede component import). */
-/** @param {string} url */
-function freshDom(url) {
+/** @param {string} url @param {{ marked?: boolean }} [opts] */
+function freshDom(url, opts = {}) {
 	const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', {
 		url,
 		pretendToBeVisual: true
 	});
+	if (opts.marked) {
+		// LOCK-FIRST: the daemon injects this meta into every shell it
+		// serves; the SPA's detectMode reads it to tell "raw URL on the
+		// daemon" (web) from "npm dev/preview origin" (demo).
+		const meta = dom.window.document.createElement('meta');
+		meta.setAttribute('name', 'caw-web-dashboard');
+		meta.setAttribute('content', 'lock-first');
+		dom.window.document.head.appendChild(meta);
+	}
 	globalThis.window = dom.window;
 	globalThis.document = dom.window.document;
 	Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
@@ -377,6 +396,165 @@ if (PHASE === 'lockflow') {
 		check(afterLock?.session === '' && afterLock?.bootstrap === BOOTSTRAP, 'session cleared locally, bootstrap kept', JSON.stringify(afterLock));
 		check(!document.querySelector('button[aria-label="Lock the dashboard"]'), 'Lock button gone after lock');
 	}
+	unmount(page);
+}
+
+if (PHASE === 'lockfirst') {
+	// LOCK-FIRST: the RAW URL (no ?t=, nothing stored) on a daemon-served
+	// shell (marker present) IS the dashboard — the page mounts in web
+	// mode, probes the ceremony tokenless, and renders the lock screen
+	// with zero data fetches. A stale bootstrap (rotated at restart) is
+	// anonymous on the ceremony, so the SAME raw URL still lands there.
+	freshDom('http://127.0.0.1:8420/', { marked: true });
+	const router = makeFetchRouter();
+	/** @param {any} init */
+	const bearerOf = (init) => String(init?.headers?.Authorization ?? '');
+	router.on((path, init) => {
+		if (path.endsWith('/api/status')) {
+			// Only a LIVE session reads data; anything else 401s.
+			return bearerOf(init).startsWith('Bearer sess-')
+				? jsonResponse(statusFixture('running'))
+				: jsonResponse({ ok: false, error: 'locked — unlock required' }, { status: 401 });
+		}
+		if (path.endsWith('/api/auth/options') && init.method === 'POST') {
+			// The daemon answers tokenless (and stale-bearer) probes alike.
+			return jsonResponse({
+				challenge: b64u('0123456789abcdef0123456789abcdef'),
+				password_enabled: true,
+				webauthn_enabled: true
+			});
+		}
+		if (path.endsWith('/api/auth/password')) {
+			const body = JSON.parse(init.body ?? '{}');
+			return body.password === 'correct-horse'
+				? jsonResponse({ ok: true, token: 'sess-raw-1', expires_at: 99 })
+				: jsonResponse({ ok: false, error: 'invalid credentials' }, { status: 401 });
+		}
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const transport = await import('#lib/transport.js');
+	check(transport.detectMode() === 'web', 'marker present + no tokens → web mode (raw URL)');
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(500);
+	check(grab().includes('Dashboard locked'), 'raw URL lands on the lock screen');
+	check(router.count('/api/status') === 0, 'tokenless probe never touches /api/status');
+	check(router.count('/api/auth/options') >= 1, 'tokenless ceremony probe fired');
+	check(!document.querySelector('button[aria-label="Open settings"]'), 'settings hidden while locked');
+	check(!grab().includes('demo mode'), 'no demo fallback in web mode');
+
+	// Wrong password → generic inline error; right one → full dashboard.
+	const submitPw = async () => {
+		document
+			.querySelector('form.lock-row')
+			?.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+		await sleep(250);
+	};
+	/** @type {any} */
+	const pwInput = document.querySelector('#lock-password');
+	pwInput.value = 'wrong';
+	pwInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+	await submitPw();
+	check(grab().includes('invalid credentials'), 'raw-URL unlock: wrong password → inline 401');
+	pwInput.value = 'correct-horse';
+	pwInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+	await submitPw();
+	await sleep(300);
+	check(grab().includes('running') || grab().includes('Activity'), 'unlock grants the full dashboard');
+	check(!!document.querySelector('button[aria-label="Lock the dashboard"]'), 'Lock button back after unlock');
+	unmount(page);
+
+	// Restart discipline: the app restarted, every token is dead. The SAME
+	// raw URL (marker, dead stored bootstrap) still lands on the lock
+	// screen — never a badtoken dead-end.
+	const before = { status: router.count('/api/status'), options: router.count('/api/auth/options') };
+	localStorage.setItem(
+		'lh-web-dash',
+		JSON.stringify({
+			origin: location.origin,
+			bootstrap: 'dead'.repeat(16),
+			session: '',
+			sessionExpires: null
+		})
+	);
+	const page2 = mount(Page, { target: document.getElementById('app') });
+	await sleep(500);
+	check(
+		router.count('/api/status') === before.status + 1,
+		'stale bootstrap is re-classified via /api/status'
+	);
+	check(
+		router.count('/api/auth/options') > before.options,
+		'stale bearer falls through to the tokenless ceremony probe'
+	);
+	check(grab().includes('Dashboard locked'), 'dead tokens → lock screen, not badtoken');
+	check(!grab().includes('cannot reach the dashboard daemon'), 'no daemon-unreachable false alarm');
+	unmount(page2);
+}
+
+if (PHASE === 'lockfirst-methodless') {
+	// LOCK-FIRST, fresh install: the daemon answers the tokenless probe
+	// with NO method configured — the configure-hint lock state renders
+	// (first-run needs the tray ?t= URL; registration is desktop-only).
+	freshDom('http://127.0.0.1:8420/', { marked: true });
+	const router = makeFetchRouter();
+	router.on((path, init) => {
+		if (path.endsWith('/api/status')) {
+			return jsonResponse({ ok: false, error: 'locked — unlock required' }, { status: 401 });
+		}
+		if (path.endsWith('/api/auth/options') && init.method === 'POST') {
+			return jsonResponse({ challenge: null, password_enabled: false, webauthn_enabled: false });
+		}
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(500);
+	check(grab().includes('Dashboard locked'), 'methodless daemon still renders the LOCK state');
+	check(
+		grab().includes('No unlock method is configured yet'),
+		'configure hint renders (desktop app registers the first method)'
+	);
+	check(
+		grab().includes('copy URL'),
+		'hint names the tray affordance for first-run setup'
+	);
+	check(router.count('/api/status') === 0, 'tokenless probe never touches /api/status');
+	check(!grab().includes('demo mode'), 'no demo fallback on a live daemon');
+	unmount(page);
+}
+
+if (PHASE === 'lockfirst-demo-fallback') {
+	// The bite: WITHOUT the daemon's shell marker, a tokenless page must
+	// stay in demo mode — even when a daemon-shaped server would answer.
+	// This is what keeps `npm run dev`/preview synthetic, and it proves
+	// the marker is the ONLY tokenless route into web mode.
+	freshDom('http://localhost:5173/'); // dev-server origin, unmarked shell
+	const router = makeFetchRouter();
+	router.on((path, init) => {
+		if (path.endsWith('/api/auth/options') && init.method === 'POST') {
+			return jsonResponse({ challenge: null, password_enabled: true, webauthn_enabled: true });
+		}
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+
+	const transport = await import('#lib/transport.js');
+	check(transport.detectMode() === 'demo', 'no marker + no token → demo (bite)');
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(400);
+	check(router.count('/api/auth/options') === 0, 'demo mode never probes the ceremony');
+	const total = [...router.counts.values()].reduce((a, n) => a + n, 0);
+	check(total === 0, 'demo mode makes ZERO requests', String(total));
+	check(grab().includes('demo mode'), 'demo tag honest about being synthetic');
 	unmount(page);
 }
 

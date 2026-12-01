@@ -168,41 +168,51 @@
 	 * session token that reads /api/status → unlocked; a dead session is
 	 * dropped and the bootstrap re-classified (200 = no auth configured —
 	 * WD-1 back-compat —, 401 = configured → lock screen with the method
-	 * flags from /api/auth/options). Anything else → badtoken hint; there
-	 * is no demo fallback in web mode — synthetic data would lie.
+	 * flags from /api/auth/options). With NO token at all (raw URL,
+	 * LOCK-FIRST) the ceremony probe decides directly: method flags →
+	 * locked; the daemon answering at all proves the origin IS the
+	 * dashboard, so an unconfigured method renders the lock screen's
+	 * configure hint. Anything else → badtoken hint; there is no demo
+	 * fallback in web mode — synthetic data would lie.
 	 */
 	async function probeWeb() {
 		webState = 'connecting';
-		const { session } = getTokens();
-		try {
-			await apiData('/api/status');
-			webState = 'unlocked';
-			webHasSession = Boolean(session);
-			error = '';
-			await refresh();
-			return;
-		} catch (e) {
-			if (/** @type {any} */ (e)?.status !== 401) {
-				webState = 'badtoken';
-				error = errText(e);
+		const { session, bootstrap } = getTokens();
+		if (session || bootstrap) {
+			try {
+				await apiData('/api/status');
+				webState = 'unlocked';
+				webHasSession = Boolean(session);
+				error = '';
+				await refresh();
+				return;
+			} catch (e) {
+				if (/** @type {any} */ (e)?.status !== 401) {
+					webState = 'badtoken';
+					error = errText(e);
+					return;
+				}
+			}
+			if (session) {
+				clearSession();
+				webHasSession = false;
+				await probeWeb();
 				return;
 			}
 		}
-		if (session) {
-			clearSession();
-			webHasSession = false;
-			await probeWeb();
-			return;
-		}
 		const opt = await api('/api/auth/options', { method: 'POST', body: {} });
-		if (opt.ok && opt.data && (opt.data.password_enabled || opt.data.webauthn_enabled)) {
+		if (opt.ok && opt.data && typeof opt.data === 'object' && 'webauthn_enabled' in opt.data) {
+			// It IS the daemon. Method flags present → the lock screen;
+			// methodless → the same lock screen renders its configure hint
+			// (first-run setup needs the tray-copied ?t= URL, registration
+			// is desktop-only).
 			lockFlags = opt.data;
 			webState = 'locked';
+			error = '';
 		} else {
 			webState = 'badtoken';
-			error = opt.ok
-				? 'dashboard token refused — reopen the URL from the tray (Web dashboard — copy URL)'
-				: 'dashboard token invalid — reopen the URL from the tray (Web dashboard — copy URL)';
+			error =
+				'cannot reach the dashboard daemon — reopen the URL from the tray (Web dashboard — copy URL)';
 		}
 	}
 

@@ -7,7 +7,9 @@
  * - 'web'   — the web dashboard (this card): plain `fetch` against the
  *   daemon's `/api/*` routes, carrying the dashboard token. Detection: no
  *   Tauri internals AND a dashboard token is available (the `?t=` URL
- *   parameter, or one stored for this origin by an earlier load).
+ *   parameter, or one stored for this origin by an earlier load), OR the
+ *   served shell carries the daemon's `caw-web-dashboard` marker (LOCK-FIRST:
+ *   a raw URL with no token at all is the dashboard, in its locked state).
  * - 'demo'  — the browser preview (`src/lib/demo.js`), untouched: no Tauri
  *   and no token means there is no daemon to talk to, so the synthetic
  *   demo data drives the same render path.
@@ -56,7 +58,21 @@ export function detectMode() {
 		/* malformed URL — fall through to the stored-token check */
 	}
 	const t = readStore();
-	return t.bootstrap || t.session ? 'web' : 'demo';
+	if (t.bootstrap || t.session) return 'web';
+	// LOCK-FIRST: the daemon injects this marker into every shell it
+	// serves, so a RAW URL (no ?t=, nothing stored) on the daemon is the
+	// web dashboard — the SPA renders the lock screen and the unlock
+	// ceremony runs tokenless. Without the marker (npm run dev/preview
+	// serving the unmodified app.html, no daemon present) the demo
+	// transport stays, exactly as before.
+	try {
+		if (typeof document !== 'undefined' && document.querySelector('meta[name="caw-web-dashboard"]')) {
+			return 'web';
+		}
+	} catch {
+		/* no document to query — demo */
+	}
+	return 'demo';
 }
 
 /**
