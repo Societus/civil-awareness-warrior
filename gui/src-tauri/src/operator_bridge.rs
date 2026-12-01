@@ -79,6 +79,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The ONLY thing that survives a probe: two booleans. No raw body, no
 /// error strings — failure and absence are indistinguishable by design.
+/// This is the shape /api/status serves; nothing else ever crosses that
+/// wire (the readiness body itself is never stored, logged, or echoed).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct BridgeProbe {
     /// A loopback listener answered AND identified itself as the operator
@@ -94,18 +96,67 @@ impl BridgeProbe {
     }
 }
 
+/// One completed probe: the booleans the status surfaces serve, PLUS the
+/// console's advertised public URL (SERVE-NATIVE) — which is stored on the
+/// bridge state for the operator-handoff route's URL selection and is never
+/// served on /api/status (the readiness body still never crosses that wire;
+/// only the booleans do).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeOutcome {
+    pub probe: BridgeProbe,
+    pub public_url: Option<String>,
+}
+
+impl ProbeOutcome {
+    fn absent() -> Self {
+        Self {
+            probe: BridgeProbe::absent(),
+            public_url: None,
+        }
+    }
+}
+
+/// SERVE-NATIVE: `public_url` is the one additive readiness field — the
+/// console's configured public serve origin with a trailing `/` (its
+/// tailscale-serve front), advertised so the handoff can point the
+/// operator's browser at a URL that actually resolves from another machine.
+/// Anything but a usable https URL string reads as `None` — absent, null,
+/// wrong type, wrong scheme, embedded whitespace — never a parse error: the
+/// field can only improve the handoff URL, and a half-written console must
+/// not take the whole probe (the booleans) down with it.
+fn deserialize_public_url<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    let Some(serde_json::Value::String(raw)) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://")
+        && trimmed.len() > "https://".len()
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(None)
+}
+
 /// The readiness contract, parsed STRICTLY: the four consumed fields are
 /// required and type-checked (a missing or non-boolean field fails the probe
 /// toward "not detected"), while unknown fields are ignored so the console
 /// can grow the contract without breaking older daemons. `dry_run` exists in
 /// the contract but is deliberately NOT consumed: readiness doesn't depend
-/// on it, and the daemon never echoes it.
+/// on it, and the daemon never echoes it. `public_url` is the one additive
+/// field we DO consume (null-tolerant — see [`deserialize_public_url`]).
 #[derive(Deserialize)]
 struct ReadinessBody {
     app: String,
     bearer_configured: bool,
     account_id_configured: bool,
     db_ids_configured: bool,
+    #[serde(default, deserialize_with = "deserialize_public_url")]
+    public_url: Option<String>,
 }
 
 impl ReadinessBody {
@@ -116,6 +167,21 @@ impl ReadinessBody {
             && self.account_id_configured
             && self.db_ids_configured;
         BridgeProbe { detected, ready }
+    }
+
+    /// The full outcome: the booleans plus the advertised public URL. The
+    /// URL is only trusted from a body that identified itself as the
+    /// operator console — a wrong-app listener never contributes one.
+    fn outcome(&self) -> ProbeOutcome {
+        let probe = self.probe();
+        ProbeOutcome {
+            public_url: if probe.detected {
+                self.public_url.clone()
+            } else {
+                None
+            },
+            probe,
+        }
     }
 }
 
@@ -128,6 +194,13 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// an ephemeral loopback port).
 pub(crate) struct BridgeState {
     current: Mutex<BridgeProbe>,
+    /// SERVE-NATIVE: the probed public console URL from the last completed
+    /// probe (the console's tailscale-serve origin with a trailing `/`), or
+    /// None when the console doesn't advertise one. Consumed ONLY by the
+    /// operator-handoff route's URL selection — never served on /api/status,
+    /// never logged (the readiness body's non-boolean fields still never
+    /// cross the wire).
+    public_url: Mutex<Option<String>>,
     /// In-flight guard: one probe per poll cycle; concurrent pollers serve
     /// the last completed result instead of stacking GETs.
     probing: AtomicBool,
@@ -141,6 +214,7 @@ impl BridgeState {
     pub(crate) fn new() -> Self {
         Self {
             current: Mutex::new(BridgeProbe::absent()),
+            public_url: Mutex::new(None),
             probing: AtomicBool::new(false),
             url: Mutex::new(READINESS_URL.to_string()),
             deposit_url: Mutex::new(DEPOSIT_URL.to_string()),
@@ -150,6 +224,14 @@ impl BridgeState {
     /// Last completed probe, ready to serve.
     pub(crate) fn snapshot(&self) -> BridgeProbe {
         *guard(&self.current)
+    }
+
+    /// The probed public console URL (SERVE-NATIVE), when the console
+    /// advertises one. The operator-handoff route prefers this over the
+    /// loopback const so the browser lands on a URL reachable from the
+    /// operator's machine; None falls back to the const.
+    pub(crate) fn public_url(&self) -> Option<String> {
+        guard(&self.public_url).clone()
     }
 
     /// Where handoff codes are deposited. The production value is the
@@ -187,30 +269,32 @@ fn loopback_url(raw: &str) -> Option<Url> {
 
 /// One readiness GET. Every failure — bad URL shape, unreachable, timeout,
 /// non-2xx, body that isn't the contract — reads as `absent`; there is no
-/// error surface on purpose (doctrine: silent degradation).
-async fn probe_once(raw: &str) -> BridgeProbe {
+/// error surface on purpose (doctrine: silent degradation). The public URL
+/// rides the same outcome and dies with it: every failure here means no
+/// public URL either.
+async fn probe_once(raw: &str) -> ProbeOutcome {
     let url = match loopback_url(raw) {
         Some(u) => u,
-        None => return BridgeProbe::absent(),
+        None => return ProbeOutcome::absent(),
     };
     let client = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
         Ok(c) => c,
-        Err(_) => return BridgeProbe::absent(),
+        Err(_) => return ProbeOutcome::absent(),
     };
     let resp = match client.get(url).send().await {
         Ok(r) => r,
-        Err(_) => return BridgeProbe::absent(),
+        Err(_) => return ProbeOutcome::absent(),
     };
     if !resp.status().is_success() {
-        return BridgeProbe::absent();
+        return ProbeOutcome::absent();
     }
     let body = match resp.text().await {
         Ok(t) => t,
-        Err(_) => return BridgeProbe::absent(),
+        Err(_) => return ProbeOutcome::absent(),
     };
     match serde_json::from_str::<ReadinessBody>(&body) {
-        Ok(parsed) => parsed.probe(),
-        Err(_) => BridgeProbe::absent(),
+        Ok(parsed) => parsed.outcome(),
+        Err(_) => ProbeOutcome::absent(),
     }
 }
 
@@ -227,8 +311,9 @@ pub(crate) async fn refresh(st: &AppState) {
         return; // this cycle already has a probe in flight
     }
     let raw = guard(&st.operator_bridge.url).clone();
-    let probe = probe_once(&raw).await;
-    *guard(&st.operator_bridge.current) = probe;
+    let outcome = probe_once(&raw).await;
+    *guard(&st.operator_bridge.current) = outcome.probe;
+    *guard(&st.operator_bridge.public_url) = outcome.public_url;
     st.operator_bridge.probing.store(false, Ordering::Relaxed);
 }
 
@@ -585,13 +670,107 @@ mod tests {
     }
 
     #[test]
+    fn readiness_public_url_roundtrips_and_is_null_tolerant() {
+        // The SERVE-NATIVE value round-trips.
+        let body = serde_json::from_str::<ReadinessBody>(
+            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://thequietbox.tail0964.ts.net:8443/"}"#,
+        )
+        .expect("body with public_url");
+        let outcome = body.outcome();
+        assert!(outcome.probe.ready);
+        assert_eq!(
+            outcome.public_url.as_deref(),
+            Some("https://thequietbox.tail0964.ts.net:8443/")
+        );
+
+        // MALFORMED reads as None, never a parse error — in every shape.
+        for (raw, why) in [
+            (
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":null}"#,
+                "explicit null",
+            ),
+            (
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":123}"#,
+                "wrong type",
+            ),
+            (
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"http://plain-old-http/"}"#,
+                "not https",
+            ),
+            (
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://"}"#,
+                "empty host",
+            ),
+            (
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://host with space:8443/"}"#,
+                "embedded whitespace",
+            ),
+            (
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+                "absent field",
+            ),
+        ] {
+            let parsed = serde_json::from_str::<ReadinessBody>(raw)
+                .unwrap_or_else(|e| panic!("{why} must parse, not error: {e}"));
+            assert_eq!(parsed.public_url, None, "{why} must read as no public URL");
+        }
+
+        // A wrong-app body never contributes a public URL, even a valid one.
+        let wrong_app = serde_json::from_str::<ReadinessBody>(
+            r#"{"app":"someone-else","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://evil.test:8443/"}"#,
+        )
+        .expect("wrong-app body");
+        let outcome = wrong_app.outcome();
+        assert!(!outcome.probe.detected);
+        assert_eq!(outcome.public_url, None, "untrusted body: no URL");
+    }
+
+    #[test]
+    fn refresh_stores_and_withdraws_the_public_url() {
+        tauri::async_runtime::block_on(async {
+            let fx = fixture::FixtureOperator::spawn(
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://console.tail0964.ts.net:8443/"}"#,
+            );
+            let dir = std::env::temp_dir().join("lhc-opbridge-public-url");
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut settings = crate::settings::GuiSettings::defaults_from_env();
+            settings.web_dashboard_enabled = true;
+            let st = std::sync::Arc::new(AppState::new(dir, settings, None));
+            st.operator_bridge.set_probe_url(&fx.readiness_url);
+
+            refresh(&st).await;
+            assert_eq!(
+                st.operator_bridge.snapshot(),
+                BridgeProbe {
+                    detected: true,
+                    ready: true
+                }
+            );
+            assert_eq!(
+                st.operator_bridge.public_url().as_deref(),
+                Some("https://console.tail0964.ts.net:8443/"),
+                "the probed public URL is stored for the handoff route"
+            );
+
+            // Console withdraws the field: next cycle reads None — the
+            // handoff falls back to the loopback const, never a stale URL.
+            fx.set_readiness(
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+            );
+            refresh(&st).await;
+            assert_eq!(st.operator_bridge.public_url(), None);
+            assert!(st.operator_bridge.snapshot().ready);
+        });
+    }
+
+    #[test]
     fn probe_ready_console() {
         tauri::async_runtime::block_on(async {
             let fx = fixture::FixtureOperator::spawn(
                 r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
             );
             assert_eq!(
-                probe_once(&fx.readiness_url).await,
+                probe_once(&fx.readiness_url).await.probe,
                 BridgeProbe {
                     detected: true,
                     ready: true
@@ -607,7 +786,7 @@ mod tests {
                 r#"{"app":"lh-operator-console","bearer_configured":false,"account_id_configured":false,"db_ids_configured":false,"dry_run":true}"#,
             );
             assert_eq!(
-                probe_once(&fx.readiness_url).await,
+                probe_once(&fx.readiness_url).await.probe,
                 BridgeProbe {
                     detected: true,
                     ready: false
@@ -622,7 +801,10 @@ mod tests {
             let fx = fixture::FixtureOperator::spawn(
                 r#"{"app":"some-other-app","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
             );
-            assert_eq!(probe_once(&fx.readiness_url).await, BridgeProbe::absent());
+            assert_eq!(
+                probe_once(&fx.readiness_url).await.probe,
+                BridgeProbe::absent()
+            );
         });
     }
 
@@ -630,12 +812,18 @@ mod tests {
     fn probe_malformed_and_incomplete_bodies_are_absent() {
         tauri::async_runtime::block_on(async {
             let fx = fixture::FixtureOperator::spawn("this is not json{");
-            assert_eq!(probe_once(&fx.readiness_url).await, BridgeProbe::absent());
+            assert_eq!(
+                probe_once(&fx.readiness_url).await.probe,
+                BridgeProbe::absent()
+            );
             // Contract-shaped JSON missing a required boolean: strict parse.
             fx.set_readiness(
                 r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true}"#,
             );
-            assert_eq!(probe_once(&fx.readiness_url).await, BridgeProbe::absent());
+            assert_eq!(
+                probe_once(&fx.readiness_url).await.probe,
+                BridgeProbe::absent()
+            );
         });
     }
 
@@ -646,7 +834,10 @@ mod tests {
                 r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
             );
             fx.set_status(503);
-            assert_eq!(probe_once(&fx.readiness_url).await, BridgeProbe::absent());
+            assert_eq!(
+                probe_once(&fx.readiness_url).await.probe,
+                BridgeProbe::absent()
+            );
         });
     }
 
@@ -658,7 +849,7 @@ mod tests {
             let fx = fixture::FixtureOperator::spawn(
                 r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
             );
-            assert_eq!(probe_once(&fx.base).await, BridgeProbe::absent());
+            assert_eq!(probe_once(&fx.base).await.probe, BridgeProbe::absent());
         });
     }
 
@@ -682,7 +873,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(
-                probe_once(&base).await,
+                probe_once(&base).await.probe,
                 BridgeProbe::absent(),
                 "refused readiness must read as not detected"
             );
@@ -699,7 +890,7 @@ mod tests {
             let deaf = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let base = format!("http://{}", deaf.local_addr().expect("addr"));
             assert_eq!(
-                probe_once(&base).await,
+                probe_once(&base).await.probe,
                 BridgeProbe::absent(),
                 "hung readiness must read as not detected"
             );
