@@ -1181,10 +1181,18 @@ fn inline_script_bodies(html: &[u8]) -> Vec<&[u8]> {
         };
         let tag_end = tag_start + gt_rel; // index of the `>`
         let inline = !open_tag_has_src(&lower[tag_start..=tag_end]);
-        let Some(close_rel) = find_bytes(&lower[tag_end..], b"</script>") else {
-            break; // unterminated script element — nothing hashable
+        let body_end = match find_bytes(&lower[tag_end..], b"</script>") {
+            Some(close_rel) => tag_end + close_rel,
+            // Browser parity (CUA-1 review): an unterminated inline <script>
+            // runs to EOF in every real HTML parser — the rest of the
+            // document IS script content, so it must be hashed, not
+            // silently left under a plain script-src.
+            None if inline => {
+                bodies.push(&html[tag_end + 1..]);
+                break;
+            }
+            None => break, // unterminated EXTERNAL script tag: no inline body
         };
-        let body_end = tag_end + close_rel;
         if inline {
             bodies.push(&html[tag_end + 1..body_end]);
         }
@@ -1505,10 +1513,16 @@ mod tests {
         files: Vec<(&str, &str)>,
         host: &str,
     ) -> TestServer {
+        // {pid}-{now_ms} alone collided when parallel tests built servers in
+        // the same millisecond — one test's real index.html then overwrote
+        // another's fixture mid-run (observed as a flaky CSP fallback
+        // assertion). The counter makes the root unique per call.
+        static SERVER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
-            "lhc-webdash-assets-{}-{}",
+            "lhc-webdash-assets-{}-{}-{}",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            SERVER_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).expect("asset root");
         for (name, body) in &files {
@@ -2306,15 +2320,22 @@ mod tests {
     #[test]
     fn spa_html_csp_falls_back_without_inline_scripts() {
         tauri::async_runtime::block_on(async {
-            for (what, shell) in [
-                ("no script at all", "<html><body>shell</body></html>"),
+            // (shell, expect_hashed): the first two shells carry no inline
+            // script → plain app CSP (loud-log fallback). The third is an
+            // unterminated INLINE script — browsers treat the rest of the
+            // document as script content, so the served CSP must carry the
+            // hash of those tail bytes instead (parity, not markup-guessing).
+            for (what, shell, expect_hashed) in [
+                ("no script at all", "<html><body>shell</body></html>", false),
                 (
                     "external scripts only",
                     "<html><head><script src=\"/entry.js\"></script></head><body>shell</body></html>",
+                    false,
                 ),
                 (
                     "unterminated script element",
                     "<html><body><script>\n\tlet x = 1;\n</body></html>",
+                    true,
                 ),
             ] {
                 let dir =
@@ -2328,12 +2349,18 @@ mod tests {
                 let srv = spawn_server(st, vec![("index.html", shell)], "").await;
                 let r = srv.client.get(srv.base.clone()).send().await.expect("get");
                 assert_eq!(r.status(), StatusCode::OK, "{what}");
+                let want = if expect_hashed {
+                    html_csp_with_inline_hashes(shell.as_bytes())
+                        .unwrap_or_else(|| panic!("{what}: tail bytes hash to a CSP"))
+                } else {
+                    WEB_DASHBOARD_CSP.to_string()
+                };
                 assert_eq!(
                     r.headers()
                         .get(header::CONTENT_SECURITY_POLICY)
                         .and_then(|v| v.to_str().ok()),
-                    Some(WEB_DASHBOARD_CSP),
-                    "{what}: plain app CSP (loud-log fallback)"
+                    Some(want.as_str()),
+                    "{what}: CSP matches browser-visible script content"
                 );
                 let _ = std::fs::remove_dir_all(&dir);
             }
@@ -2341,7 +2368,8 @@ mod tests {
     }
 
     /// The extractor itself: byte-exact bodies, external scripts skipped,
-    /// unterminated elements ignored, tags matched case-insensitively —
+    /// unterminated inline elements hash to EOF (browser parity), tags
+    /// matched case-insensitively —
     /// and the CSP builder yields one standard-alphabet hash per body.
     #[test]
     fn inline_script_extraction_is_byte_exact() {
