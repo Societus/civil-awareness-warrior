@@ -137,7 +137,12 @@
 	{/if}
 
 	{#if flags && !keyEnabled && !pwEnabled}
-		<p class="fine">No unlock method is configured — this state should not persist; reopen the dashboard URL from the tray.</p>
+		<p class="fine">
+			No unlock method is configured yet. Register a security key or set a password in the desktop
+			app (Settings ▸ Web dashboard) — this raw URL becomes the permanent bookmark once one exists.
+			For first-time setup, open the URL the tray copies (<b>Web dashboard — copy URL</b>), which
+			carries the one-time bootstrap token.
+		</p>
 	{/if}
 
 	{#if result}

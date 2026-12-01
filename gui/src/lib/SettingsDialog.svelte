@@ -1078,6 +1078,10 @@
 						<p class="fine">
 							The dashboard serves this app's status page on localhost — pair it with
 							<code>tailscale serve</code> for remote access; the configured hostname doubles as the security-key rpId.
+							Once a password or security key is registered, the tray's <b>Web dashboard — copy
+							URL</b> hands out the raw bookmark (no token in it): the page starts locked and your
+							key or password unlocks the full menu. Until then the copied URL carries the
+							one-time bootstrap token a fresh install needs.
 						</p>
 						<div>
 							<label for="dash-password">Dashboard password</label>

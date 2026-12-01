@@ -197,19 +197,26 @@ fn write_token_file(dir: &Path, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The URL the tray hands to the clipboard. Host configured → tailscale
-/// serve fronts the listener (TLS at the boundary); the URL still carries
-/// the per-session bootstrap token because WD-2 gates every /api route on
-/// it — tailnet identity is the outer layer, the token reaches the lock
-/// screen like loopback. Loopback → the bootstrap token rides in the
-/// query string the same way, which is what keeps a bookmarked localhost
-/// URL working (WD-F1: identical semantics on both paths).
-pub(crate) fn dashboard_url(port: u16, host: &str, token: &str) -> String {
+/// The URL the tray hands to the clipboard. Once an unlock method is
+/// configured the RAW URL is the bookmark: the shell serves unauthenticated,
+/// the SPA renders the lock screen, and the hardware-key/password unlock is
+/// the actual gate (LOCK-FIRST). The per-session bootstrap token — which
+/// rotates every app start and is therefore never bookmarkable — rides the
+/// query string ONLY in the no-method state, where it is what makes a fresh
+/// install configurable at all (first-run association). Host configured →
+/// tailscale serve fronts the listener (TLS at the boundary); loopback →
+/// `127.0.0.1` (WD-F1: identical semantics on both paths).
+pub(crate) fn dashboard_url(port: u16, host: &str, token: &str, method_configured: bool) -> String {
     let host = host.trim();
-    if host.is_empty() {
-        format!("http://127.0.0.1:{port}/?t={token}")
+    let base = if host.is_empty() {
+        format!("http://127.0.0.1:{port}/")
     } else {
-        format!("https://{host}/?t={token}")
+        format!("https://{host}/")
+    };
+    if method_configured || token.is_empty() {
+        base
+    } else {
+        format!("{base}?t={token}")
     }
 }
 
@@ -455,18 +462,26 @@ fn token_matches(provided: &str, expected: &str) -> bool {
 }
 
 async fn token_gate(State(dash): State<Arc<DashboardState>>, req: Request, next: Next) -> Response {
-    let provided = provided_token(req.headers(), req.uri().query());
-    let Some(t) = provided else {
-        return (StatusCode::UNAUTHORIZED, "missing or invalid dashboard token").into_response();
-    };
     // Two token classes, one middleware: bootstrap (per app session) and
-    // session (minted by a successful unlock).
-    let kind = if token_matches(&t, &dash.token) {
-        AuthKind::Bootstrap
-    } else if dash.auth.session_valid(&t, web_auth::now_ms()) {
-        AuthKind::Session
-    } else {
-        return (StatusCode::UNAUTHORIZED, "missing or invalid dashboard token").into_response();
+    // session (minted by a successful unlock). LOCK-FIRST adds a third,
+    // Anonymous, confined to the unlock-ceremony routes.
+    let path = req.uri().path();
+    let unlock_route = is_unlock_ceremony_path(path);
+    let kind = match provided_token(req.headers(), req.uri().query()) {
+        Some(t) if token_matches(&t, &dash.token) => AuthKind::Bootstrap,
+        Some(t) if dash.auth.session_valid(&t, web_auth::now_ms()) => AuthKind::Session,
+        // The unlock ceremony authenticates by password/challenge, never by
+        // the dashboard token — an absent, stale (bootstrap tokens rotate
+        // every app start, so yesterday's bookmark carries a dead one), or
+        // plain-invalid token is anonymous here and carries no authority.
+        // The ceremony handlers own the real checks: Origin+JSON gate,
+        // password rate limiter, single-use challenges, origin/rpId-verified
+        // discoverable-only assertions. Everywhere else a missing or invalid
+        // token stays a hard 401.
+        _ if unlock_route => AuthKind::Anonymous,
+        _ => {
+            return (StatusCode::UNAUTHORIZED, "missing or invalid dashboard token").into_response();
+        }
     };
     // The ceremony surface is reachable with either class; DATA routes
     // take sessions — or the bootstrap token ONLY while no auth method is
@@ -476,7 +491,6 @@ async fn token_gate(State(dash): State<Arc<DashboardState>>, req: Request, next:
     // the layered middleware, so accept BOTH the full ("/api/auth/…") and
     // the stripped ("/auth/…") forms — the route set is disjoint either
     // way and anything else is a data route.
-    let path = req.uri().path();
     let is_auth_route = path.starts_with("/api/auth/") || path.starts_with("/auth/");
     if !is_auth_route && kind == AuthKind::Bootstrap && web_auth::auth_gate_active(dash.st.data_dir())
     {
@@ -500,6 +514,20 @@ pub(crate) struct AuthContext {
 pub(crate) enum AuthKind {
     Bootstrap,
     Session,
+    /// No usable token — valid ONLY on the unlock-ceremony routes
+    /// (`is_unlock_ceremony_path`), where the password/challenge is the
+    /// credential. The gate never admits Anonymous anywhere else.
+    Anonymous,
+}
+
+/// The three routes the lock screen needs before any session exists:
+/// the WebAuthn options + verify pair and the password unlock. NOT on
+/// this list: `auth/lock` (revokes a live session), `auth/register/*`
+/// (one-time Tauri-minted token + unlocked context). Accepts both the
+/// nested and prefix-stripped path forms (see the gate's NOTE).
+fn is_unlock_ceremony_path(path: &str) -> bool {
+    let p = path.strip_prefix("/api").unwrap_or(path);
+    p == "/auth/options" || p == "/auth/password" || p == "/auth/webauthn/verify"
 }
 
 /// `Authorization: Bearer` first, then the `?t=` query form (WD-1 wire,
@@ -737,11 +765,13 @@ fn auth_ok(extra: serde_json::Value) -> Response {
 /// Registration demands an UNLOCKED context: a live session, or bootstrap
 /// access while no auth method is configured (first-key bootstrap mode).
 /// A bootstrap token with a method enabled is exactly the locked state the
-/// auth gate exists to neutralize — it never reaches registration.
+/// auth gate exists to neutralize — it never reaches registration, and
+/// neither does an anonymous (LOCK-FIRST) request.
 fn registration_context_allowed(ctx: AuthContext, dash: &DashboardState) -> bool {
     match ctx.kind {
         AuthKind::Session => true,
         AuthKind::Bootstrap => !web_auth::auth_gate_active(dash.st.data_dir()),
+        AuthKind::Anonymous => false,
     }
 }
 
@@ -1342,10 +1372,44 @@ async fn spa_fallback(State(dash): State<Arc<DashboardState>>, req: Request) -> 
     // SPA fallback: every unknown path gets the app shell, which routes
     // client-side. (Unknown /api/* paths land here too — they serve the
     // public shell, never data; the token gate owns the data routes.)
+    // LOCK-FIRST: the shell carries the dashboard marker so the SPA can
+    // tell "raw URL on the daemon" (render the lock screen) apart from
+    // "npm dev/preview origin" (render the demo) with no token and no
+    // probe request.
     match dash.assets.lookup("index.html") {
-        Some(asset) => dash.serve_html_or_asset(asset, true, ""),
+        Some(asset) => dash.serve_html_or_asset(inject_shell_marker(asset), true, ""),
         None => (StatusCode::NOT_FOUND, "dashboard assets missing").into_response(),
     }
+}
+
+/// LOCK-FIRST: the serve-time marker injected into every SPA shell this
+/// daemon serves. The SPA's transport detection reads it from the DOM —
+/// present means "this page came from the daemon, a tokenless raw URL is
+/// the web dashboard"; absent (the raw `app.html` behind `npm run
+/// dev`/preview, or the Tauri webview, which never reaches this server)
+/// keeps the demo transport. Injected OUTSIDE any <script>, so the CUA-1
+/// inline-script CSP hashes — computed over the unmodified asset — still
+/// cover exactly the bytes a browser executes.
+const SHELL_MARKER: &str = "<meta name=\"caw-web-dashboard\" content=\"lock-first\" />";
+
+fn inject_shell_marker(mut asset: AssetFile) -> AssetFile {
+    if asset.mime.contains("text/html") {
+        let at = find_bytes(&asset.body, b"<head>");
+        if let Some(at) = at {
+            let after = at + b"<head>".len();
+            let mut marked = Vec::with_capacity(asset.body.len() + SHELL_MARKER.len());
+            marked.extend_from_slice(&asset.body[..after]);
+            marked.extend_from_slice(SHELL_MARKER.as_bytes());
+            marked.extend_from_slice(&asset.body[after..]);
+            asset.body = marked;
+        }
+        // No <head> in the shell: serve it unmarked (the SPA then behaves
+        // as before this change — tokenless visits fall back to demo, and
+        // the ?t= flow still works). The generated Kit shell always has
+        // one; this is the fail-toward-old-behavior arm, not a silent
+        // break.
+    }
+    asset
 }
 
 impl DashboardState {
@@ -1422,7 +1486,11 @@ pub fn copy_dashboard_url(app: &tauri::AppHandle) {
     if !info.listening.load(Ordering::Relaxed) {
         return;
     }
-    let url = dashboard_url(info.port, &info.host, &info.token);
+    let method_configured = app
+        .try_state::<Arc<contributor::AppState>>()
+        .map(|st| web_auth::auth_gate_active(st.inner().data_dir()))
+        .unwrap_or(false);
+    let url = dashboard_url(info.port, &info.host, &info.token, method_configured);
     use tauri_plugin_clipboard_manager::ClipboardExt;
     if let Err(e) = app.clipboard().write_text(url) {
         eprintln!("web dashboard URL copy failed: {e}");
@@ -2114,19 +2182,27 @@ mod tests {
     }
 
     #[test]
-    fn tray_url_shape_follows_the_host_setting() {
-        // Loopback: token rides the query string.
+    fn tray_url_shape_follows_the_host_setting_and_lock_first_state() {
+        // No method yet → the token rides the query string (first-run
+        // association; a fresh install has no other way in).
         assert_eq!(
-            dashboard_url(8420, "", "ab".repeat(32).as_str()),
+            dashboard_url(8420, "", "ab".repeat(32).as_str(), false),
             format!("http://127.0.0.1:8420/?t={}", "ab".repeat(32))
         );
-        // Configured host: https AND the token — WD-2 gates every /api
-        // route on it, so the remote lock screen needs the token exactly
-        // like loopback (tailnet identity stays the outer layer) (WD-F1).
         assert_eq!(
-            dashboard_url(8420, " box.example.test ", "cd".repeat(32).as_str()),
+            dashboard_url(8420, " box.example.test ", "cd".repeat(32).as_str(), false),
             format!("https://box.example.test/?t={}", "cd".repeat(32))
         );
+        // LOCK-FIRST: a method configured → the RAW URL is the bookmark
+        // (the bootstrap token rotates every start, so the query form was
+        // never bookmarkable anyway; the key/password is the gate).
+        assert_eq!(dashboard_url(8420, "", "ab".repeat(32).as_str(), true), "http://127.0.0.1:8420/");
+        assert_eq!(
+            dashboard_url(8420, "box.example.test", "cd".repeat(32).as_str(), true),
+            "https://box.example.test/"
+        );
+        // No usable token → raw either way (nothing to append).
+        assert_eq!(dashboard_url(8420, "", "", false), "http://127.0.0.1:8420/");
     }
 
     #[test]
@@ -2346,11 +2422,18 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 .expect("CSP on the HTML shell")
                 .to_string();
-            assert_eq!(
-                r.text().await.expect("body"),
-                shell,
-                "shell served byte-for-byte"
+            // LOCK-FIRST: the served shell is the asset with EXACTLY the
+            // daemon marker injected after <head> — the only bytes the
+            // server adds. The marker sits outside any <script>, so the
+            // hash assertion below still covers precisely what the browser
+            // executes.
+            let served = r.text().await.expect("body");
+            let marked_shell = shell.replacen(
+                "<head>",
+                &format!("<head>{SHELL_MARKER}"),
+                1,
             );
+            assert_eq!(served, marked_shell, "shell served with exactly the marker injected");
             let expected = format!("'sha256-{}'", sha256_b64(FIXTURE_BOOTSTRAP.as_bytes()));
             assert!(
                 csp.contains(&expected),
@@ -2561,6 +2644,7 @@ mod tests {
 
     /// Browser-shaped POST: JSON body, loopback origin, Host header, ?t=
     /// token. `origin` is the full origin string (matches the Host used).
+    /// `token: None` sends NO query at all — the raw-URL shape (LOCK-FIRST).
     async fn post_json(
         srv: &TestServer,
         path: &str,
@@ -2569,14 +2653,16 @@ mod tests {
         token: Option<&str>,
         body: String,
     ) -> reqwest::Response {
-        let req = srv
+        let mut req = srv
             .client
             .post(format!("{}{path}", srv.base))
-            .query(&[("t", token.unwrap_or(""))])
             .header(header::HOST, host)
             .header(header::ORIGIN, origin)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body);
+        if let Some(t) = token {
+            req = req.query(&[("t", t)]);
+        }
         req.send().await.expect("post send")
     }
 
@@ -2726,13 +2812,36 @@ mod tests {
         rp: &str,
         key_byte: u8,
     ) -> reqwest::Response {
-        let host = format!("localhost:{}", srv.port);
+        post_json(
+            srv,
+            "/api/auth/webauthn/verify",
+            &format!("localhost:{}", srv.port),
+            origin_hdr,
+            Some(&srv.token),
+            unlock_body(cred_id_b64, challenge, cdata_origin, rp, key_byte),
+        )
+        .await
+    }
+
+    /// Craft the unlock-assertion verify BODY (LOCK-FIRST tests POST it
+    /// tokenless through `post_json(…, None, …)`). `cdata_origin` goes
+    /// INSIDE clientDataJSON (what the ceremony verifies); the Origin
+    /// HEADER is chosen by the caller (the browser's, gate-checked) — the
+    /// split lets the forged-client-data leg hold the header allowed while
+    /// the embedded origin lies.
+    fn unlock_body(
+        cred_id_b64: &str,
+        challenge: &str,
+        cdata_origin: &str,
+        rp: &str,
+        key_byte: u8,
+    ) -> String {
         let key = sk(key_byte);
         let auth_data = unlock_auth_data(rp);
         let cdata = client_data("webauthn.get", challenge, cdata_origin);
         let mut message = auth_data.clone();
         message.extend_from_slice(&sha256(cdata.as_bytes()));
-        let body = serde_json::json!({
+        serde_json::json!({
             "id": cred_id_b64,
             "response": {
                 "clientDataJSON": web_auth::b64url_encode(cdata.as_bytes()),
@@ -2740,27 +2849,25 @@ mod tests {
                 "signature": web_auth::b64url_encode(&sign_der(&key, &message)),
             },
             "type": "public-key",
-        });
-        post_json(
-            srv,
-            "/api/auth/webauthn/verify",
-            &host,
-            origin_hdr,
-            Some(&srv.token),
-            body.to_string(),
-        )
-        .await
+        })
+        .to_string()
     }
 
     /// Unlock challenge straight from the route.
     async fn mint_challenge_via_route(srv: &TestServer) -> String {
+        mint_challenge_as(srv, Some(&srv.token)).await
+    }
+
+    /// `mint_challenge_via_route` with the caller's credential (LOCK-FIRST
+    /// tests pass `None` for the raw tokenless shape).
+    async fn mint_challenge_as(srv: &TestServer, token: Option<&str>) -> String {
         let host = format!("localhost:{}", srv.port);
         let resp = post_json(
             srv,
             "/api/auth/options",
             &host,
             &localhost_origin(srv.port),
-            Some(&srv.token),
+            token,
             "{}".to_string(),
         )
         .await;
@@ -3164,6 +3271,275 @@ mod tests {
             let junk = "ab".repeat(32);
             let r = get_status_as(&srv, Some(&junk), None).await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "junk token");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// LOCK-FIRST happy path: with a method configured, the RAW URL serves
+    /// the shell (with the daemon marker, CSP unchanged) and the unlock
+    /// ceremony runs tokenless end to end — password and WebAuthn both —
+    /// while every data route stays session-gated. Registration and lock
+    /// stay out of anonymous reach.
+    #[test]
+    fn lock_first_raw_url_serves_shell_and_tokenless_ceremony() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-lockfirst-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            // A shell WITH an inline script: proves the CUA-1 CSP hashing
+            // still covers exactly the browser-visible bytes after the
+            // marker injection.
+            let shell = "<html><head><script>\n\t__kit = {};\n</script></head><body>app shell</body></html>";
+            let srv = spawn_server(st, vec![("index.html", shell)], "").await;
+
+            // Configure BOTH methods while the bootstrap still has full
+            // access (no method yet): key first, then the password.
+            let cred_id = register_key_via_routes(&srv, &dir, "Yubikey A", 1).await;
+            web_auth::set_password(&dir, Some("test-dashboard-pw")).expect("set pw");
+            let host = format!("localhost:{}", srv.port);
+            let origin = localhost_origin(srv.port);
+
+            // 1. Raw GET / → 200, shell + marker, CSP unchanged (the
+            //    hashes cover the SAME inline bytes — the marker sits
+            //    outside any script).
+            let r = srv.client.get(srv.base.clone()).send().await.expect("get");
+            assert_eq!(r.status(), StatusCode::OK, "raw shell serves");
+            let body = r.text().await.expect("body");
+            let marker_at = format!("<head>{}", SHELL_MARKER);
+            assert!(body.contains(&marker_at), "marker injected after <head>: {body}");
+            assert!(body.contains("app shell"), "shell intact");
+            assert!(body.contains("__kit"), "inline script intact");
+            // No data leaks in the shell: it is static markup only — none
+            // of the JSON payloads' field names may ride along.
+            for leaked in ["dry_run", "chunks_verified", "password_enabled", "coordinator_ok", "token"] {
+                assert!(!body.contains(leaked), "no {leaked} in the public shell");
+            }
+            let want_csp = html_csp_with_inline_hashes(shell.as_bytes()).expect("inline script CSP");
+
+            // 2. Tokenless DATA routes stay locked (with a method on).
+            let r = get_status_as(&srv, None, None).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "raw /api/status 401");
+            let r = srv
+                .client
+                .get(format!("{}/api/settings-view", srv.base))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "raw settings-view 401");
+            let r = srv
+                .client
+                .get(format!("{}/api/community-stats", srv.base))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "raw community-stats 401");
+
+            // 3. Tokenless options → the lock screen's flags (no key mint
+            //    here? BOTH methods on → a challenge IS minted).
+            let r = post_json(&srv, "/api/auth/options", &host, &origin, None, "{}".to_string()).await;
+            assert_eq!(r.status(), StatusCode::OK, "tokenless options reachable");
+            let v: serde_json::Value = r.json().await.expect("options json");
+            assert_eq!(v["password_enabled"], true);
+            assert_eq!(v["webauthn_enabled"], true);
+            assert!(!v["challenge"].is_null(), "challenge minted for the key ceremony");
+
+            // 4. A stale/rotated bootstrap bearer is anonymous here, not an
+            //    error — yesterday's bookmark (token rotated at restart)
+            //    still lands on the lock screen.
+            let stale = "ef".repeat(32);
+            let r = post_json(
+                &srv,
+                "/api/auth/options",
+                &host,
+                &origin,
+                Some(&stale),
+                "{}".to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "stale bearer ≡ anonymous on ceremony");
+
+            // 5. Tokenless WebAuthn round-trip against the fixture key:
+            //    wrong key → uniform generic 401 …
+            let challenge = mint_challenge_as(&srv, None).await;
+            let r = post_json(
+                &srv,
+                "/api/auth/webauthn/verify",
+                &host,
+                &origin,
+                None,
+                unlock_body(&cred_id, &challenge, &origin, "localhost", 2),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong key fails tokenless");
+            let body: serde_json::Value = r.json().await.expect("body");
+            assert_eq!(body["error"], "invalid credentials", "generic, no oracle");
+            //    …right key → 200 + a session that reads everything.
+            let challenge = mint_challenge_as(&srv, None).await;
+            let r = post_json(
+                &srv,
+                "/api/auth/webauthn/verify",
+                &host,
+                &origin,
+                None,
+                unlock_body(&cred_id, &challenge, &origin, "localhost", 1),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "right key unlocks tokenless");
+            let out: serde_json::Value = r.json().await.expect("unlock json");
+            assert_eq!(out["ok"], true);
+            let session = out["token"].as_str().expect("session token").to_string();
+            let r = get_status_as(&srv, None, Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::OK, "ceremony-minted session reads status");
+
+            // 6. Tokenless password unlock: wrong → generic 401 …
+            let r = post_json(
+                &srv,
+                "/api/auth/password",
+                &host,
+                &origin,
+                None,
+                serde_json::json!({ "password": "wrong-guess" }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong password tokenless");
+            let body: serde_json::Value = r.json().await.expect("body");
+            assert_eq!(body["error"], "invalid credentials");
+            assert!(!body["error"].as_str().unwrap().contains("wrong-guess"));
+            //    …limiter window elapses → right password mints a session.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let r = post_json(
+                &srv,
+                "/api/auth/password",
+                &host,
+                &origin,
+                None,
+                serde_json::json!({ "password": "test-dashboard-pw" }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "right password unlocks tokenless");
+            let body: serde_json::Value = r.json().await.expect("body");
+            assert!(body["token"].as_str().is_some(), "session minted");
+            let r = get_status_as(&srv, None, Some(body["token"].as_str().unwrap())).await;
+            assert_eq!(r.status(), StatusCode::OK, "password session reads status");
+
+            // 7. Anonymous still cannot register or lock (not unlock
+            //    ceremony routes; registration additionally demands an
+            //    unlocked context, and the password is already set).
+            let (tok, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let r = post_json(
+                &srv,
+                "/api/auth/register/options",
+                &host,
+                &origin,
+                None,
+                serde_json::json!({ "token": tok }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "anonymous cannot register");
+            let r = post_json(&srv, "/api/auth/lock", &host, &origin, None, "{}".to_string()).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "anonymous cannot lock");
+            // A live session still can (the unchanged lock route).
+            let (session2, _) = srv.auth.mint_session(web_auth::now_ms()).expect("session");
+            let r = post_json(
+                &srv,
+                "/api/auth/lock",
+                &host,
+                &origin,
+                Some(&session2),
+                "{}".to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "session lock unchanged");
+            assert!(
+                !srv.auth.session_valid(&session2, web_auth::now_ms()),
+                "lock revoked the session"
+            );
+
+            // The CSP assertion rides here so the shell re-fetch above is
+            // not optimized out of the flow: GET / again and compare the
+            // header to the UNMARKED shell's expected CSP.
+            let r = srv.client.get(srv.base.clone()).send().await.expect("get");
+            assert_eq!(
+                r.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(want_csp.as_str()),
+                "marker injection leaves the CUA-1 CSP hashing intact"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// LOCK-FIRST, no method configured: the raw URL serves the shell and
+    /// the tokenless options probe reports the unconfigured state (the SPA
+    /// renders its configure hint) — but no data route opens and no
+    /// ceremony can mint anything. First-run setup still requires the
+    /// `?t=` URL (bootstrap back-compat is `middleware_bootstrap_…`'s job).
+    #[test]
+    fn lock_first_no_method_raw_url_is_configure_hint_only() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-lockfirst-nm-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![("index.html", "<html><head></head><body>app shell</body></html>")], "").await;
+            let host = format!("localhost:{}", srv.port);
+            let origin = localhost_origin(srv.port);
+
+            // Raw shell serves with the marker…
+            let r = srv.client.get(srv.base.clone()).send().await.expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            let body = r.text().await.expect("body");
+            assert!(body.contains(SHELL_MARKER), "marker present: {body}");
+
+            // …the tokenless options probe answers honestly (methodless
+            // shape, no challenge)…
+            let r = post_json(&srv, "/api/auth/options", &host, &origin, None, "{}".to_string()).await;
+            assert_eq!(r.status(), StatusCode::OK, "tokenless options reachable pre-method");
+            let v: serde_json::Value = r.json().await.expect("options json");
+            assert_eq!(v["password_enabled"], false);
+            assert_eq!(v["webauthn_enabled"], false);
+            assert!(v["challenge"].is_null(), "no challenge with no key store");
+
+            // …and NOTHING else opens: status locked, both unlock routes
+            // refuse (nothing configured to unlock with — uniform 401).
+            let r = get_status_as(&srv, None, None).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "no-method raw status stays locked");
+            let r = post_json(
+                &srv,
+                "/api/auth/password",
+                &host,
+                &origin,
+                None,
+                serde_json::json!({ "password": "whatever-pw" }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "password route refuses nothing-to-verify");
+            let r = post_json(
+                &srv,
+                "/api/auth/webauthn/verify",
+                &host,
+                &origin,
+                None,
+                serde_json::json!({ "id": "x", "response": { "clientDataJSON": "x", "authenticatorData": "x", "signature": "x" } })
+                    .to_string(),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "verify refuses with no credentials");
+
+            // The first-run ?t= flow is intact: a VALID bootstrap still
+            // reads data routes while no method exists (WD-1 back-compat).
+            let r = get_status_as(&srv, Some(&srv.token), None).await;
+            assert_eq!(r.status(), StatusCode::OK, "first-run ?t= retains full access");
 
             let _ = std::fs::remove_dir_all(&dir);
         });
