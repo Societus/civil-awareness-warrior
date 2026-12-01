@@ -245,6 +245,29 @@ if (PHASE === 'page') {
 	freshDom(`http://127.0.0.1:8420/?t=${BOOTSTRAP}&keep=1`);
 	const router = makeFetchRouter();
 	let daemonPhase = 'running';
+	// CUA-2 bite setup: (1) a once-armed 401 so the page runs the real
+	// mid-poll re-probe churn (refresh 401 → probeWeb → unlocked), and
+	// (2) an interval-arm counter — the contract is exactly ONE 2 s ticker
+	// for the component's lifetime; every extra arm is the teardown/re-arm
+	// churn the live CUA pass caught corrupting the cadence both ways
+	// (silent stall / double ticker after minimize→restore).
+	let failStatusOnce = false;
+	let tickerArms = 0;
+	const realSetInterval = globalThis.setInterval;
+	globalThis.setInterval = /** @param {any} fn @param {any} delay @param {any[]} rest */
+		(fn, delay, ...rest) => {
+			const id = realSetInterval(fn, delay, ...rest);
+			if (delay === 2000) tickerArms += 1;
+			return id;
+		};
+	// Registered BEFORE the main handler so the once-flag wins the race.
+	router.on((path, init) => {
+		if (failStatusOnce && path.endsWith('/api/status') && (init.method ?? 'GET') === 'GET') {
+			failStatusOnce = false;
+			return jsonResponse({ ok: false, error: 'invalid credentials' }, { status: 401 });
+		}
+		return null;
+	});
 	router.on((path, init) => {
 		if (path.endsWith('/api/status') && (init.method ?? 'GET') === 'GET') return jsonResponse(statusFixture(daemonPhase));
 		if (path.endsWith('/api/settings-view')) return jsonResponse(viewFixture());
@@ -265,6 +288,8 @@ if (PHASE === 'page') {
 
 	await sleep(500); // probe + initial fetches
 	check(window.location.search === '?keep=1', 'bootstrap token stripped from the URL', window.location.search);
+	check(document.title === 'Civil Awareness Warrior', 'document.title set clean (CUA-3)', JSON.stringify(document.title));
+	check(!document.title.includes(BOOTSTRAP), 'document.title carries no token substring');
 	const stored = JSON.parse(localStorage.getItem('lh-web-dash') ?? 'null');
 	check(stored?.bootstrap === BOOTSTRAP && stored?.origin === 'http://127.0.0.1:8420', 'bootstrap token stored origin-scoped', JSON.stringify(stored?.origin));
 	check(router.count('/api/status') > 0, 'unlocked probe reached /api/status');
@@ -291,6 +316,19 @@ if (PHASE === 'page') {
 	const n2 = router.count('/api/status');
 	check(n2 > n1, 'focus regained → immediate refresh', `after=${n2}`);
 	check(!grab().includes('paused (background)'), 'indicator cleared when polling resumed');
+
+	// CUA-2 bite: drive the mid-poll 401 → re-probe churn at the restore
+	// boundary, then prove the 2 s ticker survived it — one arm total, and
+	// a steady cadence over a 7 s window (a stall fails low, a duplicate
+	// arm fails high).
+	failStatusOnce = true;
+	await sleep(2600); // > one 2 s tick: the 401 + re-probe + refresh cycle
+	check(router.count('/api/status') >= 2, 'mid-poll 401 → re-probe churn ran', String(router.count('/api/status')));
+	check(tickerArms === 1, 'exactly ONE 2 s ticker arm across mount + unlock + churn (no rearm churn)', String(tickerArms));
+	const n3 = router.count('/api/status');
+	await sleep(7000); // cadence window while visible + focused
+	const n4 = router.count('/api/status');
+	check(n4 - n3 >= 2 && n4 - n3 <= 5, 'restored focus → steady 2 s cadence (stall fails low, duplicate ticker fails high)', `7 s window: ${n4 - n3}`);
 
 	// Web run/pause: pendingLabel swap + inline result; Quit absent.
 	const pauseBtn = buttonByText('Pause');
@@ -530,7 +568,7 @@ if (PHASE === 'dialog') {
 	});
 	await sleep(300);
 	check(!!document.querySelector('[role="dialog"]'), 'dialog mounted with mode=web');
-	for (const forbidden of ['Save settings', 'Test connection', 'Check now', 'Register', 'Unregister', 'Download model', 'Free disk', 'Can I AI?', 'Remove key', 'Remove stored key']) {
+	for (const forbidden of ['Save settings', 'Test connection', 'Check now', 'Register', 'Unregister', 'Download model', 'Free disk', 'Can I AI?', 'Remove key', 'Remove stored key', 'Register security key', 'Remove password', 'Copy token', 'Remove']) {
 		check(!buttonByText(forbidden), `write affordance absent in web mode: "${forbidden}" button`);
 	}
 	for (const sel of ['#coord-url', '#dlg-pubkey', '#conc-range', '#lm-key', '#lm-mode', 'input[type=password]', 'input[type=range]', 'input[type=checkbox]']) {
