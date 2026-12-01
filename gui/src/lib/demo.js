@@ -68,6 +68,11 @@ function defaultSettings() {
 		// Launch-at-login is an OS registration — the browser demo has no OS
 		// side, so it only mirrors the persisted intent shape.
 		autostart: false,
+		// Web dashboard persisted config — mirrors the Rust serde defaults
+		// (settings.rs: default_web_dashboard_port() = 8420).
+		web_dashboard_enabled: false,
+		web_dashboard_port: 8420,
+		web_dashboard_host: '',
 		local_model: { ...LOCAL_MODEL_DEFAULT }
 	};
 }
@@ -120,6 +125,12 @@ export function demoSaveSettings(input) {
 	if (input?.concurrency != null) merged.concurrency = Number(input.concurrency);
 	if (input?.dry_run != null) merged.dry_run = Boolean(input.dry_run);
 	if (input?.autostart != null) merged.autostart = Boolean(input.autostart);
+	// Web dashboard trio (CUA-4): same merge rules as the Rust arms — the
+	// host trims, the port rides verbatim (validateSettings rejects 0).
+	if (input?.web_dashboard_enabled != null)
+		merged.web_dashboard_enabled = Boolean(input.web_dashboard_enabled);
+	if (input?.web_dashboard_port != null) merged.web_dashboard_port = Number(input.web_dashboard_port);
+	if (input?.web_dashboard_host != null) merged.web_dashboard_host = String(input.web_dashboard_host).trim();
 	if (input?.capabilities) {
 		for (const k of CAP_KEYS) {
 			if (input.capabilities[k] != null) merged.capabilities[k] = Boolean(input.capabilities[k]);
@@ -160,6 +171,9 @@ function settingsView(s) {
 		capabilities: s.capabilities,
 		schedule: s.schedule,
 		autostart: s.autostart ?? false,
+		web_dashboard_enabled: s.web_dashboard_enabled ?? false,
+		web_dashboard_port: s.web_dashboard_port ?? 8420,
+		web_dashboard_host: s.web_dashboard_host ?? '',
 		staging_mode: s.dry_run
 			? 'staging: local (dry run)'
 			: 'staging: not configured (real runs will refuse to start)',

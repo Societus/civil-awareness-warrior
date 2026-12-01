@@ -233,6 +233,83 @@ if (!saveBtn) {
 	await sleep(300);
 }
 
+// ── web dashboard trio (CUA-4): seed → controls → save → persisted store ────
+gear.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+await sleep(400);
+const dashEnabled = document.querySelector('#dash-enabled');
+const dashPort = document.querySelector('#dash-port');
+const dashHost = document.querySelector('#dash-host');
+const trioRendered = !!dashEnabled && !!dashPort && !!dashHost;
+console.log('DASH-TRIO-RENDERED:', trioRendered ? 'yes' : 'NO');
+if (!trioRendered) failures.push('web dashboard trio controls missing');
+const trioSeeded =
+	dashEnabled && !dashEnabled.checked && dashPort?.value === '8420' && dashHost?.value === '';
+console.log('DASH-TRIO-SEED:', trioSeeded ? 'unchecked · 8420 · empty' : `NO (${dashEnabled?.checked}/${dashPort?.value}/${dashHost?.value})`);
+if (!trioSeeded) failures.push('web dashboard trio seeds wrong from the persisted view');
+if (trioRendered) {
+	dashEnabled.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	dashPort.value = '8421';
+	dashPort.dispatchEvent(new Event('input', { bubbles: true }));
+	dashHost.value = 'box.example.test';
+	dashHost.dispatchEvent(new Event('input', { bubbles: true }));
+	await sleep(200);
+	const saveBtn2 = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Save settings');
+	saveBtn2?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	await sleep(500);
+	const saved = demo.demoReadPersistedSettings();
+	const roundTripOk =
+		saved?.web_dashboard_enabled === true &&
+		saved?.web_dashboard_port === 8421 &&
+		saved?.web_dashboard_host === 'box.example.test';
+	console.log(
+		'DASH-TRIO-ROUNDTRIP:',
+		roundTripOk
+			? 'enabled · 8421 · box.example.test persisted'
+			: `NO (${JSON.stringify(saved && { e: saved.web_dashboard_enabled, p: saved.web_dashboard_port, h: saved.web_dashboard_host })})`
+	);
+	if (!roundTripOk) failures.push('web dashboard trio save did not persist');
+
+	// Port-0 bite: the save must come back as an inline FieldError on the
+	// field and never touch the persisted store (the Rust validate() twin).
+	dashPort.value = '0';
+	dashPort.dispatchEvent(new Event('input', { bubbles: true }));
+	await sleep(200);
+	saveBtn2?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	await sleep(500);
+	const portRejected = grab().includes('dashboard port must be between 1 and 65535');
+	console.log('DASH-PORT-0-REJECTED:', portRejected ? 'inline field error shown' : 'NO');
+	if (!portRejected) failures.push('port 0 save not rejected inline');
+	if (JSON.stringify(demo.demoReadPersistedSettings()) !== JSON.stringify(saved)) {
+		failures.push('rejected port-0 save leaked into the persisted store');
+	} else {
+		console.log('REJECTED-PORT-0-LEFT-STORE-UNCHANGED: yes');
+	}
+
+	// Restore the defaults so the persisted demo state stays sane.
+	dashEnabled.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	dashPort.value = '8420';
+	dashPort.dispatchEvent(new Event('input', { bubbles: true }));
+	dashHost.value = '';
+	dashHost.dispatchEvent(new Event('input', { bubbles: true }));
+	await sleep(200);
+	saveBtn2?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	await sleep(500);
+	const restored = demo.demoReadPersistedSettings();
+	const restoreOk =
+		restored?.web_dashboard_enabled === false &&
+		restored?.web_dashboard_port === 8420 &&
+		restored?.web_dashboard_host === '';
+	console.log(
+		'DASH-TRIO-RESTORE:',
+		restoreOk
+			? 'disabled · 8420 · empty'
+			: `NO (${JSON.stringify(restored && { e: restored.web_dashboard_enabled, p: restored.web_dashboard_port, h: restored.web_dashboard_host })})`
+	);
+	if (!restoreOk) failures.push('web dashboard trio restore save did not persist');
+}
+document.querySelector('.scrim')?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+await sleep(300);
+
 // ── pause / resume ─────────────────────────────────────────────────────────
 demo.demoPauseContributor();
 const paused = demo.makeDemoStatus(10);

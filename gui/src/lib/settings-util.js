@@ -53,6 +53,13 @@ export function validateSettings(merged) {
 	if (!Number.isInteger(conc) || conc < 1 || conc > 8) {
 		return err('concurrency', 'concurrency must be between 1 and 8');
 	}
+	// Web dashboard port (CUA-4): mirrors the Rust validate() bound. Port 0
+	// would bind an ephemeral port the tray URL can never name — rejected,
+	// never clamped. Absent (pre-trio persisted state) stays tolerated.
+	const dashPort = Number(merged.web_dashboard_port);
+	if (merged.web_dashboard_port != null && (!Number.isInteger(dashPort) || dashPort < 1 || dashPort > 65535)) {
+		return err('web_dashboard_port', 'dashboard port must be between 1 and 65535');
+	}
 	const caps = merged.capabilities ?? {};
 	if (!CAP_KEYS.some((k) => caps[k] === true)) {
 		return err(

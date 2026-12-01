@@ -550,6 +550,15 @@ impl GuiSettings {
                 "concurrency must be between 1 and 8",
             ));
         }
+        // WD-1: the dashboard binds this port on the next launch. Port 0
+        // would bind an ephemeral port the tray URL can never name — the
+        // save is REJECTED on the field, never silently clamped.
+        if !(1..=65535).contains(&self.web_dashboard_port) {
+            return Err(FieldError::new(
+                "web_dashboard_port",
+                "dashboard port must be between 1 and 65535",
+            ));
+        }
         if !self.capabilities.any_enabled() {
             return Err(FieldError::new(
                 "capabilities",
