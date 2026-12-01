@@ -388,18 +388,24 @@ async fn security_headers(req: Request, next: Next) -> Response {
 }
 
 /// Host-header allow-list → 421. Entries: `localhost:<port>`,
-/// `127.0.0.1:<port>`, and the configured `web_dashboard_host` verbatim
-/// (tailscale serve presents the bare hostname — no port on 443). Exact,
-/// case-insensitive match; a missing Host header is a deny.
+/// `127.0.0.1:<port>`, and the configured `web_dashboard_host` — matched on
+/// the hostname portion, so a non-default serve port rides along
+/// (`host:8443` matches `host`): tailscale serve may present 443 or one of
+/// the alternate HTTPS ports, and the Host header carries whichever is in
+/// play. Exact, case-insensitive match; a missing Host header is a deny.
 fn host_allowed(host: &str, port: u16, configured: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     let configured = configured.trim().to_ascii_lowercase();
     if h.is_empty() {
         return false;
     }
+    let bare = match h.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => h.as_str(),
+    };
     h == format!("localhost:{port}")
         || h == format!("{}:{port}", BIND_HOST)
-        || (!configured.is_empty() && h == configured)
+        || (!configured.is_empty() && bare == configured)
 }
 
 async fn host_gate(State(dash): State<Arc<DashboardState>>, req: Request, next: Next) -> Response {
@@ -529,22 +535,32 @@ struct RunPauseIn {
     action: String,
 }
 
-/// Origins a browser page may act from when POSTing run/pause. The loopback
-/// origins exist because a bookmarked `http://127.0.0.1:port/?t=…` page is
-/// a first-class client; the configured host is allowed over https (the
-/// tailscale-serve shape) and http (operator serving plain behind the
-/// hostname) alike — the Host gate, not the scheme, pins identity here.
-fn allowed_origins(port: u16, configured_host: &str) -> Vec<String> {
-    let mut v = vec![
-        format!("http://localhost:{port}"),
-        format!("http://{BIND_HOST}:{port}"),
-    ];
-    let host = configured_host.trim().to_ascii_lowercase();
-    if !host.is_empty() {
-        v.push(format!("https://{host}"));
-        v.push(format!("http://{host}"));
+/// True when `origin` is a same-host origin for POST/`clientData` checks.
+/// The exact loopback origins stay port-pinned (another local app on a
+/// different port must not pass); the configured host matches on the
+/// hostname portion regardless of port — tailscale serve may present 443
+/// or an alternate HTTPS port (8443/10000) and the Origin header carries
+/// whichever is in play. A foreign hostname can never produce a matching
+/// Origin (the name resolves to this machine), so the hostname is the
+/// CSRF line.
+fn origin_allowed(origin: &str, port: u16, configured_host: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    if o == format!("http://localhost:{port}") || o == format!("http://{}:{port}", BIND_HOST) {
+        return true;
     }
-    v
+    let Some((scheme, rest)) = o.split_once("://") else {
+        return false;
+    };
+    if scheme != "https" && scheme != "http" {
+        return false;
+    }
+    let host_port = rest.split('/').next().unwrap_or("");
+    let bare = match host_port.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    let configured = configured_host.trim().to_ascii_lowercase();
+    !configured.is_empty() && bare == configured
 }
 
 /// Shared POST gate for every browser-driven POST route: Origin
@@ -561,9 +577,8 @@ fn browser_post_rejection(headers: &HeaderMap, port: u16, host: &str) -> Option<
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(|o| o.trim().to_ascii_lowercase());
-    let allowed = allowed_origins(port, host);
     match origin.as_deref() {
-        Some(o) if allowed.iter().any(|a| a == o) => {}
+        Some(o) if origin_allowed(o, port, host) => {}
         _ => {
             return Some((StatusCode::FORBIDDEN, "origin not allowed").into_response());
         }
@@ -845,10 +860,7 @@ async fn api_auth_webauthn_verify(
     let Some(origin) = v["origin"].as_str() else {
         return fail();
     };
-    if !allowed_origins(dash.port, &dash.host)
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(origin))
-    {
+    if !origin_allowed(origin, dash.port, &dash.host) {
         return fail();
     }
     let Some(challenge) = v["challenge"].as_str() else {
@@ -1061,10 +1073,7 @@ async fn api_auth_register_complete(
     let Some(origin) = v["origin"].as_str() else {
         return fail_bad("client data missing origin");
     };
-    if !allowed_origins(dash.port, &dash.host)
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(origin))
-    {
+    if !origin_allowed(origin, dash.port, &dash.host) {
         return fail_bad("origin not allowed");
     }
     let Some(challenge) = v["challenge"].as_str() else {
@@ -2178,12 +2187,46 @@ mod tests {
     }
 
     #[test]
-    fn allowed_origins_match_the_host_config() {
-        let origins = allowed_origins(8420, "");
-        assert_eq!(origins, vec!["http://localhost:8420", "http://127.0.0.1:8420"]);
-        let with_host = allowed_origins(8420, "box.example.test");
-        assert!(with_host.contains(&"https://box.example.test".to_string()));
-        assert!(with_host.contains(&"http://box.example.test".to_string()));
+    fn origin_allowed_matches_the_host_config() {
+        // No configured host: only the port-pinned loopback origins pass.
+        assert!(origin_allowed("http://localhost:8420", 8420, ""));
+        assert!(origin_allowed("http://127.0.0.1:8420", 8420, ""));
+        assert!(!origin_allowed("https://box.example.test", 8420, ""));
+
+        // Loopback stays port-pinned: another local app's origin must not pass.
+        assert!(!origin_allowed("http://localhost:9999", 8420, ""));
+
+        // Configured host passes over both schemes, port or not.
+        assert!(origin_allowed("https://box.example.test", 8420, "box.example.test"));
+        assert!(origin_allowed("http://box.example.test", 8420, "box.example.test"));
+        assert!(origin_allowed("https://box.example.test:8443", 8420, "box.example.test"));
+
+        // A foreign hostname never passes, port or not.
+        assert!(!origin_allowed("https://evil.example.test:8443", 8420, "box.example.test"));
+        assert!(!origin_allowed("https://box.example.test.evil.test", 8420, "box.example.test"));
+
+        // Malformed origins fail closed.
+        assert!(!origin_allowed("ftp://box.example.test", 8420, "box.example.test"));
+        assert!(!origin_allowed("garbage", 8420, "box.example.test"));
+        assert!(!origin_allowed("", 8420, "box.example.test"));
+    }
+
+    #[test]
+    fn host_allowed_matches_the_hostname_portion() {
+        // Loopback entries stay exact (host AND port).
+        assert!(host_allowed("localhost:8420", 8420, ""));
+        assert!(host_allowed("127.0.0.1:8420", 8420, ""));
+        assert!(!host_allowed("localhost:9999", 8420, ""));
+
+        // The configured host matches bare (443 serve) and with a port.
+        assert!(host_allowed("box.example.test", 8420, "box.example.test"));
+        assert!(host_allowed("box.example.test:8443", 8420, "box.example.test"));
+        assert!(host_allowed("BOX.example.test:8443", 8420, "box.example.test"));
+
+        // Foreign hosts and trailing-garbage ports fail.
+        assert!(!host_allowed("evil.example.test", 8420, "box.example.test"));
+        assert!(!host_allowed("box.example.test:notaport", 8420, "box.example.test"));
+        assert!(!host_allowed("", 8420, "box.example.test"));
     }
 
     // -----------------------------------------------------------------------
