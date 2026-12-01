@@ -66,6 +66,12 @@
 			// Launch-at-login intent (the Rust side applies the OS entry on
 			// save and re-points it every startup — see README autostart).
 			autostart: v?.autostart ?? false,
+			// Web dashboard persisted config (WD-1): the trio rides the same
+			// partial merge as every other field; the listener binds it on
+			// the NEXT launch.
+			web_dashboard_enabled: v?.web_dashboard_enabled ?? false,
+			web_dashboard_port: v?.web_dashboard_port ?? 8420,
+			web_dashboard_host: v?.web_dashboard_host ?? '',
 			local_model: {
 				mode: v?.local_model?.mode ?? 'none',
 				cap: v?.local_model?.cap ?? 'cpu_third',
@@ -169,6 +175,11 @@
 				active_until: draft.schedule.active_until
 			},
 			autostart: draft.autostart,
+			web_dashboard_enabled: draft.web_dashboard_enabled,
+			// Port rides as a number (an emptied field becomes 0, which the
+			// server rejects with a FieldError on web_dashboard_port).
+			web_dashboard_port: Number(draft.web_dashboard_port),
+			web_dashboard_host: draft.web_dashboard_host,
 			local_model: { ...draft.local_model },
 			// Key handling: sent ONLY when a new key was typed (replace) or
 			// Remove key was pressed ('' → backend deletes the stored file).
@@ -191,6 +202,9 @@
 				capabilities: { ...next.capabilities },
 				schedule: { ...next.schedule },
 				autostart: next.autostart,
+				web_dashboard_enabled: next.web_dashboard_enabled ?? false,
+				web_dashboard_port: next.web_dashboard_port ?? 8420,
+				web_dashboard_host: next.web_dashboard_host ?? '',
 				local_model: { ...next.local_model },
 				llm_api_key: '',
 				web_dashboard_password: ''
@@ -1027,6 +1041,39 @@
 								<span>unlock methods</span>
 								<b>{[view?.web_dashboard_password_set ? 'password' : null, (view?.webauthn_credentials?.length ?? 0) > 0 ? 'security key' : null].filter(Boolean).join(' + ') || 'none — the bootstrap token alone reaches the lock screen'}</b>
 							</div>
+						</div>
+						<div class="toggle-row">
+							<label for="dash-enabled">Enable web dashboard</label>
+							<input id="dash-enabled" type="checkbox" bind:checked={draft.web_dashboard_enabled} />
+						</div>
+						<p class="fine">Applies on next launch. Local only — pair with <code>tailscale serve</code> for remote access.</p>
+						{#if errors.web_dashboard_enabled}
+							<p class="field-error" role="alert">{errors.web_dashboard_enabled}</p>
+						{/if}
+						<div>
+							<label for="dash-port">Port</label>
+							<input id="dash-port" type="number" min="1" max="65535" step="1" bind:value={draft.web_dashboard_port} />
+							{#if errors.web_dashboard_port}
+								<p class="field-error" role="alert">{errors.web_dashboard_port}</p>
+							{/if}
+						</div>
+						<div>
+							<label for="dash-host">Host</label>
+							<input
+								id="dash-host"
+								type="text"
+								bind:value={draft.web_dashboard_host}
+								placeholder="empty = localhost only"
+								autocomplete="off"
+								spellcheck="false"
+							/>
+							<p class="fine">
+								ts.net hostname when fronted by tailscale serve; empty = localhost only. Also used as
+								the WebAuthn rpId.
+							</p>
+							{#if errors.web_dashboard_host}
+								<p class="field-error" role="alert">{errors.web_dashboard_host}</p>
+							{/if}
 						</div>
 						<p class="fine">
 							The dashboard serves this app's status page on localhost — pair it with

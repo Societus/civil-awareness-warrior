@@ -1749,6 +1749,17 @@ pub struct SettingsInput {
     /// never settings.json, never a view, never a log line. Setting or
     /// removing revokes all live dashboard sessions.
     pub web_dashboard_password: Option<String>,
+    /// Web dashboard persisted config (WD-1), saved by the same partial
+    /// merge as every other field: None keeps what is stored, Some
+    /// replaces. `enabled` flips the listener on the NEXT launch (the bind
+    /// runs once at startup); `port` must be 1..=65535 (0 would bind an
+    /// ephemeral port the tray URL could never name) and is REJECTED in
+    /// validate — never clamped; `host` trims like coordinator_url and an
+    /// empty value means localhost-only (it doubles as the WebAuthn rpId
+    /// when set).
+    pub web_dashboard_enabled: Option<bool>,
+    pub web_dashboard_port: Option<u16>,
+    pub web_dashboard_host: Option<String>,
 }
 
 /// Apply a partial update onto the current settings. Validation of the
@@ -1801,6 +1812,20 @@ fn merge_settings(current: &GuiSettings, input: &SettingsInput) -> GuiSettings {
     // present replaces it.
     if let Some(a) = input.autostart {
         s.autostart = a;
+    }
+    // Web dashboard persisted config (WD-1): absent keeps whatever is
+    // stored (a partial save from a dialog that never rendered the section
+    // must not clobber it); present replaces. Port sanity is validate()'s
+    // job — never clamped here; the host trims like coordinator_url and an
+    // empty value means localhost-only.
+    if let Some(v) = input.web_dashboard_enabled {
+        s.web_dashboard_enabled = v;
+    }
+    if let Some(v) = input.web_dashboard_port {
+        s.web_dashboard_port = v;
+    }
+    if let Some(h) = &input.web_dashboard_host {
+        s.web_dashboard_host = h.trim().to_string();
     }
     if let Some(lm) = &input.local_model {
         if let Some(m) = &lm.mode {
@@ -1897,8 +1922,10 @@ pub(crate) fn settings_view(st: &AppState) -> SettingsView {
         // WD-1 mirror of the persisted dashboard config. Same wire contract
         // as every other view field: flat snake_case keys, exactly what the
         // webview JS reads (grep both sides — settings-util.js consumes the
-        // snake_case shapes). Read-only here; save_settings keeps whatever
-        // is persisted (the dialog's partial-merge never clobbers it).
+        // snake_case shapes). enabled/port/host are writable through
+        // save_settings' partial merge (validated; applies at next launch);
+        // the password stays out-of-band (web_dashboard_auth.json) and only
+        // its presence flag appears here.
         web_dashboard_enabled: s.web_dashboard_enabled,
         web_dashboard_port: s.web_dashboard_port,
         web_dashboard_host: s.web_dashboard_host.clone(),
@@ -2779,6 +2806,9 @@ mod tests {
             autostart: None,
             llm_api_key: None,
             web_dashboard_password: None,
+            web_dashboard_enabled: None,
+            web_dashboard_port: None,
+            web_dashboard_host: None,
         };
         let merged = merge_settings(&current, &input);
         assert!(merged.validate().is_ok());
@@ -2808,6 +2838,9 @@ mod tests {
             autostart: None,
             llm_api_key: None,
             web_dashboard_password: None,
+            web_dashboard_enabled: None,
+            web_dashboard_port: None,
+            web_dashboard_host: None,
         };
         let merged_off = merge_settings(&current, &off);
         assert_eq!(merged_off.validate().unwrap_err().field, "capabilities");
@@ -2846,6 +2879,9 @@ mod tests {
             }),
             llm_api_key: None,
             web_dashboard_password: None,
+            web_dashboard_enabled: None,
+            web_dashboard_port: None,
+            web_dashboard_host: None,
             autostart: None,
         };
         // The 9B opt-in id survives the merge exactly.
@@ -2886,6 +2922,9 @@ mod tests {
                 schedule: None,
                     llm_api_key: None,
                     web_dashboard_password: None,
+                    web_dashboard_enabled: None,
+                    web_dashboard_port: None,
+                    web_dashboard_host: None,
                 autostart: None,
             },
         );
@@ -2921,11 +2960,83 @@ mod tests {
             autostart,
             llm_api_key: None,
             web_dashboard_password: None,
+            web_dashboard_enabled: None,
+            web_dashboard_port: None,
+            web_dashboard_host: None,
         };
         assert!(merge_settings(&base, &input(None)).autostart, "absent keeps true");
         assert!(!merge_settings(&base, &input(Some(false))).autostart);
         let off_base = GuiSettings { autostart: false, ..base.clone() };
         assert!(merge_settings(&off_base, &input(Some(true))).autostart);
+    }
+
+    #[test]
+    fn merge_web_dashboard_config_set_keep_and_reject_invalid_port() {
+        // CUA-4: the dialog's WEB DASHBOARD controls ride the same
+        // partial-merge contract as every other field — absent keeps the
+        // persisted config, present replaces it, the host trims like
+        // coordinator_url (empty stays empty = localhost-only), and an
+        // insane port is a FieldError on the field, never silently clamped
+        // (port 0 would bind an ephemeral port the tray URL could never
+        // name).
+        let base = GuiSettings {
+            coordinator_url: "https://coordinator.test".to_string(),
+            public_key_hex: String::new(),
+            concurrency: 2,
+            dry_run: true,
+            capabilities: Capabilities::default(),
+            schedule: ScheduleCfg::default(),
+            local_model: settings::LocalModelCfg::default(),
+            autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
+        };
+        let input =
+            |enabled: Option<bool>, port: Option<u16>, host: Option<&str>| SettingsInput {
+                coordinator_url: None,
+                public_key_hex: None,
+                concurrency: None,
+                dry_run: None,
+                capabilities: None,
+                schedule: None,
+                local_model: None,
+                autostart: None,
+                llm_api_key: None,
+                web_dashboard_password: None,
+                web_dashboard_enabled: enabled,
+                web_dashboard_port: port,
+                web_dashboard_host: host.map(|h| h.to_string()),
+            };
+
+        // Absent fields keep the persisted config exactly.
+        let untouched = merge_settings(&base, &input(None, None, None));
+        assert!(!untouched.web_dashboard_enabled);
+        assert_eq!(
+            untouched.web_dashboard_port,
+            crate::settings::default_web_dashboard_port()
+        );
+        assert_eq!(untouched.web_dashboard_host, "");
+
+        // Present fields replace; the host trims like coordinator_url.
+        let set = merge_settings(&base, &input(Some(true), Some(8421), Some("  box.example.test  ")));
+        assert!(set.validate().is_ok());
+        assert!(set.web_dashboard_enabled);
+        assert_eq!(set.web_dashboard_port, 8421);
+        assert_eq!(set.web_dashboard_host, "box.example.test");
+        // A whitespace-only host merges to empty (localhost-only) and the
+        // merged settings still validate.
+        let local_only = merge_settings(&base, &input(Some(true), None, Some("   ")));
+        assert_eq!(local_only.web_dashboard_host, "");
+        assert!(local_only.validate().is_ok());
+
+        // Port 0 never yields a valid save — FieldError names the field.
+        let zero = merge_settings(&base, &input(None, Some(0), None));
+        assert_eq!(zero.validate().unwrap_err().field, "web_dashboard_port");
+        // A present port lands verbatim in the merge result (no clamp).
+        let kept = merge_settings(&base, &input(Some(true), Some(8421), None));
+        assert_eq!(kept.web_dashboard_port, 8421);
+        assert!(kept.validate().is_ok());
     }
 
     /// Minimal HTTP coordinator stand-in (no external deps): /health,
@@ -3177,6 +3288,9 @@ mod tests {
             autostart: None,
             llm_api_key: None,
             web_dashboard_password: None,
+            web_dashboard_enabled: None,
+            web_dashboard_port: None,
+            web_dashboard_host: None,
         };
 
         // None (untouched field): the stored override survives.
