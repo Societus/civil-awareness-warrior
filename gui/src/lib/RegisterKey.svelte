@@ -67,13 +67,22 @@
 				pubKeyCredParams: prepared.pubKeyCredParams,
 				timeout: prepared.timeout,
 				attestation: prepared.attestation,
-				// residentKey: 'preferred' is set HERE, client-side, on purpose:
-				// the unlock ceremony cannot enumerate allowCredentials over HTTP
-				// (settings-view carries labels only), so unlock runs the
-				// discoverable-credential flow — a non-discoverable credential
-				// could never assert. The server verifies challenge/rpId/origin
-				// and the signature, not this selection hint.
-				authenticatorSelection: { ...(prepared.authenticatorSelection ?? {}), residentKey: 'preferred' },
+				// residentKey: 'preferred' + userVerification: 'required' are set
+				// HERE, client-side, on purpose: the unlock ceremony cannot
+				// enumerate allowCredentials over HTTP (settings-view carries
+				// labels only), so unlock runs the discoverable-credential
+				// flow — a non-discoverable credential could never assert.
+				// UV is forced because keys with credProtect level 2+
+				// ("UV required for discoverable credentials") silently
+				// downgrade a no-UV creation to non-discoverable — live-why
+				// a real Yubikey registered fine yet could never unlock.
+				// The server verifies challenge/rpId/origin and the
+				// signature, not these selection hints.
+				authenticatorSelection: {
+					...(prepared.authenticatorSelection ?? {}),
+					residentKey: 'preferred',
+					userVerification: 'required'
+				},
 				excludeCredentials: (prepared.excludeCredentials ?? []).map(
 					/** @param {any} c @returns {any} */
 					(c) => ({ type: c.type, id: b64urlToBytes(c.id) })
