@@ -49,6 +49,10 @@ Installers live on the [GitHub Releases](https://github.com/Societus/civil-aware
 
 First launches default to **dry-run**: results are staged locally without submitting, until you turn it off.
 
+## Web dashboard
+
+Prefer a browser to the desktop window? Settings ▸ **Web dashboard** serves the same status page in your browser — password or hardware-key unlock, run/pause, and over Tailscale, HTTPS access from any of your devices. Walkthroughs for both localhost and tailscale, the trust split, and the Operator bridge are in [docs/web-dashboard.md](docs/web-dashboard.md).
+
 ## Building from source
 
 Prerequisites:
