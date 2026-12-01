@@ -716,12 +716,25 @@ async fn api_operator_handoff(
     // it did not.
     dash.auth.consume_handoff_code(&code, web_auth::now_ms());
     match outcome {
-        Ok(()) => Json(serde_json::json!({
-            "ok": true,
-            "url": operator_bridge::CONSOLE_URL,
-            "code": code
-        }))
-        .into_response(),
+        Ok(()) => {
+            // SERVE-NATIVE: prefer the console's ADVERTISED public URL (its
+            // tailscale-serve origin, probed from readiness) so the browser
+            // lands on a URL that resolves from the operator's machine; the
+            // loopback const stays the fallback for an unconfigured console.
+            // Both surfaces are accepted by the console's Host/Origin gates,
+            // so either handoff redeems cleanly.
+            let url = dash
+                .st
+                .operator_bridge
+                .public_url()
+                .unwrap_or_else(|| operator_bridge::CONSOLE_URL.to_string());
+            Json(serde_json::json!({
+                "ok": true,
+                "url": url,
+                "code": code
+            }))
+            .into_response()
+        }
         Err(_) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({
@@ -4041,6 +4054,63 @@ mod tests {
             assert!(
                 !srv.auth.consume_handoff_code(&code, web_auth::now_ms()),
                 "code consumed by the route, not reusable"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn operator_handoff_prefers_the_probed_public_url_and_falls_back_to_the_const() {
+        let dir = std::env::temp_dir().join(format!("lhc-webdash-handoff-pub-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use crate::operator_bridge::fixture::FixtureOperator;
+        let fx = FixtureOperator::spawn(
+            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://console.tail0964.ts.net:8443/"}"#,
+        );
+        let mut settings = dash_settings("http://127.0.0.1:1");
+        settings.web_dashboard_enabled = true;
+        let st = Arc::new(contributor::AppState::new(dir.clone(), settings, None));
+        st.operator_bridge.set_deposit_url(&fx.handoff_url);
+        // The probe must aim at the FIXTURE console, not the production
+        // loopback const (nothing listens there in tests).
+        st.operator_bridge.set_probe_url(&fx.readiness_url);
+        tauri::async_runtime::block_on(async move {
+            // Probe cycle stores the console's advertised public URL.
+            crate::operator_bridge::refresh(&st).await;
+            assert_eq!(
+                st.operator_bridge.public_url().as_deref(),
+                Some("https://console.tail0964.ts.net:8443/")
+            );
+
+            let srv = spawn_server(st.clone(), vec![], "").await;
+            let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
+
+            // Branch 1: a probed public URL wins.
+            let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::OK, "handoff succeeds");
+            let v: serde_json::Value =
+                serde_json::from_str(&r.text().await.expect("body")).expect("json");
+            assert_eq!(v["ok"], true);
+            assert_eq!(
+                v["url"], "https://console.tail0964.ts.net:8443/",
+                "the browser is pointed at the console's PUBLIC origin (SERVE-NATIVE)"
+            );
+            assert!(v["code"].is_string(), "ok/url/code contract unchanged");
+
+            // Branch 2: the console withdraws the field → next cycle reads
+            // None → the route falls back to today's loopback const.
+            fx.set_readiness(
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+            );
+            crate::operator_bridge::refresh(&st).await;
+            let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: serde_json::Value =
+                serde_json::from_str(&r.text().await.expect("body")).expect("json");
+            assert_eq!(
+                v["url"], "http://127.0.0.1:8421/",
+                "no probed public URL → the loopback const, exactly as before"
             );
 
             let _ = std::fs::remove_dir_all(&dir);
