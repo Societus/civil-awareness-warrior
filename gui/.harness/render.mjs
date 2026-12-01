@@ -349,5 +349,12 @@ const unregOk = unregMsg.includes('identity removed locally') && goneView.client
 console.log('UNREGISTER:', unregOk ? 'credentials gone, client_id=null' : `NO (${unregMsg})`);
 if (!unregOk) failures.push('unregister path broken');
 
+// ── operator button absent in demo mode (CAW-BRIDGE-2) ─────────────────────
+// The demo status carries no operator_bridge, and the button is
+// web-dashboard-only anyway: it must never render on the demo preview.
+const opBtnDemo = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Operator');
+console.log('OPERATOR-BUTTON-DEMO-ABSENT:', opBtnDemo ? 'NO — rendered (BUG)' : 'yes');
+if (opBtnDemo) failures.push('operator button rendered in demo mode');
+
 console.log('FAILURES:', failures.length ? failures.join(' || ') : 'none');
 process.exit(failures.length ? 1 : 0);

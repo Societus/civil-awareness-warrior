@@ -645,6 +645,14 @@ pub const PW_GATE_MAX_MS: u64 = 300_000; // was 30_000: WD-F3 raised the ceiling
 /// matter under hostile churn that never expires entries).
 const CHALLENGE_CAP: usize = 64;
 const PW_SOURCE_CAP: usize = 1024;
+/// Operator-handoff code lifetime (CAW-BRIDGE-2). The same 60 s the console
+/// enforces at redemption — it validates against ITS deposit-time clock, so
+/// this TTL is bookkeeping: the code is consumed (or destroyed) within the
+/// request that minted it, and anything that somehow lingers expires here.
+pub const HANDOFF_TTL_MS: u64 = 60 * 1000;
+/// Handoff-table bound (same hostile-churn rationale as CHALLENGE_CAP; the
+/// route mints at most one code per click, so this rarely fills).
+const HANDOFF_CAP: usize = 16;
 
 #[derive(Debug)]
 struct RegWindow {
@@ -668,6 +676,10 @@ pub struct AuthStore {
     session_ttl_ms: u64,
     /// challenge (hex) → expiry (ms). Keys are single-use: consuming pops.
     challenges: Mutex<HashMap<String, u64>>,
+    /// operator handoff code (hex) → expiry (ms). Single-use like the
+    /// challenges: minted per handoff request, popped once the deposit
+    /// lands — or destroyed when it fails, so a code never rides twice.
+    handoff_codes: Mutex<HashMap<String, u64>>,
     /// session token (hex) → expiry (ms).
     sessions: Mutex<HashMap<String, u64>>,
     registration: Mutex<Option<RegWindow>>,
@@ -682,6 +694,7 @@ impl AuthStore {
         AuthStore {
             session_ttl_ms: session_ttl_from_env(),
             challenges: Mutex::new(HashMap::new()),
+            handoff_codes: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             registration: Mutex::new(None),
             pw_gate: Mutex::new(HashMap::new()),
@@ -732,6 +745,45 @@ impl AuthStore {
             return false;
         };
         matches!(table.remove(&hex), Some(exp) if exp > now)
+    }
+
+    // ---- operator handoff codes (CAW-BRIDGE-2, 60 s, single-use) ----
+
+    /// Mint a single-use handoff code for the brokered operator-console
+    /// handoff: opaque 32 random bytes, hex — well inside the console's
+    /// 1..=128-byte opaque-code contract, and the ONLY thing the console
+    /// ever receives (no bearer, no PEM, no session material). Table
+    /// discipline mirrors the unlock challenges exactly: expire-on-mint
+    /// prune, bounded cap with soonest-expiring eviction.
+    pub(crate) fn mint_handoff_code(&self, now: u64) -> Option<String> {
+        let mut table = self.handoff_codes.lock().ok()?;
+        table.retain(|_, exp| *exp > now);
+        if table.len() >= HANDOFF_CAP {
+            if let Some(oldest) = table.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone()) {
+                table.remove(&oldest);
+            }
+        }
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).ok()?;
+        let mut hex = String::with_capacity(64);
+        for b in &raw {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        table.insert(hex.clone(), now + HANDOFF_TTL_MS);
+        Some(hex)
+    }
+
+    /// Pop a handoff code. Called exactly once per mint — after the deposit
+    /// landed (the console now holds the code) or after the deposit failed
+    /// (destroyed: a retry re-mints, it never replays). The pop IS the
+    /// single-use guarantee on this side of the bridge, and expiry checks
+    /// at pop time exactly like the challenges: an expired code consumes
+    /// the entry too — it is dead either way.
+    pub(crate) fn consume_handoff_code(&self, code: &str, now: u64) -> bool {
+        match self.handoff_codes.lock() {
+            Ok(mut table) => matches!(table.remove(code), Some(exp) if exp > now),
+            Err(_) => false,
+        }
     }
 
     // ---- registration window (Tauri-minted, 10 min, single-use) ----
@@ -1410,6 +1462,41 @@ mod tests {
     }
 
     // ---- challenges / sessions / registration window ----
+
+    #[test]
+    fn handoff_codes_are_single_use_60s_and_fresh_per_mint() {
+        let store = AuthStore::new();
+        let now = 3_000_000u64;
+        let a = store.mint_handoff_code(now).expect("mint");
+        let b = store.mint_handoff_code(now).expect("mint2");
+        assert_ne!(a, b, "each mint is a fresh opaque code");
+        assert_eq!(a.len(), 64, "32 random bytes, hex");
+        assert!(
+            a.bytes().all(|c| c.is_ascii_hexdigit()),
+            "opaque hex shape: {a}"
+        );
+        // The pop is the single-use: consuming once succeeds, a replay
+        // refuses, and an unknown code never consumes.
+        assert!(store.consume_handoff_code(&a, now), "live code consumes");
+        assert!(!store.consume_handoff_code(&a, now), "REPLAY refused");
+        assert!(!store.consume_handoff_code("deadbeef", now), "unknown refused");
+        // 60 s TTL: one ms early passes, at the boundary it is dead (the
+        // expired attempt consumes the entry anyway — dead is dead).
+        let c = store.mint_handoff_code(now).expect("mint3");
+        assert!(
+            store.consume_handoff_code(&c, now + HANDOFF_TTL_MS - 1),
+            "one ms early passes"
+        );
+        let d = store.mint_handoff_code(now).expect("mint4");
+        assert!(
+            !store.consume_handoff_code(&d, now + HANDOFF_TTL_MS),
+            "expired refuses"
+        );
+        assert!(
+            !store.consume_handoff_code(&d, now + HANDOFF_TTL_MS + 1),
+            "expired entry is consumed either way"
+        );
+    }
 
     #[test]
     fn challenges_are_single_use_and_time_bounded() {
