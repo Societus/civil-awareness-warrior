@@ -75,6 +75,7 @@ use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
 use crate::contributor;
+use crate::operator_bridge;
 use crate::web_auth::{self, AuthStore};
 
 /// Token file name, next to settings.json in the app data dir.
@@ -515,6 +516,12 @@ fn provided_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 async fn api_status(State(dash): State<Arc<DashboardState>>) -> Json<contributor::UiStatus> {
+    // CAW-BRIDGE-1: one operator-console probe per poll cycle (in-flight
+    // guard coalesces overlapping polls; dashboard-disabled = no probe).
+    // The payload serves the last completed result — at most one cycle
+    // stale, never blocking on a hung console beyond the probe's own 1 s
+    // budget, and never exposing the readiness body.
+    operator_bridge::refresh(&dash.st).await;
     Json(contributor::status_payload(&dash.st))
 }
 
@@ -3415,6 +3422,108 @@ mod tests {
             assert!(!body.contains(&web_auth::b64url_encode(&cose)[..16]));
             assert!(!body.contains("test-dashboard-pw"));
             assert!(!body.contains("argon2id"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn status_route_probes_operator_bridge_per_poll() {
+        use crate::operator_bridge::fixture::FixtureOperator;
+
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-opbridge-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let fx = FixtureOperator::spawn(
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+            );
+            let mut settings = dash_settings("http://127.0.0.1:1");
+            settings.web_dashboard_enabled = true;
+            let st = Arc::new(contributor::AppState::new(dir.clone(), settings, None));
+            st.operator_bridge.set_probe_url(&fx.readiness_url);
+            let srv = spawn_server(st, vec![], "").await;
+
+            // First poll: the handler probes inline and serves the result.
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            let body = r.text().await.expect("body");
+            let v: serde_json::Value = serde_json::from_str(&body).expect("parse");
+            assert_eq!(
+                v["operator_bridge"]["detected"], true,
+                "console detected on first poll"
+            );
+            assert_eq!(v["operator_bridge"]["ready"], true, "configured → ready");
+            // Scrub doctrine: only the two derived booleans cross — the
+            // readiness body's own field names never appear on the wire.
+            // (No `dry_run` assert: UiStatus legitimately carries its own
+            // top-level dry_run setting, so that name is unassertable.)
+            assert!(!body.contains("bearer_configured"));
+            assert!(!body.contains("account_id_configured"));
+            assert!(!body.contains("db_ids_configured"));
+
+            // Console degrades to the wrong app marker: next poll flips the
+            // bridge off (per-cycle refresh, not a stale one-shot).
+            fx.set_readiness(
+                r#"{"app":"not-the-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+            );
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("get");
+            let v: serde_json::Value =
+                serde_json::from_str(&r.text().await.expect("body")).expect("parse");
+            assert_eq!(
+                v["operator_bridge"]["detected"], false,
+                "wrong app → absent"
+            );
+            assert_eq!(v["operator_bridge"]["ready"], false);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn status_route_serves_absent_bridge_when_dashboard_disabled() {
+        use crate::operator_bridge::fixture::FixtureOperator;
+
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-opbridge-off-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            // A READY console is live and the probe URL points at it, but
+            // the dashboard is disabled: the gate must bite — no probe, and
+            // the field still serves as false/false (never missing).
+            let fx = FixtureOperator::spawn(
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+            );
+            let settings = dash_settings("http://127.0.0.1:1");
+            let st = Arc::new(contributor::AppState::new(dir.clone(), settings, None));
+            st.operator_bridge.set_probe_url(&fx.readiness_url);
+            let srv = spawn_server(st, vec![], "").await;
+
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: serde_json::Value =
+                serde_json::from_str(&r.text().await.expect("body")).expect("parse");
+            assert_eq!(
+                v["operator_bridge"]["detected"], false,
+                "dashboard disabled: no probe fires"
+            );
+            assert_eq!(v["operator_bridge"]["ready"], false);
 
             let _ = std::fs::remove_dir_all(&dir);
         });
