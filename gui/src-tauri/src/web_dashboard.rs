@@ -49,11 +49,21 @@
 //! bundle the webview runs — one source of truth, no `include_dir`
 //! re-embed step that could bake a stale `gui/build`. In dev builds the
 //! resolver transparently falls back to reading `frontendDist` from disk.
+//!
+//! CSP (CUA-1): the SvelteKit shell boots from an INLINE `<script>` inside
+//! `<body>` — the `__sveltekit` bootstrap that dynamic-imports
+//! `start.*.js`. `script-src 'self'` refuses it in every real browser, so
+//! the dashboard would never hydrate (blank page; live-confirmed — every
+//! earlier gate stayed green because jsdom never loads over HTTP). Instead
+//! of `unsafe-inline`, HTML responses carry `script-src` augmented with
+//! one `'sha256-<b64>'` source per inline script in the served shell (see
+//! `html_csp` below): the browser hashes the exact bytes between the
+//! tags, so the hash must be of those raw bytes.
 
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::{ConnectInfo, Extension, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -74,7 +84,9 @@ const BIND_HOST: &str = "127.0.0.1";
 /// tauri.conf.json's production CSP minus the `ipc:` / `http://ipc.localhost`
 /// connect-src directives — daemon pages never touch the Tauri IPC bridge.
 /// Hand-derived const on purpose: it changes only when the app's CSP model
-/// changes, and the test below pins the no-ipc property.
+/// changes, and the test below pins the no-ipc property. HTML responses
+/// send this const with the served shell's inline-script sha256 sources
+/// appended to `script-src` (CUA-1) — the const stays the hand-derived base.
 pub const WEB_DASHBOARD_CSP: &str =
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
@@ -104,6 +116,10 @@ pub(crate) struct DashboardState {
     port: u16,
     host: String,
     assets: Arc<dyn AssetSource>,
+    /// CUA-1: cached CSP for HTML responses — the served shell's
+    /// inline-script hashes, computed once for the immutable embedded
+    /// bundle (`DashboardState::html_csp`; directory sources recompute).
+    html_csp: OnceLock<String>,
 }
 
 /// Abstraction over "where the SPA files come from": the Tauri embedded
@@ -112,6 +128,13 @@ pub(crate) struct DashboardState {
 pub(crate) trait AssetSource: Send + Sync + 'static {
     /// Returns (body, mime-type) for an asset path, or None.
     fn lookup(&self, path: &str) -> Option<AssetFile>;
+    /// True when the served bundle cannot change for the process lifetime
+    /// (the Tauri embedded resolver) — the CSP sent on HTML responses may
+    /// then be computed once and cached. Directory sources (tests) can
+    /// change on disk, so they recompute per response.
+    fn immutable(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct AssetFile {
@@ -131,6 +154,12 @@ impl AssetSource for EmbeddedAssets {
             body: asset.bytes().to_vec(),
             mime: asset.mime_type().to_string(),
         })
+    }
+
+    fn immutable(&self) -> bool {
+        // The bundle is compiled into the binary: it cannot change until
+        // the process ends, so the shell's script hashes are stable.
+        true
     }
 }
 
@@ -285,6 +314,7 @@ async fn run_server(
         port,
         host,
         assets,
+        html_csp: OnceLock::new(),
     });
     // with_connect_info: the password route's rate limiter keys on the
     // peer address, so every serve surface carries ConnectInfo.
@@ -1095,49 +1125,195 @@ fn normalize_spa_path(path: &str) -> Option<String> {
     Some(clean.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// CSP for HTML responses (CUA-1)
+//
+// `script-src 'self'` refuses the SvelteKit shell's inline `__sveltekit`
+// bootstrap in every real browser (blank page — live-confirmed CUA-1; all
+// earlier gates were green because jsdom never loads over HTTP). Instead
+// of `unsafe-inline`, every HTML response carries `script-src` augmented
+// with one `'sha256-<b64>'` source per inline script in the SERVED shell.
+// The browser hashes the EXACT bytes between the tags — leading newline
+// and trailing spaces included — so the extraction must be byte-exact.
+// ---------------------------------------------------------------------------
+
+/// First occurrence of `needle` in `haystack` (byte-exact; the shell is
+/// ASCII/UTF-8, so byte offsets slice the original buffer directly).
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// True when a `<script …>` open tag carries a `src=` attribute: an
+/// external script has no inline body for the browser to hash. Detected
+/// as whitespace-preceded `src=` on the lowercased tag, so a value like
+/// `data-x="src="` (preceded by a quote) does not match.
+fn open_tag_has_src(lowercased_open_tag: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(rel) = find_bytes(&lowercased_open_tag[from..], b"src=") {
+        let at = from + rel;
+        let prev = if at == 0 { b'<' } else { lowercased_open_tag[at - 1] };
+        if prev.is_ascii_whitespace() {
+            return true;
+        }
+        from = at + 4;
+    }
+    false
+}
+
+/// Inline `<script>` bodies in an HTML document, BYTE-EXACT as they appear
+/// between the open and close tags — the bytes the browser hashes. A
+/// script counts as inline when its open tag carries no `src=`; each
+/// element ends at its FIRST closing tag, exactly where the HTML parser
+/// would end it. Sufficient for the generated Kit shell (plain generated
+/// markup, never `<script>` text inside script strings); not a general
+/// HTML parser.
+fn inline_script_bodies(html: &[u8]) -> Vec<&[u8]> {
+    let lower = html.to_ascii_lowercase();
+    let mut bodies = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = find_bytes(&lower[cursor..], b"<script") {
+        let tag_start = cursor + rel;
+        let Some(gt_rel) = find_bytes(&lower[tag_start..], b">") else {
+            break; // truncated tag — treat the rest as markup, not script
+        };
+        let tag_end = tag_start + gt_rel; // index of the `>`
+        let inline = !open_tag_has_src(&lower[tag_start..=tag_end]);
+        let Some(close_rel) = find_bytes(&lower[tag_end..], b"</script>") else {
+            break; // unterminated script element — nothing hashable
+        };
+        let body_end = tag_end + close_rel;
+        if inline {
+            bodies.push(&html[tag_end + 1..body_end]);
+        }
+        cursor = body_end + b"</script>".len();
+    }
+    bodies
+}
+
+/// sha256 → STANDARD-alphabet base64 (padded): the CSP hash-source
+/// encoding browsers compute for inline content.
+fn sha256_b64(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(sha256(data))
+}
+
+/// The HTML CSP: `WEB_DASHBOARD_CSP` with one `'sha256-<b64>'` source per
+/// inline script in `shell`, appended to the `script-src` directive.
+/// None = no inline script in the shell (or the base const lost its
+/// `script-src` directive) — the caller falls back to the unmodified const
+/// and logs loudly; a CSP that silently blocks hydration is the CUA-1
+/// defect class.
+fn html_csp_with_inline_hashes(shell: &[u8]) -> Option<String> {
+    let bodies = inline_script_bodies(shell);
+    if bodies.is_empty() {
+        return None;
+    }
+    let start = WEB_DASHBOARD_CSP.find("script-src")?;
+    let end = start
+        + WEB_DASHBOARD_CSP[start..]
+            .find(';')
+            .unwrap_or(WEB_DASHBOARD_CSP.len() - start);
+    let mut csp = String::with_capacity(WEB_DASHBOARD_CSP.len() + bodies.len() * 64);
+    csp.push_str(&WEB_DASHBOARD_CSP[..end]);
+    for body in &bodies {
+        csp.push_str(" 'sha256-");
+        csp.push_str(&sha256_b64(body));
+        csp.push('\'');
+    }
+    csp.push_str(&WEB_DASHBOARD_CSP[end..]);
+    Some(csp)
+}
+
+/// Compute the CSP sent on HTML responses from the asset source's shell —
+/// the SAME `index.html` the SPA route serves, so the hashes cover exactly
+/// the bytes the browser executes. Missing shell or no inline script in it
+/// → the unmodified app CSP plus a loud log (once per process) — never a
+/// silently blocking CSP.
+fn html_csp_for(assets: &dyn AssetSource) -> String {
+    let shell = assets
+        .lookup("index.html")
+        .filter(|a| a.mime.contains("text/html"))
+        .map(|a| a.body);
+    match shell.as_deref().and_then(html_csp_with_inline_hashes) {
+        Some(csp) => csp,
+        None => {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "web dashboard CSP: no inline <script> found in the served index.html — \
+                     serving the plain app CSP; if the SPA shell regains an inline bootstrap \
+                     it will not hydrate in real browsers (CUA-1)"
+                );
+            }
+            WEB_DASHBOARD_CSP.to_string()
+        }
+    }
+}
+
 async fn spa_fallback(State(dash): State<Arc<DashboardState>>, req: Request) -> Response {
     let path = req.uri().path();
     // Known asset first (script/css/img URLs from the served index).
     if let Some(clean) = normalize_spa_path(path) {
         if let Some(asset) = dash.assets.lookup(&clean) {
-            return serve_html_or_asset(asset, false, &clean);
+            return dash.serve_html_or_asset(asset, false, &clean);
         }
     }
     // SPA fallback: every unknown path gets the app shell, which routes
     // client-side. (Unknown /api/* paths land here too — they serve the
     // public shell, never data; the token gate owns the data routes.)
     match dash.assets.lookup("index.html") {
-        Some(asset) => serve_html_or_asset(asset, true, ""),
+        Some(asset) => dash.serve_html_or_asset(asset, true, ""),
         None => (StatusCode::NOT_FOUND, "dashboard assets missing").into_response(),
     }
 }
 
-/// Serve an asset; HTML responses (the shell and any .html) carry the
-/// conservative CSP — the app CSP minus the IPC directives a daemon page
-/// has no business having. Hashed immutable assets get a long-lived
-/// public cache header, overriding the middleware's no-store default
-/// (the handler sets the value first; the middleware only fills a
-/// missing one) (WD-F5).
-fn serve_html_or_asset(asset: AssetFile, force_csp: bool, path: &str) -> Response {
-    let is_html = asset.mime.contains("text/html");
-    let mut resp = (
-        [(header::CONTENT_TYPE, asset.mime.as_str())],
-        asset.body,
-    )
-        .into_response();
-    if is_html || force_csp {
-        resp.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(WEB_DASHBOARD_CSP),
-        );
+impl DashboardState {
+    /// CSP for HTML responses (CUA-1): the app CSP augmented with one
+    /// 'sha256-…' source per inline script in the served shell. The
+    /// embedded bundle is immutable for the process lifetime, so the value
+    /// is computed once and cached; a directory source (tests) can change,
+    /// so it recomputes per HTML response.
+    fn html_csp(&self) -> String {
+        if self.assets.immutable() {
+            self.html_csp
+                .get_or_init(|| html_csp_for(self.assets.as_ref()))
+                .clone()
+        } else {
+            html_csp_for(self.assets.as_ref())
+        }
     }
-    if path.starts_with("_app/immutable/") {
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
+
+    /// Serve an asset; HTML responses (the shell and any .html) carry the
+    /// conservative CSP — the app CSP minus the IPC directives a daemon
+    /// page has no business having, hash-augmented for the shell's inline
+    /// bootstrap (`html_csp`, CUA-1). Hashed immutable assets get a
+    /// long-lived public cache header, overriding the middleware's
+    /// no-store default (the handler sets the value first; the middleware
+    /// only fills a missing one) (WD-F5).
+    fn serve_html_or_asset(&self, asset: AssetFile, force_csp: bool, path: &str) -> Response {
+        let is_html = asset.mime.contains("text/html");
+        let mut resp = (
+            [(header::CONTENT_TYPE, asset.mime.as_str())],
+            asset.body,
+        )
+            .into_response();
+        if is_html || force_csp {
+            if let Ok(value) = HeaderValue::from_str(&self.html_csp()) {
+                resp.headers_mut()
+                    .insert(header::CONTENT_SECURITY_POLICY, value);
+            }
+        }
+        if path.starts_with("_app/immutable/") {
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        }
+        resp
     }
-    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,6 +1528,7 @@ mod tests {
             port,
             host: host.to_string(),
             assets: Arc::new(DirAssets { root }),
+            html_csp: OnceLock::new(),
         });
         let app = build_router(dash);
         tauri::async_runtime::spawn(async move {
@@ -1888,6 +2065,10 @@ mod tests {
     #[test]
     fn csp_is_the_app_csp_without_ipc_directives() {
         assert!(!WEB_DASHBOARD_CSP.contains("ipc"), "no ipc directives");
+        assert!(
+            WEB_DASHBOARD_CSP.contains("script-src 'self'"),
+            "script-src is the anchor the CUA-1 hash injection appends to"
+        );
         assert!(WEB_DASHBOARD_CSP.contains("connect-src 'self'"), "same-origin fetch stays allowed");
         assert!(WEB_DASHBOARD_CSP.contains("default-src 'self'"));
         // WD-F5: framing denied, base hijack denied, form targets pinned,
@@ -1989,6 +2170,199 @@ mod tests {
         let with_host = allowed_origins(8420, "box.example.test");
         assert!(with_host.contains(&"https://box.example.test".to_string()));
         assert!(with_host.contains(&"http://box.example.test".to_string()));
+    }
+
+    // -----------------------------------------------------------------------
+    // CUA-1: the daemon must send a CSP that ALLOWS the SPA shell's inline
+    // bootstrap script, or real browsers refuse to hydrate (blank page,
+    // live-confirmed on :20; jsdom never loads over HTTP so no harness saw
+    // it). The bite: without the hash injection, `script-src 'self'` has no
+    // 'sha256-…' source and spa_html_csp_hashes_the_served_bootstrap_script
+    // fails.
+    // -----------------------------------------------------------------------
+
+    /// The fixture shell's inline bootstrap body, BYTE-EXACT. The expected
+    /// hash is computed from this literal — independent of the extraction
+    /// helper — so the served CSP is checked against exactly what the
+    /// browser would hash (leading newline and tabs included).
+    const FIXTURE_BOOTSTRAP: &str = "\n\t\t{\n\t\t\t__sveltekit_probe = {\n\t\t\t\tbase: \"\",\n\t\t\t\tpreload: true\n\t\t\t};\n\n\t\t\telement = document.currentScript.parentElement;\n\t\t}\n\t";
+
+    /// A Kit-shaped shell: external module entry scripts in the head (no
+    /// inline bodies) and the inline bootstrap inside `<body>`.
+    fn fixture_shell() -> String {
+        format!(
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n\t<meta charset=\"utf-8\" />\n\t<script type=\"module\" crossorigin src=\"/_app/immutable/entry/start.probe.js\"></script>\n\t<script type=\"module\" crossorigin src=\"/_app/immutable/entry/app.probe.js\"></script>\n</head>\n<body data-sveltekit-preload-data=\"hover\">\n\t<div style=\"display: contents\"></div>\n\t<script>{FIXTURE_BOOTSTRAP}</script>\n</body>\n</html>\n"
+        )
+    }
+
+    #[test]
+    fn spa_html_csp_hashes_the_served_bootstrap_script() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("lhc-webdash-cua1-{}", now_ms()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let shell = fixture_shell();
+            let srv = spawn_server(
+                st,
+                vec![
+                    ("index.html", shell.as_str()),
+                    ("_app/immutable/entry/start.probe.js", "export const x = 1;"),
+                    ("_app/immutable/assets/app.probe.css", "body{margin:0}"),
+                ],
+                "",
+            )
+            .await;
+
+            // GET / → the shell bytes, with script-src augmented by the
+            // hash of the EXACT inline body (computed here from the
+            // literal, not from the extractor).
+            let r = srv.client.get(srv.base.clone()).send().await.expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            let csp = r
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .expect("CSP on the HTML shell")
+                .to_string();
+            assert_eq!(
+                r.text().await.expect("body"),
+                shell,
+                "shell served byte-for-byte"
+            );
+            let expected = format!("'sha256-{}'", sha256_b64(FIXTURE_BOOTSTRAP.as_bytes()));
+            assert!(
+                csp.contains(&expected),
+                "script-src must carry the served bootstrap's hash ({expected}): {csp}"
+            );
+            // The augmentation APPENDS: every base directive stays put.
+            assert!(
+                csp.starts_with("default-src 'self'; script-src 'self'"),
+                "base sources kept: {csp}"
+            );
+            for directive in [
+                "style-src 'self' 'unsafe-inline'",
+                "img-src 'self' data:",
+                "connect-src 'self'",
+                "frame-ancestors 'none'",
+                "base-uri 'self'",
+                "form-action 'self'",
+                "object-src 'none'",
+            ] {
+                assert!(csp.contains(directive), "directive kept: {directive} in {csp}");
+            }
+
+            // The unknown-route SPA fallback serves the same shell with the
+            // SAME (cached) CSP — one computed value on every HTML path.
+            let r = srv
+                .client
+                .get(format!("{}/some/deep/route", srv.base))
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(r.status(), StatusCode::OK);
+            let fallback_csp = r
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .expect("CSP on the fallback shell");
+            assert_eq!(
+                fallback_csp, csp,
+                "fallback carries the same hash-augmented CSP"
+            );
+            assert!(fallback_csp.contains(&expected));
+
+            // Non-HTML routes keep today's behavior: NO CSP header at all,
+            // exact bytes.
+            for (path, want_body) in [
+                ("/_app/immutable/entry/start.probe.js", "export const x = 1;"),
+                ("/_app/immutable/assets/app.probe.css", "body{margin:0}"),
+            ] {
+                let r = srv
+                    .client
+                    .get(format!("{}{path}", srv.base))
+                    .send()
+                    .await
+                    .expect("get");
+                assert_eq!(r.status(), StatusCode::OK, "{path}");
+                assert!(
+                    r.headers().get(header::CONTENT_SECURITY_POLICY).is_none(),
+                    "{path} must not carry a CSP (unchanged non-HTML behavior)"
+                );
+                assert_eq!(r.text().await.expect("body"), want_body, "{path} bytes");
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// No inline script in the shell (a future shell change, an
+    /// external-scripts-only shell, or an unterminated element) → the
+    /// PLAIN app CSP — never a hash of an empty/external "body", never a
+    /// silently blocking value (CUA-1 fallback).
+    #[test]
+    fn spa_html_csp_falls_back_without_inline_scripts() {
+        tauri::async_runtime::block_on(async {
+            for (what, shell) in [
+                ("no script at all", "<html><body>shell</body></html>"),
+                (
+                    "external scripts only",
+                    "<html><head><script src=\"/entry.js\"></script></head><body>shell</body></html>",
+                ),
+                (
+                    "unterminated script element",
+                    "<html><body><script>\n\tlet x = 1;\n</body></html>",
+                ),
+            ] {
+                let dir =
+                    std::env::temp_dir().join(format!("lhc-webdash-cua1fb-{}", now_ms()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let st = Arc::new(contributor::AppState::new(
+                    dir.clone(),
+                    dash_settings("http://127.0.0.1:1"),
+                    None,
+                ));
+                let srv = spawn_server(st, vec![("index.html", shell)], "").await;
+                let r = srv.client.get(srv.base.clone()).send().await.expect("get");
+                assert_eq!(r.status(), StatusCode::OK, "{what}");
+                assert_eq!(
+                    r.headers()
+                        .get(header::CONTENT_SECURITY_POLICY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(WEB_DASHBOARD_CSP),
+                    "{what}: plain app CSP (loud-log fallback)"
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
+    }
+
+    /// The extractor itself: byte-exact bodies, external scripts skipped,
+    /// unterminated elements ignored, tags matched case-insensitively —
+    /// and the CSP builder yields one standard-alphabet hash per body.
+    #[test]
+    fn inline_script_extraction_is_byte_exact() {
+        let doc = "<!doctype html><SCRIPT src=\"a.js\"></SCRIPT>\n<body>\n<script type=\"module\">\n\timport(\"./x.js\");\n</script>\n<script>\n{\n\t__kit = {};\n}\n</script>\t<script>\t// third\n</script></body>";
+        let bodies = inline_script_bodies(doc.as_bytes());
+        assert_eq!(bodies.len(), 3, "external skipped, three inline found");
+        assert_eq!(bodies[0], "\n\timport(\"./x.js\");\n".as_bytes());
+        assert_eq!(bodies[1], "\n{\n\t__kit = {};\n}\n".as_bytes());
+        assert_eq!(bodies[2], "\t// third\n".as_bytes());
+
+        let csp = html_csp_with_inline_hashes(doc.as_bytes())
+            .expect("hash sources for three inline scripts");
+        for body in &bodies {
+            let expected = format!("'sha256-{}'", sha256_b64(body));
+            assert!(csp.contains(&expected), "{expected} in {csp}");
+        }
+        assert_eq!(
+            csp.matches("'sha256-").count(),
+            3,
+            "exactly three hash sources"
+        );
     }
 
     // -----------------------------------------------------------------------
