@@ -4,6 +4,7 @@
 
 mod contributor;
 mod hardware;
+mod operator_bridge;
 mod settings;
 mod sidecar;
 mod web_auth;

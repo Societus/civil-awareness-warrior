@@ -70,6 +70,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tokio::sync::watch;
 use tauri::{AppHandle, Manager};
 
+use crate::operator_bridge::{self, BridgeProbe};
 use crate::settings::{self, FieldError, GuiSettings, LlmMode};
 use crate::sidecar::{self, LaneState, LaneStatus, DEFAULT_MODEL};
 use crate::web_auth;
@@ -203,6 +204,11 @@ pub struct AppState {
     app: Option<AppHandle>,
     /// PAUSE_USER / PAUSE_SCHEDULE / 0.
     pause_reason: AtomicU8,
+    /// Operator-bridge probe state (CAW-BRIDGE-1). `pub(crate)`: the probe
+    /// module refreshes it from the async poll surfaces; `status_payload`
+    /// serves the last completed result to BOTH the webview invoke and the
+    /// web dashboard.
+    pub(crate) operator_bridge: operator_bridge::BridgeState,
 }
 
 impl AppState {
@@ -230,6 +236,7 @@ impl AppState {
             respawn_attempts: AtomicU8::new(0),
             app,
             pause_reason: AtomicU8::new(0),
+            operator_bridge: operator_bridge::BridgeState::new(),
         }
     }
 
@@ -1626,6 +1633,11 @@ pub struct UiStatus {
     pub gui_version: &'static str,
     /// Local Model lane live view (mode "none" → status "off").
     pub llm: LlmView,
+    /// Operator-console bridge (CAW-BRIDGE-1): the daemon's last completed
+    /// loopback readiness probe. `{detected:false,ready:false}` until a
+    /// probe lands — and after every failure. Never carries the readiness
+    /// body itself, only the two derived booleans.
+    pub operator_bridge: BridgeProbe,
 }
 
 #[derive(Serialize)]
@@ -1968,8 +1980,13 @@ pub(crate) fn settings_view(st: &AppState) -> SettingsView {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_status(app: AppHandle) -> UiStatus {
-    status_payload(&app.state::<Arc<AppState>>())
+pub async fn get_status(app: AppHandle) -> UiStatus {
+    let st = app.state::<Arc<AppState>>();
+    // CAW-BRIDGE-1: the webview poller is a probe trigger like the web
+    // dashboard's, so the shared state stays fresh even with no browser
+    // open. Gated on the dashboard flag inside refresh.
+    operator_bridge::refresh(&st).await;
+    status_payload(&st)
 }
 
 /// The status payload the webview polls — shared verbatim with the web
@@ -2054,6 +2071,7 @@ pub fn status_payload(st: &AppState) -> UiStatus {
         client_version: lh_contributor_client::client_version(),
         gui_version: env!("CARGO_PKG_VERSION"),
         llm: llm_view(st),
+        operator_bridge: st.operator_bridge.snapshot(),
     }
 }
 
