@@ -359,6 +359,46 @@ footer {
 	white-space: nowrap;
 }
 
+/* Operator handoff button (CAW-BRIDGE-2): a text button in the status
+   header, rendered only while the console probe reports ready. */
+.op-btn {
+	font-size: 12px;
+	font-weight: 650;
+	line-height: 1;
+	padding: 5px 10px;
+	border-radius: 8px;
+	border: 1px solid var(--border-strong);
+	background: var(--panel);
+	color: var(--text);
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+.op-btn:hover:not(:disabled) {
+	border-color: var(--muted);
+	color: var(--text);
+}
+
+.op-btn:disabled {
+	opacity: 0.6;
+	cursor: default;
+}
+
+/* The handoff code shown after a successful click — selectable so the
+   operator can paste it into the console's sign-in page. */
+.op-code {
+	display: inline-block;
+	font-family: ui-monospace, monospace;
+	font-size: 12px;
+	padding: 1px 6px;
+	margin-left: 6px;
+	border-radius: 6px;
+	border: 1px solid var(--border-strong);
+	background: var(--panel);
+	user-select: all;
+	word-break: break-all;
+}
+
 .activity {
 	font-size: 12.5px;
 	min-width: 0;

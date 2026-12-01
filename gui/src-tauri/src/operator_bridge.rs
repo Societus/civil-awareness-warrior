@@ -47,6 +47,27 @@ use crate::contributor::AppState;
 /// some other host.
 const READINESS_URL: &str = "http://127.0.0.1:8421/readiness";
 
+/// The console's loopback origin. The console's CSRF gate refuses every
+/// POST that lacks a same-origin Origin header — loopback entries are
+/// host+port exact — so this daemon's deposit client sends it explicitly,
+/// exactly like the console's own browser surface does.
+pub(crate) const CONSOLE_ORIGIN: &str = "http://127.0.0.1:8421";
+
+/// OP-WEB-2 deposit endpoint — CONSOLE_ORIGIN + "/bridge/handoff". Same
+/// doctrine as READINESS_URL: compile-time const, loopback + port are part
+/// of the contract, no knob can aim the deposit anywhere else.
+const DEPOSIT_URL: &str = "http://127.0.0.1:8421/bridge/handoff";
+
+/// The URL handed back to the browser on deposit success — the console's
+/// own origin root; opening it is a plain same-machine loopback navigation
+/// into the operator's authenticated web surface.
+pub(crate) const CONSOLE_URL: &str = "http://127.0.0.1:8421/";
+
+/// Deposit budget: the console accepts in memory (sub-ms when healthy);
+/// the same 1 s ceiling as the probe — a hung console must never hold a
+/// dashboard click longer than this.
+const DEPOSIT_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Exact app marker the readiness body must carry (OP-WEB-1). Anything else
 /// listening on that port is NOT the operator console.
 const EXPECTED_APP: &str = "lh-operator-console";
@@ -111,6 +132,9 @@ pub(crate) struct BridgeState {
     /// the last completed result instead of stacking GETs.
     probing: AtomicBool,
     url: Mutex<String>,
+    /// OP-WEB-2 deposit endpoint (the const in production; the fixture's
+    /// ephemeral port in tests). Never user-configurable.
+    deposit_url: Mutex<String>,
 }
 
 impl BridgeState {
@@ -119,6 +143,7 @@ impl BridgeState {
             current: Mutex::new(BridgeProbe::absent()),
             probing: AtomicBool::new(false),
             url: Mutex::new(READINESS_URL.to_string()),
+            deposit_url: Mutex::new(DEPOSIT_URL.to_string()),
         }
     }
 
@@ -127,11 +152,23 @@ impl BridgeState {
         *guard(&self.current)
     }
 
+    /// Where handoff codes are deposited. The production value is the
+    /// compile-time contract const.
+    pub(crate) fn deposit_url(&self) -> String {
+        guard(&self.deposit_url).clone()
+    }
+
     /// Test-only: point the probe at a fixture console (ephemeral loopback
     /// port). Never compiled outside `#[cfg(test)]`.
     #[cfg(test)]
     pub(crate) fn set_probe_url(&self, url: &str) {
         *guard(&self.url) = url.to_string();
+    }
+
+    /// Test-only: point the deposit at the fixture console.
+    #[cfg(test)]
+    pub(crate) fn set_deposit_url(&self, url: &str) {
+        *guard(&self.deposit_url) = url.to_string();
     }
 }
 
@@ -195,6 +232,54 @@ pub(crate) async fn refresh(st: &AppState) {
     st.operator_bridge.probing.store(false, Ordering::Relaxed);
 }
 
+/// The console's deposit ack: exactly `{"ok":true}` on acceptance (OP-WEB-2;
+/// the code is never echoed back in any response).
+#[derive(Deserialize)]
+struct DepositAck {
+    ok: bool,
+}
+
+/// Deposit a single-use handoff code with the console (OP-WEB-2,
+/// POST /bridge/handoff). The code is the ONLY payload — no bearer, no PEM,
+/// no session material ever rides this request (brokered-handoff doctrine:
+/// the console knows nothing about CAW's secrets; the code's only power is
+/// minting a console-side session). The console's CSRF gate demands an
+/// Origin header + application/json on every POST, so this client sends the
+/// console's loopback origin explicitly. Every failure — off-contract URL,
+/// refused connection, timeout, non-2xx, ack that isn't `{"ok":true}` — is
+/// one Err; the route maps all of them to one uniform 502 (failure shapes
+/// are not the dashboard's business, same silent-degradation doctrine as
+/// the probe).
+pub(crate) async fn deposit_handoff_code(raw_url: &str, code: &str) -> Result<(), String> {
+    // Same sanitizer the probe uses: parse into Url by value, accept only
+    // http-on-127.0.0.1 — the explicit scheme check is what keeps scanner
+    // cleartext rules and off-loopback drift both impossible.
+    let url = loopback_url(raw_url).ok_or_else(|| "deposit url off-contract".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(DEPOSIT_TIMEOUT)
+        .build()
+        .map_err(|e| format!("client build failed: {e}"))?;
+    let resp = client
+        .post(url)
+        .header(reqwest::header::ORIGIN, CONSOLE_ORIGIN)
+        .json(&serde_json::json!({ "code": code }))
+        .send()
+        .await
+        .map_err(|e| format!("operator app unreachable: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("operator app rejected the deposit (HTTP {status})"));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("unreadable deposit response: {e}"))?;
+    match serde_json::from_str::<DepositAck>(&body) {
+        Ok(ack) if ack.ok => Ok(()),
+        _ => Err("operator app did not confirm the deposit".to_string()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod fixture {
     //! A raw-socket stand-in for the operator console (FixtureServer
@@ -202,33 +287,70 @@ pub(crate) mod fixture {
     //! Lives here so CAW-BRIDGE-2's handoff route tests reuse the same
     //! pattern instead of growing a second stub.
 
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
     use std::sync::{Arc, Mutex, PoisonError};
+
+    /// One observed POST /bridge/handoff request, accepted or not — the
+    /// wire-level evidence route tests assert against (origin/content-type
+    /// fidelity, deposited code, "nothing reached the console").
+    #[derive(Clone, Debug)]
+    pub(crate) struct DepositRecord {
+        pub origin: Option<String>,
+        pub content_type: Option<String>,
+        pub body: String,
+    }
+
+    impl DepositRecord {
+        /// The `"code"` value if the body parses to the contract shape.
+        pub(crate) fn code(&self) -> Option<String> {
+            serde_json::from_str::<serde_json::Value>(&self.body)
+                .ok()?
+                .get("code")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        }
+    }
 
     pub(crate) struct FixtureOperator {
         /// `http://127.0.0.1:<ephemeral>` — origin for handoff-style paths.
         pub base: String,
         /// `base` + `/readiness` — the OP-WEB-1 probe target.
         pub readiness_url: String,
+        /// `base` + `/bridge/handoff` — the OP-WEB-2 deposit target.
+        pub handoff_url: String,
         readiness_body: Arc<Mutex<String>>,
         readiness_status: Arc<AtomicU16>,
+        deposit_status: Arc<AtomicU16>,
+        /// The success-ack payload (default `{"ok":true}`; tests can swap a
+        /// malformed or `{"ok":false}` ack to exercise the strict parse).
+        deposit_ack: Arc<Mutex<String>>,
+        deposits: Arc<Mutex<Vec<DepositRecord>>>,
         /// Dropping the struct closes the port; the accept loop sees the
         /// closed listener and exits (no orphan thread).
         _listener: TcpListener,
     }
 
     impl FixtureOperator {
-        /// Spawn a console stand-in answering `GET /readiness` with `body`.
+        /// Spawn a console stand-in answering `GET /readiness` with `body`
+        /// and `POST /bridge/handoff` per the OP-WEB-2 contract (Origin +
+        /// JSON gates, `{"code": …}` body, `{"ok":true}` ack).
         pub(crate) fn spawn(body: &str) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("fixture bind");
             let base = format!("http://{}", listener.local_addr().expect("fixture addr"));
             let readiness_url = format!("{base}/readiness");
+            let handoff_url = format!("{base}/bridge/handoff");
             let readiness_body = Arc::new(Mutex::new(body.to_string()));
             let readiness_status = Arc::new(AtomicU16::new(200));
+            let deposit_status = Arc::new(AtomicU16::new(200));
+            let deposit_ack = Arc::new(Mutex::new(r#"{"ok":true}"#.to_string()));
+            let deposits = Arc::new(Mutex::new(Vec::new()));
             let inner_body = Arc::clone(&readiness_body);
             let inner_status = Arc::clone(&readiness_status);
+            let inner_deposit_status = Arc::clone(&deposit_status);
+            let inner_deposit_ack = Arc::clone(&deposit_ack);
+            let inner_deposits = Arc::clone(&deposits);
             let sock = listener.try_clone().expect("fixture clone");
             std::thread::spawn(move || loop {
                 let (stream, _) = match sock.accept() {
@@ -251,32 +373,106 @@ pub(crate) mod fixture {
                 if reader.read_line(&mut request_line).is_err() {
                     continue;
                 }
-                // Drain the rest of the request head (Connection: close
-                // bounds it; no body handling — the contract is GET-only).
-                let mut line = String::new();
+                // Read the full request head into a lowercase-keyed map
+                // (hyper/reqwest write header names lowercase on the wire).
+                let mut headers = std::collections::HashMap::new();
+                let mut content_length = 0usize;
                 loop {
-                    line.clear();
+                    let mut line = String::new();
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) if line == "\r\n" || line == "\n" => break,
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let key = k.trim().to_ascii_lowercase();
+                                let val = v.trim().to_string();
+                                if key == "content-length" {
+                                    content_length = val.parse().unwrap_or(0);
+                                }
+                                headers.insert(key, val);
+                            }
+                        }
                     }
                 }
+                // Drain the body (readiness GETs carry none).
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let body_text = String::from_utf8_lossy(&body).to_string();
+
                 let serves = request_line.starts_with("GET /readiness");
-                let status = if serves {
-                    inner_status.load(AtomicOrdering::Relaxed)
-                } else {
-                    404
-                };
-                let payload = if serves {
-                    inner_body
+                let is_deposit = request_line.starts_with("POST /bridge/handoff");
+                let (status, payload) = if serves {
+                    let code = inner_status.load(AtomicOrdering::Relaxed);
+                    (
+                        code,
+                        inner_body
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone(),
+                    )
+                } else if is_deposit {
+                    inner_deposits
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .clone()
+                        .push(DepositRecord {
+                            origin: headers.get("origin").cloned(),
+                            content_type: headers.get("content-type").cloned(),
+                            body: body_text.clone(),
+                        });
+                    // Byte-level OP-WEB-2 contract, same refusals the real
+                    // console serves (403/415/400) — our client must pass
+                    // them the way the console's browser surface does.
+                    let origin_ok = headers
+                        .get("origin")
+                        .map(|o| o == "http://127.0.0.1:8421")
+                        .unwrap_or(false);
+                    let ct_ok = headers
+                        .get("content-type")
+                        .map(|c| c.split(';').next().unwrap_or("").trim() == "application/json")
+                        .unwrap_or(false);
+                    let code_ok = serde_json::from_str::<serde_json::Value>(&body_text)
+                        .ok()
+                        .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_string))
+                        .map(|c| !c.is_empty() && c.len() <= 128)
+                        .unwrap_or(false);
+                    let forced = inner_deposit_status.load(AtomicOrdering::Relaxed);
+                    if !origin_ok {
+                        (
+                            403,
+                            r#"{"ok":false,"error":"origin not allowed"}"#.to_string(),
+                        )
+                    } else if !ct_ok {
+                        (
+                            415,
+                            r#"{"ok":false,"error":"application/json body required"}"#.to_string(),
+                        )
+                    } else if !code_ok {
+                        (400, r#"{"ok":false,"error":"malformed code"}"#.to_string())
+                    } else if forced != 200 {
+                        (
+                            forced,
+                            format!(r#"{{"ok":false,"error":"deposit forced failure {forced}"}}"#),
+                        )
+                    } else {
+                        let ack = inner_deposit_ack
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        (200, ack)
+                    }
                 } else {
-                    "{}".to_string()
+                    (404, "{}".to_string())
                 };
-                let reason = if status == 200 { "OK" } else { "Unavailable" };
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    415 => "Unsupported Media Type",
+                    _ => "Error",
+                };
                 let _ = write!(
                     writer,
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -288,8 +484,12 @@ pub(crate) mod fixture {
             Self {
                 base,
                 readiness_url,
+                handoff_url,
                 readiness_body,
                 readiness_status,
+                deposit_status,
+                deposit_ack,
+                deposits,
                 _listener: listener,
             }
         }
@@ -305,6 +505,29 @@ pub(crate) mod fixture {
         /// Force a non-2xx readiness answer.
         pub(crate) fn set_status(&self, code: u16) {
             self.readiness_status.store(code, AtomicOrdering::Relaxed);
+        }
+
+        /// Force the deposit route to answer with a non-200 status (the
+        /// console-rejects-the-handoff leg).
+        pub(crate) fn set_deposit_status(&self, code: u16) {
+            self.deposit_status.store(code, AtomicOrdering::Relaxed);
+        }
+
+        /// Swap the deposit success-ack body (strict-parse leg).
+        pub(crate) fn set_deposit_ack(&self, body: &str) {
+            *self
+                .deposit_ack
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = body.to_string();
+        }
+
+        /// Every deposit request the fixture has observed (accepted or
+        /// refused) — the wire evidence for route tests.
+        pub(crate) fn deposit_requests(&self) -> Vec<DepositRecord> {
+            self.deposits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
     }
 }
@@ -531,6 +754,144 @@ mod tests {
             );
             refresh(&st).await;
             assert_eq!(st.operator_bridge.snapshot(), BridgeProbe::absent());
+        });
+    }
+
+    // ---- CAW-BRIDGE-2: the deposit half of the bridge ----
+
+    const READY_BODY: &str = r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#;
+
+    #[test]
+    fn bridge_consts_are_coherent() {
+        // The three loopback URLs are one origin, three paths — the fixture
+        // and the route tests lean on that; a const drift would strand the
+        // browser on an origin the console refuses.
+        assert_eq!(READINESS_URL, format!("{CONSOLE_ORIGIN}/readiness"));
+        assert_eq!(DEPOSIT_URL, format!("{CONSOLE_ORIGIN}/bridge/handoff"));
+        assert_eq!(CONSOLE_URL, format!("{CONSOLE_ORIGIN}/"));
+    }
+
+    #[test]
+    fn deposit_rejects_off_contract_urls() {
+        tauri::async_runtime::block_on(async {
+            assert!(
+                deposit_handoff_code("https://127.0.0.1:8421/bridge/handoff", "c")
+                    .await
+                    .is_err(),
+                "https off-contract"
+            );
+            assert!(
+                deposit_handoff_code("http://10.1.2.3:8421/bridge/handoff", "c")
+                    .await
+                    .is_err(),
+                "non-loopback refused"
+            );
+            assert!(
+                deposit_handoff_code("http://localhost:8421/bridge/handoff", "c")
+                    .await
+                    .is_err(),
+                "localhost alias refused"
+            );
+            assert!(
+                deposit_handoff_code("not a url", "c").await.is_err(),
+                "garbage refused"
+            );
+        });
+    }
+
+    #[test]
+    fn deposit_success_carries_origin_json_and_the_code_only() {
+        tauri::async_runtime::block_on(async {
+            let fx = fixture::FixtureOperator::spawn(READY_BODY);
+            let code = "ab".repeat(32);
+            deposit_handoff_code(&fx.handoff_url, &code)
+                .await
+                .expect("deposit succeeds");
+            let reqs = fx.deposit_requests();
+            assert_eq!(reqs.len(), 1, "exactly one wire request");
+            assert_eq!(
+                reqs[0].origin.as_deref(),
+                Some(CONSOLE_ORIGIN),
+                "the console's CSRF gate demands this exact loopback origin"
+            );
+            let ct = reqs[0].content_type.as_deref().unwrap_or("");
+            assert!(
+                ct.split(';').next().unwrap_or("").trim() == "application/json",
+                "JSON content type on the wire: {ct}"
+            );
+            assert_eq!(reqs[0].code().as_deref(), Some(code.as_str()));
+            // The body is exactly the code — no bearer, no PEM, no extras.
+            let parsed: serde_json::Value =
+                serde_json::from_str(&reqs[0].body).expect("deposit body parses");
+            let keys = parsed
+                .as_object()
+                .expect("object")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(keys, vec!["code".to_string()], "code is the ONLY payload");
+        });
+    }
+
+    #[test]
+    fn deposit_failure_is_one_err_in_every_leg() {
+        tauri::async_runtime::block_on(async {
+            // Connection refused (console down): bind, drop, confirm.
+            let (base, listener) = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let base = format!("http://{}", l.local_addr().expect("addr"));
+                (base, l)
+            };
+            drop(listener);
+            for _ in 0..50 {
+                if std::net::TcpStream::connect(base.trim_start_matches("http://")).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                deposit_handoff_code(&format!("{base}/bridge/handoff"), "code")
+                    .await
+                    .is_err(),
+                "refused console reads as failure"
+            );
+
+            // Console up but refusing (non-2xx): same one-Err surface.
+            let fx = fixture::FixtureOperator::spawn(READY_BODY);
+            fx.set_deposit_status(503);
+            assert!(
+                deposit_handoff_code(&fx.handoff_url, "code").await.is_err(),
+                "console rejection reads as failure"
+            );
+
+            // HTTP 200 but the ack isn't {"ok":true}: strict parse fails.
+            fx.set_deposit_status(200);
+            fx.set_deposit_ack(r#"{"ok":false}"#);
+            assert!(
+                deposit_handoff_code(&fx.handoff_url, "code").await.is_err(),
+                "ok:false ack reads as failure"
+            );
+            fx.set_deposit_ack("not json at all");
+            assert!(
+                deposit_handoff_code(&fx.handoff_url, "code").await.is_err(),
+                "malformed ack reads as failure"
+            );
+
+            // CSRF: our client always sends the Origin — a fixture that
+            // refuses POSTs without it would 403 every deposit. Recorded
+            // origins prove the header rides the wire.
+            fx.set_deposit_ack(r#"{"ok":true}"#);
+            deposit_handoff_code(&fx.handoff_url, "code")
+                .await
+                .expect("back to success");
+            assert_eq!(
+                fx.deposit_requests()
+                    .last()
+                    .expect("recorded")
+                    .origin
+                    .as_deref(),
+                Some(CONSOLE_ORIGIN)
+            );
         });
     }
 }

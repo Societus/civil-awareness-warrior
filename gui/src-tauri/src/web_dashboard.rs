@@ -348,6 +348,9 @@ pub(crate) fn build_router(dash: Arc<DashboardState>) -> Router {
         .route("/community-stats", get(api_community_stats))
         // The ONE operational write from WD-1.
         .route("/run-pause", post(api_run_pause))
+        // CAW-BRIDGE-2: brokered handoff into the operator console's web
+        // surface. Session-gated + Origin/JSON-gated like run-pause.
+        .route("/operator-handoff", post(api_operator_handoff))
         // WD-2 auth ceremony. `register/*` additionally demands a one-time
         // Tauri-minted token plus an unlocked context (enforced in-handler;
         // see api_auth_register_*).
@@ -646,6 +649,57 @@ async fn api_run_pause(
         Err(e) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// CAW-BRIDGE-2: brokered handoff into the operator console's web surface.
+/// The unlocked browser session IS the proof — the token gate already ran
+/// (a session token, or the bootstrap token only while no auth method is
+/// configured, exactly like run-pause). This route mints a single-use 60 s
+/// code (the challenge-table discipline), deposits it with the local
+/// operator console over loopback, and hands the browser the console URL +
+/// the code. The code is the ONLY payload that crosses to the console —
+/// never the bearer, a PEM, or session material — and riding back to the
+/// ALREADY-UNLOCKED browser is its purpose: the console's sign-in page
+/// takes the code as a paste (its CSRF gate refuses cross-origin redeem
+/// fetches by design, so no automatic path exists). It is single-use, 60 s,
+/// and worthless to anyone already holding a CAW session. Operator-side
+/// failure is one uniform 502; the spent code is destroyed either way, so a
+/// retry re-mints fresh and never replays.
+async fn api_operator_handoff(
+    State(dash): State<Arc<DashboardState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
+        return rejection;
+    }
+    let Some(code) = dash.auth.mint_handoff_code(web_auth::now_ms()) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "could not mint a handoff code" })),
+        )
+            .into_response();
+    };
+    let deposit_url = dash.st.operator_bridge.deposit_url();
+    let outcome = operator_bridge::deposit_handoff_code(&deposit_url, &code).await;
+    // Spent either way: consumed when the console accepted, destroyed when
+    // it did not.
+    dash.auth.consume_handoff_code(&code, web_auth::now_ms());
+    match outcome {
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "url": operator_bridge::CONSOLE_URL,
+            "code": code
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "operator app did not accept the handoff"
+            })),
         )
             .into_response(),
     }
@@ -3524,6 +3578,217 @@ mod tests {
                 "dashboard disabled: no probe fires"
             );
             assert_eq!(v["operator_bridge"]["ready"], false);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    // ---- CAW-BRIDGE-2: POST /api/operator-handoff ----
+
+    /// Browser-shaped POST to /api/operator-handoff: JSON content type,
+    /// optional Origin, optional Bearer token (a session in the real flow).
+    async fn handoff_post(
+        srv: &TestServer,
+        origin: Option<&str>,
+        token: Option<&str>,
+    ) -> reqwest::Response {
+        let mut req = srv
+            .client
+            .post(format!("{}/api/operator-handoff", srv.base))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        if let Some(o) = origin {
+            req = req.header(header::ORIGIN, o);
+        }
+        if let Some(t) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        req.send().await.expect("post send")
+    }
+
+    fn spawn_with_fixture() -> (
+        std::path::PathBuf,
+        crate::operator_bridge::fixture::FixtureOperator,
+        TestServer,
+    ) {
+        use crate::operator_bridge::fixture::FixtureOperator;
+
+        let dir = std::env::temp_dir().join(format!("lhc-webdash-handoff-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fx = FixtureOperator::spawn(
+            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+        );
+        let st = Arc::new(contributor::AppState::new(
+            dir.clone(),
+            dash_settings("http://127.0.0.1:1"),
+            None,
+        ));
+        st.operator_bridge.set_deposit_url(&fx.handoff_url);
+        // spawn_server is async; block_on at the call site keeps this helper
+        // sync so tests can destructure all three values at once.
+        let srv = tauri::async_runtime::block_on(spawn_server(st, vec![], ""));
+        (dir, fx, srv)
+    }
+
+    #[test]
+    fn operator_handoff_success_deposits_and_returns_console_url() {
+        let (dir, fx, srv) = spawn_with_fixture();
+        tauri::async_runtime::block_on(async move {
+            // The real unlock shape: a SESSION token, minted the way the
+            // WebAuthn ceremony mints one.
+            let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
+
+            let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::OK, "handoff succeeds");
+            let body = r.text().await.expect("body");
+            let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(v["ok"], true);
+            assert_eq!(
+                v["url"], "http://127.0.0.1:8421/",
+                "the browser is pointed at the console's own origin"
+            );
+
+            // The console saw exactly one deposit carrying ITS loopback
+            // origin (the CSRF gate's exact form) and nothing else.
+            let reqs = fx.deposit_requests();
+            assert_eq!(reqs.len(), 1, "one wire deposit");
+            assert_eq!(reqs[0].origin.as_deref(), Some("http://127.0.0.1:8421"));
+            let code = reqs[0].code().expect("deposited code");
+            assert_eq!(code.len(), 64, "opaque 32-byte code, hex");
+            // The code RIDES BACK to the unlocked browser on purpose — it is
+            // the paste-into-sign-in credential for the console's login page
+            // (cross-origin redeem fetches are refused by the console's CSRF
+            // gate, so no automatic path exists). Still only ok + url + code;
+            // never bearer/PEM/session material.
+            assert_eq!(v["code"], code, "code surfaced for the console sign-in");
+            // And it is spent on this side: a replay consume refuses.
+            assert!(
+                !srv.auth.consume_handoff_code(&code, web_auth::now_ms()),
+                "code consumed by the route, not reusable"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn operator_handoff_operator_down_is_uniform_502() {
+        // No fixture at all: the deposit target is a port confirmed refused.
+        let (base, listener) = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let base = format!("http://{}", l.local_addr().expect("addr"));
+            (base, l)
+        };
+        drop(listener);
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(base.trim_start_matches("http://")).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let dir = std::env::temp_dir().join(format!("lhc-webdash-handoff-down-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = Arc::new(contributor::AppState::new(
+            dir.clone(),
+            dash_settings("http://127.0.0.1:1"),
+            None,
+        ));
+        st.operator_bridge
+            .set_deposit_url(&format!("{base}/bridge/handoff"));
+        let srv = tauri::async_runtime::block_on(spawn_server(st, vec![], ""));
+        tauri::async_runtime::block_on(async move {
+            let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
+            let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "console down → 502");
+            let v: serde_json::Value = serde_json::from_str(&r.text().await.expect("body"))
+                .expect("json");
+            assert_eq!(v["ok"], false);
+            assert_eq!(
+                v["error"], "operator app did not accept the handoff",
+                "one uniform failure message (retryable, button stays)"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn operator_handoff_is_session_gated_and_origin_gated() {
+        let (dir, fx, srv) = spawn_with_fixture();
+        tauri::async_runtime::block_on(async move {
+            // No token → the middleware 401s before the route exists.
+            let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), None).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "no session, no handoff");
+            // Garbage token → same wall.
+            let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), Some(&"ff".repeat(32)))
+                .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "invalid token");
+
+            // Foreign Origin with a VALID session → 403 at the browser gate.
+            let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
+            let r = handoff_post(&srv, Some("http://evil.example.test"), Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "foreign origin");
+            // Missing Origin (curl shape) → same refusal.
+            let r = handoff_post(&srv, None, Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "no origin");
+
+            // Wrong content type → 415.
+            let r = srv
+                .client
+                .post(format!("{}/api/operator-handoff", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .header(header::ORIGIN, loopback_origin(srv.port))
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body("{}")
+                .send()
+                .await
+                .expect("post send");
+            assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "not JSON");
+
+            // Not one of those refusals ever reached the console.
+            assert!(
+                fx.deposit_requests().is_empty(),
+                "gated requests never deposit"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn operator_handoff_codes_are_fresh_per_request_never_replayed() {
+        let (dir, fx, srv) = spawn_with_fixture();
+        tauri::async_runtime::block_on(async move {
+            let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
+            let origin = loopback_origin(srv.port);
+
+            // Call 1: session token. Call 2: bootstrap token while no auth
+            // method is configured (run-pause parity — both classes pass
+            // the gate here). Each call mints FRESH.
+            let r1 = handoff_post(&srv, Some(&origin), Some(&session)).await;
+            assert_eq!(r1.status(), StatusCode::OK);
+            let body1 = r1.text().await.expect("body1");
+            let r2 = handoff_post(&srv, Some(&origin), Some(&srv.token)).await;
+            assert_eq!(
+                r2.status(),
+                StatusCode::OK,
+                "bootstrap token passes while auth is unconfigured (WD-1 back-compat)"
+            );
+            let body2 = r2.text().await.expect("body2");
+
+            let reqs = fx.deposit_requests();
+            assert_eq!(reqs.len(), 2, "two deposits for two clicks");
+            let code1 = reqs[0].code().expect("code1");
+            let code2 = reqs[1].code().expect("code2");
+            assert_ne!(code1, code2, "a retry re-mints — never replays");
+            // Each response surfaces its OWN code for the sign-in paste —
+            // and never the other call's (stale) code.
+            assert!(body1.contains(&code1) && !body1.contains(&code2));
+            assert!(body2.contains(&code2) && !body2.contains(&code1));
+            // Success #1 spent its code; only #2's remains live on this
+            // side until its own route consumed it (both consumed now).
+            assert!(!srv.auth.consume_handoff_code(&code1, web_auth::now_ms()));
+            assert!(!srv.auth.consume_handoff_code(&code2, web_auth::now_ms()));
 
             let _ = std::fs::remove_dir_all(&dir);
         });

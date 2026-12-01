@@ -42,6 +42,9 @@
 	/** Web run/pause: pending label on the button + inline result line. */
 	let runPending = $state('');
 	let runResult = $state(/** @type {{ ok: boolean, text: string } | null} */ (null));
+	/** Operator handoff (web): pending label on the button + inline result line. */
+	let opPending = $state('');
+	let opResult = $state(/** @type {{ ok: boolean, text: string, code: string } | null} */ (null));
 	// ?settings in the URL opens the dialog on load — a dev affordance that
 	// lets headless-browser verification reach the dialog without clicking.
 	const openSettingsParam =
@@ -325,6 +328,40 @@
 		}
 	}
 
+	/**
+	 * Operator handoff (web only): POST /api/operator-handoff — the daemon
+	 * verifies this browser's session, mints a single-use 60 s code, deposits
+	 * it with the local operator console, and returns the console URL + the
+	 * code. The console tab opens on its own sign-in page, where the code is
+	 * PASTED (the console's CSRF gate refuses cross-origin redeem fetches, so
+	 * there is no automatic path — its login page says exactly this). The code
+	 * is shown here because this browser is already the authenticated party.
+	 * Failures render inline and the button stays — each retry re-mints a
+	 * fresh code, never a replay.
+	 */
+	async function operatorHandoff() {
+		if (opPending) return;
+		opPending = 'Opening…';
+		opResult = null;
+		error = '';
+		try {
+			const r = await apiData('/api/operator-handoff', { method: 'POST', body: {} });
+			const url = typeof r?.url === 'string' ? r.url : '';
+			const code = typeof r?.code === 'string' ? r.code : '';
+			if (!url || !code) throw new Error('handoff response missing the console URL or code');
+			opResult = {
+				ok: true,
+				text: 'Operator console opened in a new tab — paste this sign-in code (single-use, expires in 60 s):',
+				code
+			};
+			window.open(url, '_blank', 'noopener');
+		} catch (e) {
+			opResult = { ok: false, text: errText(e), code: '' };
+		} finally {
+			opPending = '';
+		}
+	}
+
 	/** Explicit Lock: revoke the session server-side, clear it locally. */
 	async function lockNow() {
 		error = '';
@@ -341,6 +378,7 @@
 		community = null;
 		leaseStarts.clear();
 		runResult = null;
+		opResult = null;
 		settingsOpen = false;
 		await probeWeb();
 	}
@@ -354,6 +392,7 @@
 		error = '';
 		note = '';
 		runResult = null;
+		opResult = null;
 		await refresh();
 	}
 
@@ -541,6 +580,20 @@
 			<span class="conn-when">
 				{status?.last_health_ok_ms ? `last poll ${fmtClock(status.last_health_ok_ms)}` : 'contacting coordinator'}
 			</span>
+			{#if isWeb && status?.operator_bridge?.ready === true}
+				<!-- CAW-BRIDGE-2: the brokered handoff into the operator console's
+				     web surface. Web-only (the handoff route is /api), and only
+				     while the probe says the console is configured — never a
+				     ghost/disabled variant; config happens in the desktop dialog. -->
+				<button
+					class="op-btn"
+					onclick={operatorHandoff}
+					disabled={opPending !== ''}
+					title="Open the operator console — this session vouches for you"
+				>
+					{opPending || 'Operator'}
+				</button>
+			{/if}
 			{#if isWeb && webHasSession}
 				<button class="icon-btn" aria-label="Lock the dashboard" title="Lock" onclick={lockNow}>
 					<span aria-hidden="true">🔒</span>
@@ -561,6 +614,12 @@
 			<div class="banner" role="alert">{error || status.error}</div>
 		{:else if note}
 			<div class="note" role="status">{note}</div>
+		{/if}
+		{#if opResult}
+			<p class="fine action-result {opResult.ok ? 'result-ok' : 'result-err'}" role="status">
+				{opResult.text}
+				{#if opResult.code}<code class="op-code">{opResult.code}</code>{/if}
+			</p>
 		{/if}
 
 	<section class="card" aria-label="Current activity">

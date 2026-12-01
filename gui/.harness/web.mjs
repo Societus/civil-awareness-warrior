@@ -29,7 +29,7 @@
 // Run with:      node --conditions=browser .harness/web.mjs
 import { spawnSync } from 'node:child_process';
 
-const PHASES = ['page', 'lockflow', 'lockscreen', 'webhost', 'dialog'];
+const PHASES = ['page', 'lockflow', 'lockscreen', 'webhost', 'dialog', 'operator', 'operator-tauri'];
 const phaseArg = process.argv.find((a) => a.startsWith('--phase='));
 
 if (!phaseArg) {
@@ -43,7 +43,7 @@ if (!phaseArg) {
 		});
 		process.stdout.write(r.stdout ?? '');
 		process.stderr.write(r.stderr ?? '');
-		const m = String(r.stdout ?? '').match(/PHASE\((\w+)\):\s*(\d+)\/(\d+)\s*PASS/);
+		const m = String(r.stdout ?? '').match(/PHASE\(([\w-]+)\):\s*(\d+)\/(\d+)\s*PASS/);
 		if (r.status !== 0 || !m) {
 			bad.push(`${phase} (exit ${r.status ?? '?'}${m ? ', no tally' : ''})`);
 			continue;
@@ -610,6 +610,152 @@ if (PHASE === 'dialog') {
 	unmount(dlg);
 	await sleep(100);
 	check(!document.querySelector('[role="dialog"]'), 'dialog unmounts cleanly');
+}
+
+if (PHASE === 'operator') {
+	// CAW-BRIDGE-2: the Operator button. Renders IFF /api/status says
+	// operator_bridge.ready === true (web transport only); click → POST
+	// /api/operator-handoff (Origin + JSON on the wire) → window.open of the
+	// URL from the response. Failure → inline line, button stays (retry
+	// re-mints server-side). Direction 2 (ready flips false → absent) and
+	// the Tauri-mode absence live at the end of this phase / next phase.
+	freshDom(`http://127.0.0.1:8420/?t=${BOOTSTRAP}`);
+	const router = makeFetchRouter();
+	let bridge = { detected: true, ready: true };
+	const opened = [];
+	// The FIRST handoff answer is held back so the in-flight label swap is
+	// observable; later calls answer immediately.
+	let releaseHandoff = () => {};
+	let handoffGate = Promise.resolve();
+	let gateArmed = false;
+	let handoffFailOnce = false;
+	router.on((path, init) => {
+		if (path.endsWith('/api/status') && (init.method ?? 'GET') === 'GET') {
+			return jsonResponse({ ...statusFixture('paused'), operator_bridge: bridge });
+		}
+		if (path.endsWith('/api/settings-view')) return jsonResponse(viewFixture());
+		if (path.endsWith('/api/community-stats')) return jsonResponse(null);
+		return null;
+	});
+	router.on(async (path, init) => {
+		if (path.endsWith('/api/operator-handoff') && init.method === 'POST') {
+			// The daemon's browser gate — assert the parts OUR code puts on
+			// the wire: application/json + Bearer. Same-origin Origin is
+			// attached by the REAL browser runtime on every POST fetch;
+			// jsdom's stubbed fetch has no such layer, so demanding it here
+			// would 403 every leg (it is verified in the live smoke pass).
+			const h = init.headers ?? {};
+			const ct = String(h['Content-Type'] ?? h['content-type'] ?? '');
+			if (!ct.startsWith('application/json')) {
+				return jsonResponse({ ok: false, error: 'gate refused' }, { status: 415 });
+			}
+			const auth = String(h['Authorization'] ?? h['authorization'] ?? '');
+			if (!auth.startsWith('Bearer ')) {
+				return jsonResponse({ ok: false, error: 'no token' }, { status: 401 });
+			}
+			if (gateArmed) {
+				gateArmed = false;
+				await handoffGate;
+			}
+			if (handoffFailOnce) {
+				handoffFailOnce = false;
+				return jsonResponse({ ok: false, error: 'operator app did not accept the handoff' }, { status: 502 });
+			}
+			return jsonResponse({ ok: true, url: 'http://127.0.0.1:8421/', code: 'feedface'.repeat(8) });
+		}
+		return null;
+	});
+	globalThis.fetch = router.fetch;
+	window.open = (u) => {
+		opened.push(String(u));
+		return null;
+	};
+
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(600); // probe + initial fetches
+
+	// Direction 1: ready → the button renders in the status header.
+	const btn = buttonByText('Operator');
+	check(!!btn, 'ready=true → Operator button renders');
+
+	// Click: the POST carries Origin + JSON + Bearer; the pending label
+	// swaps ON the button while the handoff is in flight.
+	gateArmed = true;
+	handoffGate = new Promise((r) => (releaseHandoff = r));
+	click(btn);
+	await sleep(250);
+	check(!!buttonByText('Opening…'), 'in-flight label on the button');
+	check(router.count('/api/operator-handoff') === 1, 'click POSTs /api/operator-handoff');
+	releaseHandoff();
+	await sleep(300);
+	check(
+		opened.length === 1 && opened[0] === 'http://127.0.0.1:8421/',
+		'success opens the RESPONSE url in a new tab',
+		opened.join(', ')
+	);
+	check(
+		grab().includes('paste this sign-in code') && grab().includes('feedface'.repeat(8)),
+		'the sign-in code renders inline for the console login paste'
+	);
+	check(!!buttonByText('Operator'), 'label restores after success');
+
+	// Operator-side failure: inline red line, button stays (retryable).
+	handoffFailOnce = true;
+	click(buttonByText('Operator'));
+	await sleep(300);
+	check(
+		grab().includes('operator app did not accept the handoff'),
+		'operator-side failure renders the server message inline'
+	);
+	check(!!buttonByText('Operator'), 'button stays after failure (retry, never a ghost)');
+	check(router.count('/api/operator-handoff') === 2, 'retry issues a fresh POST');
+
+	// Direction 2: the probe flips ready=false → the button ABSENTS on the
+	// next poll cycle (never a disabled ghost).
+	bridge = { detected: true, ready: false };
+	await sleep(2500); // one 2 s poll cycle + slack
+	check(!buttonByText('Operator'), 'ready=false → button absent (render gap, no ghost)');
+	check(!buttonByText('Opening…'), 'no pending residue after removal');
+	unmount(page);
+}
+
+if (PHASE === 'operator-tauri') {
+	// The button is WEB-ONLY by design (the handoff route is /api/*): the
+	// Tauri webview gets operator_bridge on get_status but must never
+	// render a click target that would fetch a route it does not have.
+	freshDom('http://tauri.localhost/');
+	// Minimal Tauri internals: detectMode flips to 'tauri'; transformCallback
+	// exists in the real runtime (the page's listen() needs it); invoke NEVER
+	// SETTLES so the tauri transport stays pending without unhandled
+	// rejections — this phase only asserts zero web fetches + no button.
+	let cbSeq = 0;
+	globalThis.window.__TAURI_INTERNALS__ = {
+		transformCallback: (cb) => {
+			cbSeq += 1;
+			globalThis.window[`_tauri_cb_${cbSeq}`] = cb;
+			return cbSeq;
+		},
+		invoke: () => new Promise(() => {})
+	};
+	const router = makeFetchRouter();
+	router.on((path, init) => {
+		if (path.endsWith('/api/status')) return jsonResponse({ ...statusFixture('running'), operator_bridge: { detected: true, ready: true } });
+		return null;
+	});
+	let fetched = 0;
+	globalThis.fetch = (input, init) => {
+		fetched += 1;
+		return router.fetch(input, init);
+	};
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(700);
+	check(!buttonByText('Operator'), 'tauri mode: ready=true but the button never renders');
+	check(fetched === 0, 'tauri mode: zero /api fetches', String(fetched));
+	unmount(page);
 }
 
 console.log(`PHASE(${PHASE}): ${passes}/${passes + failures.length} PASS`);
