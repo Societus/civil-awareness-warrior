@@ -727,9 +727,11 @@ impl AppState {
     }
 
     /// Resolve LH_* staging env the same way the lib's `Config::from_env`
-    /// does; real (non-dry) runs without R2/presign env are refused by
-    /// `Runner::new` with its own explanatory error.
-    fn staging_from_env(data_dir: &Path) -> StagingConfig {
+    /// does: presign template → direct R2 → Worker upload through the
+    /// configured coordinator (the volunteer default; no env vars or
+    /// storage credentials needed). Dry runs never reach this —
+    /// `build_config` pins them to local staging.
+    fn staging_from_env(coordinator_url: &str) -> StagingConfig {
         if let Ok(t) = std::env::var("LH_UPLOAD_PRESIGN_TEMPLATE") {
             if !t.trim().is_empty() && t.contains("{key}") {
                 return StagingConfig::PresignTemplate {
@@ -763,8 +765,11 @@ impl AppState {
                 };
             }
         }
-        StagingConfig::Local {
-            root: data_dir.join("staging"),
+        // VOLUN-STAGE default: blobs upload through the coordinator with the
+        // runner's existing credentials; the Worker derives storage keys
+        // server-side from the lease row.
+        StagingConfig::Worker {
+            coordinator_url: coordinator_url.to_string(),
         }
     }
 
@@ -788,7 +793,9 @@ impl AppState {
         if r2_ok {
             "staging: Cloudflare R2"
         } else {
-            "staging: not configured (real runs will refuse to start)"
+            // Worker transport via the configured coordinator — the default
+            // for real runs (VOLUN-STAGE), matching the lib's default.
+            "staging: coordinator upload"
         }
     }
 
@@ -831,7 +838,17 @@ impl AppState {
             concurrency: s.concurrency,
             work_dir: self.data_dir.clone(),
             rate_limit: None,
-            staging: Self::staging_from_env(&self.data_dir),
+            // Dry runs always stage locally (blobs stay on disk; manifests
+            // are written without submitting). Real runs resolve env
+            // overrides first, then default to Worker upload through the
+            // coordinator.
+            staging: if s.dry_run {
+                StagingConfig::Local {
+                    root: self.data_dir.join("staging"),
+                }
+            } else {
+                Self::staging_from_env(&s.coordinator_url)
+            },
             brave_api_key: std::env::var("LH_BRAVE_API_KEY")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
@@ -2862,6 +2879,90 @@ mod tests {
         };
         let merged_off = merge_settings(&current, &off);
         assert_eq!(merged_off.validate().unwrap_err().field, "capabilities");
+    }
+
+    /// VOLUN-STAGE parity with the lib: with no presign/R2 env, a real run
+    /// resolves to Worker staging through the configured coordinator. The
+    /// 0.1.7 regression shipped the lib fix but left this GUI copy defaulting
+    /// to Local, which `Runner::new` refuses with the "real runs stage blobs"
+    /// error.
+    #[test]
+    fn real_run_staging_defaults_to_worker_through_the_coordinator() {
+        std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
+        std::env::remove_var("LH_R2_BUCKET");
+        std::env::remove_var("LH_R2_ACCESS_KEY_ID");
+        std::env::remove_var("LH_R2_SECRET_ACCESS_KEY");
+        std::env::remove_var("LH_R2_ENDPOINT");
+        std::env::remove_var("LH_R2_ACCOUNT_ID");
+        assert!(
+            matches!(
+                AppState::staging_from_env("https://coordinator.test"),
+                StagingConfig::Worker { ref coordinator_url }
+                    if coordinator_url == "https://coordinator.test"
+            ),
+            "real runs with no env must default to Worker staging"
+        );
+    }
+
+    #[test]
+    fn presign_and_r2_env_still_override_the_worker_default() {
+        std::env::set_var("LH_UPLOAD_PRESIGN_TEMPLATE", "https://p.test/up/{key}");
+        assert!(matches!(
+            AppState::staging_from_env("https://coordinator.test"),
+            StagingConfig::PresignTemplate { .. }
+        ));
+        std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
+
+        std::env::set_var("LH_R2_BUCKET", "b");
+        std::env::set_var("LH_R2_ACCESS_KEY_ID", "ak");
+        std::env::set_var("LH_R2_SECRET_ACCESS_KEY", "sk");
+        std::env::set_var("LH_R2_ACCOUNT_ID", "acct");
+        assert!(matches!(
+            AppState::staging_from_env("https://coordinator.test"),
+            StagingConfig::R2 { .. }
+        ));
+        std::env::remove_var("LH_R2_BUCKET");
+        std::env::remove_var("LH_R2_ACCESS_KEY_ID");
+        std::env::remove_var("LH_R2_SECRET_ACCESS_KEY");
+        std::env::remove_var("LH_R2_ACCOUNT_ID");
+    }
+
+    #[test]
+    fn staging_mode_reports_dry_run_local_and_worker_default() {
+        std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
+        std::env::remove_var("LH_R2_BUCKET");
+        std::env::remove_var("LH_R2_ACCESS_KEY_ID");
+        std::env::remove_var("LH_R2_SECRET_ACCESS_KEY");
+        std::env::remove_var("LH_R2_ENDPOINT");
+        std::env::remove_var("LH_R2_ACCOUNT_ID");
+        let base = GuiSettings {
+            coordinator_url: "https://coordinator.test".to_string(),
+            public_key_hex: String::new(),
+            concurrency: 2,
+            dry_run: false,
+            capabilities: Capabilities {
+                examination: true,
+                ingest: true,
+                alt_source: false,
+                state_walk: false,
+                search: false,
+                classify: false,
+            },
+            schedule: ScheduleCfg::default(),
+            local_model: settings::LocalModelCfg::default(),
+            autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
+        };
+        assert_eq!(
+            AppState::staging_mode(&base),
+            "staging: coordinator upload",
+            "real runs no longer refuse to start without env"
+        );
+        let mut dry = base.clone();
+        dry.dry_run = true;
+        assert_eq!(AppState::staging_mode(&dry), "staging: local (dry run)");
     }
 
     #[test]
