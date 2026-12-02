@@ -253,10 +253,45 @@ button.danger {
 	font-size: 12.5px;
 }
 
-.toggle-row input[type='checkbox'] {
-	accent-color: var(--accent);
+/* Checkboxes are ENGINE-DRAWN (appearance: none), never the native theme
+   path: WebKitGTK's theme-rendered controls have a first-paint defect
+   class where the control stays invisible until the next damage event
+   (a click) — hit hardest on aarch64 GPU stacks (tauri-apps/tauri#9394
+   family; the deb/AppImage aarch64 first-boot report on the Settings ▸
+   Mode dry-run box). A drawn box composites through the same CSS-box
+   path as every other element in the dialog, so a control that renders
+   on x86_64 renders on ARM too. Geometry is explicit; the tick is an
+   inline-SVG background image (pseudo-elements do not render on input
+   elements). Tick colors bake the per-scheme --accent-contrast values —
+   SVG image resources cannot read CSS variables. */
+input[type='checkbox'] {
+	appearance: none;
+	-webkit-appearance: none;
 	width: 14px;
 	height: 14px;
+	margin: 0;
+	flex: 0 0 auto;
+	border: 1.5px solid var(--border-strong);
+	border-radius: 4px;
+	background-color: var(--input-bg);
+	background-position: center;
+	background-repeat: no-repeat;
+	background-size: 10px 10px;
+	vertical-align: middle;
+}
+
+input[type='checkbox']:checked {
+	border-color: var(--accent);
+	background-color: var(--accent);
+	/* white tick — mirrors --accent-contrast on the light-scheme accent */
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.5l2.5 2.5 4.5-6' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: dark) {
+	input[type='checkbox']:checked {
+		/* dark tick — mirrors --accent-contrast on the dark-scheme accent */
+		background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.5l2.5 2.5 4.5-6' fill='none' stroke='%2306282b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+	}
 }
 
 .banner {
@@ -574,9 +609,6 @@ footer {
 }
 
 .cap-row input[type='checkbox'] {
-	accent-color: var(--accent);
-	width: 14px;
-	height: 14px;
 	margin-top: 2px;
 }
 

@@ -39,7 +39,7 @@
 // Run with:      node --conditions=browser .harness/web.mjs
 import { spawnSync } from 'node:child_process';
 
-const PHASES = ['page', 'lockflow', 'lockscreen', 'lockfirst', 'lockfirst-methodless', 'lockfirst-demo-fallback', 'webhost', 'dialog', 'operator', 'operator-tauri'];
+const PHASES = ['page', 'lockflow', 'lockscreen', 'lockfirst', 'lockfirst-methodless', 'lockfirst-demo-fallback', 'webhost', 'dialog', 'operator', 'operator-tauri', 'startlabels'];
 const phaseArg = process.argv.find((a) => a.startsWith('--phase='));
 
 if (!phaseArg) {
@@ -933,6 +933,82 @@ if (PHASE === 'operator-tauri') {
 	await sleep(700);
 	check(!buttonByText('Operator'), 'tauri mode: ready=true but the button never renders');
 	check(fetched === 0, 'tauri mode: zero /api fetches', String(fetched));
+	unmount(page);
+}
+
+if (PHASE === 'startlabels') {
+	// OC-RT-04 defense-in-depth (ARM first-boot checkbox card, t_f9da39ab):
+	// the Start control must state the mode OUTSIDE the checkbox — dry-run
+	// wording when dry_run is true (or unknown), LIVE wording when persisted
+	// dry_run=false, never silently as dry. Tauri-stubbed mount with a real
+	// user path: the main-window #dryrun checkbox's onchange saves through
+	// invoke('save_settings') and the page's own refresh() re-reads status,
+	// so the assertions ride the exact flow a volunteer drives. The stubbed
+	// backend mirrors the save into scripted state; phase flips are scripted
+	// between clicks because a fresh boot sits in idle, not running.
+	freshDom('http://tauri.localhost/');
+	let cbSeq = 0;
+	/** @type {{ phase: string, dry_run: boolean }} */
+	let scripted = { phase: 'idle', dry_run: true };
+	globalThis.window.__TAURI_INTERNALS__ = {
+		transformCallback: (cb) => {
+			cbSeq += 1;
+			globalThis.window[`_tauri_cb_${cbSeq}`] = cb;
+			return cbSeq;
+		},
+		invoke: /** @param {string} cmd @param {any} [args] */ (cmd, args) => {
+			if (cmd === 'get_status') {
+				return Promise.resolve({
+					...statusFixture(scripted.phase),
+					dry_run: scripted.dry_run,
+					operator_bridge: { detected: false, ready: false }
+				});
+			}
+			if (cmd === 'get_settings_view') {
+				return Promise.resolve({ ...viewFixture(), dry_run: scripted.dry_run });
+			}
+			if (cmd === 'save_settings') {
+				scripted.dry_run = Boolean(args?.input?.dry_run);
+				return Promise.resolve(null);
+			}
+			return Promise.resolve(null);
+		}
+	};
+	const { mount, unmount } = await import('svelte');
+	const { default: Page } = await import('./page.client.js');
+	const page = mount(Page, { target: document.getElementById('app') });
+	await sleep(700);
+	const startBtn = document.querySelector('button.primary');
+	check(!!startBtn, 'idle first boot: primary button rendered');
+	check(
+		startBtn?.textContent.trim() === 'Start (dry run — submits nothing)',
+		'idle dry_run=true: label states dry run',
+		startBtn?.textContent.trim() ?? 'none'
+	);
+	const dryBox = document.querySelector('#dryrun');
+	check(!!dryBox && dryBox.checked === true, 'idle dry_run=true: checkbox rendered checked');
+	dryBox?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	await sleep(600);
+	check(
+		startBtn?.textContent.trim() === 'Start (LIVE — will submit results)',
+		'saved dry_run=false reads LIVE on the button, never as dry',
+		startBtn?.textContent.trim() ?? 'none'
+	);
+	scripted.phase = 'error';
+	dryBox?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	await sleep(600);
+	check(
+		startBtn?.textContent.trim() === 'Retry (dry run — submits nothing)',
+		'error dry_run=true: Retry states dry run',
+		startBtn?.textContent.trim() ?? 'none'
+	);
+	dryBox?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+	await sleep(600);
+	check(
+		startBtn?.textContent.trim() === 'Retry (LIVE — will submit results)',
+		'error dry_run=false: Retry states LIVE',
+		startBtn?.textContent.trim() ?? 'none'
+	);
 	unmount(page);
 }
 

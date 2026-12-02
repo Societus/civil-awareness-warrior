@@ -349,6 +349,62 @@ const unregOk = unregMsg.includes('identity removed locally') && goneView.client
 console.log('UNREGISTER:', unregOk ? 'credentials gone, client_id=null' : `NO (${unregMsg})`);
 if (!unregOk) failures.push('unregister path broken');
 
+// ── engine-drawn checkboxes (ARM first-boot fix, t_f9da39ab) ────────────────
+// jsdom cannot tell us what WebKitGTK paints, so the CSS contract is asserted
+// at the source: every checkbox must be drawn by the engine (appearance:none
+// + explicit geometry + a :checked tick via background-image) and never ride
+// the native theme path (accent-color on a checkbox rule is the old path's
+// fingerprint). The DOM half asserts the controls + label association still
+// exist after the fix (a11y: for= must not regress).
+import { readFileSync } from 'node:fs';
+const cssSource = readFileSync(new URL('../src/app.css', import.meta.url), 'utf8');
+const checkboxRule = cssSource.match(/input\[type='checkbox'\]\s*\{([^}]*)\}/);
+const checkedRule = cssSource.match(/input\[type='checkbox'\]:checked\s*\{([^}]*)\}/);
+const cbBody = checkboxRule?.[1] ?? '';
+console.log(
+	'CSS-CHECKBOX-ENGINE-DRAWN:',
+	checkboxRule && /appearance:\s*none/.test(cbBody) && /width:\s*14px/.test(cbBody) && /height:\s*14px/.test(cbBody)
+		? 'yes (appearance:none + explicit 14px geometry)'
+		: `NO (${checkboxRule ? 'rule lacks appearance/geometry' : 'rule not found'})`
+);
+if (!checkboxRule || !/appearance:\s*none/.test(cbBody) || !/width:\s*14px/.test(cbBody) || !/height:\s*14px/.test(cbBody))
+	failures.push('checkbox base rule is not engine-drawn (native theme path regression)');
+console.log(
+	'CSS-CHECKBOX-CHECKED-TICK:',
+	checkedRule && /background-image/.test(checkedRule[1]) ? 'yes (:checked carries an SVG tick)' : 'NO'
+);
+if (!checkedRule || !/background-image/.test(checkedRule[1]))
+	failures.push(':checked rule lost the background-image tick');
+const nativeCbRules = cssSource
+	.split('\n')
+	.map((line) => line.includes('checkbox') && line.includes('accent-color'))
+	.filter(Boolean).length;
+console.log('CSS-CHECKBOX-NATIVE-PATH:', nativeCbRules === 0 ? 'absent' : `found on ${nativeCbRules} line(s)`);
+if (nativeCbRules !== 0) failures.push('a checkbox rule still carries accent-color (native theme path)');
+
+// Checkbox controls + label association survive (a11y contract: for= ids).
+// The dialog was closed by the previous section — reopen it through the gear
+// (the real user path) before asserting the dialog-side controls.
+gear.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+await sleep(400);
+const dlgDry = document.querySelector('#dlg-dryrun');
+const dlgDryLabel = document.querySelector('label[for="dlg-dryrun"]');
+console.log(
+	'DIALOG-DRYRUN-CONTROL:',
+	dlgDry && dlgDryLabel ? 'yes (input + label[for] association)' : `NO (input=${!!dlgDry} label=${!!dlgDryLabel})`
+);
+if (!dlgDry || !dlgDryLabel) failures.push('settings dialog dry-run control or its label[for] missing');
+const dashDry = document.querySelector('#dryrun');
+const dashDryLabel = document.querySelector('label[for="dryrun"]');
+console.log(
+	'DASHBOARD-DRYRUN-CONTROL:',
+	dashDry && dashDryLabel ? 'yes (input + label[for] association)' : `NO (input=${!!dashDry} label=${!!dashDryLabel})`
+);
+if (!dashDry || !dashDryLabel) failures.push('dashboard dry-run control or its label[for] missing');
+// Leave the UI state as the following checks expect it: dialog closed.
+document.querySelector('.scrim')?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+await sleep(300);
+
 // ── operator button absent in demo mode (CAW-BRIDGE-2) ─────────────────────
 // The demo status carries no operator_bridge, and the button is
 // web-dashboard-only anyway: it must never render on the demo preview.
