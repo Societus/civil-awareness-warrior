@@ -112,10 +112,12 @@ impl Runner {
         // (submitted blob keys must exist in R2 for verification to fetch them).
         if !opts.dry_run {
             match cfg.staging {
-                StagingConfig::PresignTemplate { .. } | StagingConfig::R2 { .. } => {}
+                StagingConfig::PresignTemplate { .. }
+                | StagingConfig::R2 { .. }
+                | StagingConfig::Worker { .. } => {}
                 StagingConfig::Local { .. } => bail!(
-                    "real runs stage blobs to R2; configure LH_R2_* or \
-                     LH_UPLOAD_PRESIGN_TEMPLATE (or use --dry-run for local staging)"
+                    "real runs stage blobs through the coordinator or R2; \
+                     configure LH_R2_* or LH_UPLOAD_PRESIGN_TEMPLATE, or use --dry-run for local staging"
                 ),
             }
         }
@@ -516,7 +518,14 @@ async fn lease_round(
         ),
         state.cfg.rate_limit,
     ));
-    let stager = match build_stager(&state.cfg.staging, state.source_http.clone()) {
+    let stager = match build_stager(
+        &state.cfg.staging,
+        state.source_http.clone(),
+        &creds_snapshot.client_id,
+        &creds_snapshot.auth_token,
+        &lease.lease_id,
+        &lease.staging_upload_prefix,
+    ) {
         Ok(s) => Arc::new(CountingStager {
             inner: s,
             stats: state.stats.clone(),
@@ -743,7 +752,7 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("local staging must be refused for real runs"),
         };
-        assert!(err.to_string().contains("real runs stage blobs to R2"));
+        assert!(err.to_string().contains("real runs stage blobs"));
     }
 
     #[test]

@@ -591,7 +591,8 @@ async fn fail_token_gate_correct_200_wrong_401() {
 async fn contract_refresh_serves_verifiable_contract() {
     let server = MockServer::start().await;
     let chunk_id = "11111111-2222-4333-8444-555566667774";
-    let contract = signed_contract_value(chunk_id, "ingest", "stage/raw/ingest/wi/55011/lease-4/", 0);
+    let contract =
+        signed_contract_value(chunk_id, "ingest", "stage/raw/ingest/wi/55011/lease-4/", 0);
     Mock::given(method("GET"))
         .and(path(format!("/v1/chunk/{chunk_id}/contract")))
         .respond_with(ResponseTemplate::new(200).set_body_json(contract))

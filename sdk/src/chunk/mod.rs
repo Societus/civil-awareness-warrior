@@ -173,10 +173,7 @@ pub(crate) const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 /// or broken source can never make us buffer an unbounded body in memory.
 /// Returns a clear [`FailureType::ClientError`] when the source exceeds the
 /// cap. Transport errors mid-stream map to the usual transport failure.
-async fn read_capped_body<B, S>(
-    mut stream: S,
-    url: &str,
-) -> Result<Vec<u8>, ChunkFailure>
+async fn read_capped_body<B, S>(mut stream: S, url: &str) -> Result<Vec<u8>, ChunkFailure>
 where
     S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
     B: AsRef<[u8]>,
@@ -360,10 +357,9 @@ mod tests {
         let over = vec![0u8; MAX_BODY_BYTES as usize + 1];
         Mock::given(method("GET"))
             .and(path("/oversized"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                over.clone(),
-                "application/octet-stream",
-            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(over.clone(), "application/octet-stream"),
+            )
             .mount(&server)
             .await;
         let ctx = test_ctx();
@@ -394,10 +390,7 @@ mod tests {
         let body = b"small page";
         Mock::given(method("GET"))
             .and(path("/small"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                body.to_vec(),
-                "text/plain",
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body.to_vec(), "text/plain"))
             .mount(&server)
             .await;
         let ctx = test_ctx();
@@ -423,10 +416,8 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/redirect"))
             .respond_with(
-                ResponseTemplate::new(302).insert_header(
-                    "Location",
-                    format!("{}/final", target.uri()),
-                ),
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/final", target.uri())),
             )
             .mount(&source)
             .await;
@@ -434,10 +425,7 @@ mod tests {
         // it would return 200 with this body.
         Mock::given(method("GET"))
             .and(path("/final"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                b"target".to_vec(),
-                "text/plain",
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(b"target".to_vec(), "text/plain"))
             .mount(&target)
             .await;
         let ctx = test_ctx();
@@ -451,6 +439,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!err.details.is_empty(), "redirect must be refused, not followed");
+        assert!(
+            !err.details.is_empty(),
+            "redirect must be refused, not followed"
+        );
     }
 }
