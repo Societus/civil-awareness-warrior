@@ -65,7 +65,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use axum::extract::{ConnectInfo, Extension, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -367,6 +367,11 @@ pub(crate) fn build_router(dash: Arc<DashboardState>) -> Router {
         .route("/auth/lock", post(api_auth_lock))
         .route("/auth/register/options", post(api_auth_register_options))
         .route("/auth/register/complete", post(api_auth_register_complete))
+        // Explicit body cap (CodeQL rust/unsafe-deserialization hardening):
+        // every POST body is a tiny JSON document (password, WebAuthn
+        // ceremony, run action). 64 KiB bounds parse work far below axum's
+        // 2 MiB default — oversized bodies fail before deserialization.
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(dash.clone(), token_gate))
         .with_state(dash.clone());
 
@@ -1940,6 +1945,39 @@ mod tests {
                 body["error"].as_str().expect("err msg").contains("start"),
                 "error names the accepted actions"
             );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// The 64 KiB body cap bites: an oversized POST is refused 413 BEFORE
+    /// deserialization (CodeQL rust/unsafe-deserialization hardening),
+    /// while normal-sized bodies still reach the handler (400 unknown
+    /// action, not 413).
+    #[test]
+    fn body_cap_rejects_oversized_post_bodies() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join("lhc-webdash-bodycap-test");
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(st, vec![], "").await;
+            let origin = loopback_origin(srv.port);
+
+            let oversized = format!("{{\"action\":\"start\",\"pad\":\"{}\"}}", "x".repeat(80 * 1024));
+            let r = browser_post(&srv, Some(origin.as_str()), "application/json", &oversized).await;
+            assert_eq!(
+                r.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body over 64 KiB must be refused before parsing"
+            );
+
+            // Control: a small body passes the cap and hits the handler.
+            let r = browser_post(&srv, Some(origin.as_str()), "application/json", r#"{nope"#).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "small bodies still parse");
 
             let _ = std::fs::remove_dir_all(&dir);
         });
