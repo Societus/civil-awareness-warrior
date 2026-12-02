@@ -176,7 +176,7 @@ function settingsView(s) {
 		web_dashboard_host: s.web_dashboard_host ?? '',
 		staging_mode: s.dry_run
 			? 'staging: local (dry run)'
-			: 'staging: not configured (real runs will refuse to start)',
+			: 'staging: coordinator upload',
 		public_key_configured: true, // the demo seed pretends a contract key is configured
 		public_key_tail: 'e8a1c4',
 		data_dir: '/demo/app-data',
@@ -336,7 +336,7 @@ export function makeDemoStatus(tickSecs) {
 		schedule_enabled: schedule.enabled,
 		schedule_in_window: inWindow,
 		total_runtime_secs: PAST_SESSIONS_SECS + uptime_secs,
-		staging: settings.dry_run ? 'staging: local (dry run)' : 'staging: not configured (real runs will refuse to start)',
+		staging: settings.dry_run ? 'staging: local (dry run)' : 'staging: coordinator upload',
 		credentials_present: loadCreds() != null,
 		client_id: loadCreds()?.client_id ?? null,
 		stats: {
