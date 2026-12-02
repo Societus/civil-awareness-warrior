@@ -531,13 +531,167 @@ impl BlobStager for LocalStager {
 }
 
 // ---------------------------------------------------------------------------
+// Worker-mediated stager (default transport)
+// ---------------------------------------------------------------------------
+
+/// Maximum size of a single blob sent to the coordinator, in bytes.
+/// The tracker caps one blob at 8 MiB; larger blobs are refused client-side
+/// with an error naming the cap. Existing page-oriented staging keeps
+/// individual blobs well under this limit.
+pub const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Worker-mediated blob transport: uploads/downloads blobs through the
+/// coordinator instead of direct R2/presign access.
+///
+/// The Worker derives the storage key server-side from the lease row, so
+/// the client sends only `(lease_id, blob_name, bytes)` — never a prefix
+/// or storage credential. Credentials come from the runner's existing
+/// registered identity (`client_id` + `auth_token`), not from env vars.
+pub struct WorkerStager {
+    http: reqwest::Client,
+    coordinator: Url,
+    client_id: String,
+    /// `auth_token` is a credential: never logged, sent only to the
+    /// coordinator.
+    auth_token: String,
+    lease_id: String,
+    /// The lease's `staging_upload_prefix`, stripped from blob keys before
+    /// sending — the prefix never rides from the client.
+    staging_prefix: String,
+}
+
+impl WorkerStager {
+    pub fn new(
+        http: reqwest::Client,
+        coordinator: &str,
+        client_id: &str,
+        auth_token: &str,
+        lease_id: &str,
+        staging_prefix: &str,
+    ) -> Result<WorkerStager, StageError> {
+        let coordinator = Url::parse(coordinator)
+            .map_err(|e| StageError::BadKey(format!("invalid coordinator URL: {e}")))?;
+        Ok(WorkerStager {
+            http,
+            coordinator,
+            client_id: client_id.to_string(),
+            auth_token: auth_token.to_string(),
+            lease_id: lease_id.to_string(),
+            staging_prefix: staging_prefix.to_string(),
+        })
+    }
+
+    /// Build `{coordinator}/v1/upload?lease_id={lease_id}&blob={blob}`.
+    /// The `blob` value is the key with the lease prefix stripped — the
+    /// prefix never rides from the client.
+    fn upload_url(&self, blob: &str) -> Url {
+        let mut url = self.coordinator.clone();
+        url.path_segments_mut()
+            .expect("coordinator URL has no path")
+            .extend(["v1", "upload"]);
+        url.query_pairs_mut()
+            .append_pair("lease_id", &self.lease_id)
+            .append_pair("blob", blob);
+        url
+    }
+
+    /// Strip the lease prefix from a full blob key, returning the blob name
+    /// to send to the Worker. Panics if the key doesn't start with the
+    /// prefix (programming error — keys are always built by `put_zstd`).
+    fn blob_name<'a>(&self, key: &'a str) -> &'a str {
+        key.strip_prefix(&self.staging_prefix)
+            .expect("blob key does not start with lease staging prefix")
+    }
+
+    fn auth_headers(&self) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "X-LH-Client-Id",
+            self.client_id.parse().expect("client id is header-safe"),
+        );
+        headers.insert(
+            "X-LH-Auth-Token",
+            self.auth_token.parse().expect("auth token is header-safe"),
+        );
+        headers
+    }
+}
+
+#[async_trait]
+impl BlobStager for WorkerStager {
+    async fn put_object(
+        &self,
+        key: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), StageError> {
+        if bytes.len() as u64 > MAX_BLOB_BYTES {
+            return Err(StageError::BadKey(format!(
+                "blob exceeds 8 MiB client cap ({} bytes > {MAX_BLOB_BYTES}); refused — \
+                 split into page-sized pieces upstream or reduce the blob size",
+                bytes.len()
+            )));
+        }
+        let blob = self.blob_name(key);
+        let url = self.upload_url(blob);
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers())
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(StageError::Http {
+            status,
+            body: body.chars().take(512).collect(),
+        })
+    }
+
+    async fn get_object(&self, key: &str) -> Result<Vec<u8>, StageError> {
+        let blob = self.blob_name(key);
+        let url = self.upload_url(blob);
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(resp.bytes().await?.to_vec());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(StageError::Http {
+            status,
+            body: body.chars().take(512).collect(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Construction from config
 // ---------------------------------------------------------------------------
 
 /// Build the stager matching the resolved [`crate::config::StagingConfig`].
+///
+/// `client_id`/`auth_token` are the runner's registered credentials, used
+/// only by the `Worker` transport. `lease_id` and `staging_prefix` are the
+/// current lease's values, used by `Worker` to bind uploads to the lease
+/// and to strip the prefix from blob keys before sending (the prefix never
+/// rides from the client). Other transports ignore them.
 pub fn build_stager(
     cfg: &crate::config::StagingConfig,
     http: reqwest::Client,
+    client_id: &str,
+    auth_token: &str,
+    lease_id: &str,
+    staging_prefix: &str,
 ) -> Result<std::sync::Arc<dyn BlobStager>, StageError> {
     match cfg {
         crate::config::StagingConfig::PresignTemplate { url_template } => Ok(std::sync::Arc::new(
@@ -555,6 +709,16 @@ pub fn build_stager(
             access_key_id,
             secret_access_key,
         )?)),
+        crate::config::StagingConfig::Worker { coordinator_url } => {
+            Ok(std::sync::Arc::new(WorkerStager::new(
+                http,
+                coordinator_url,
+                client_id,
+                auth_token,
+                lease_id,
+                staging_prefix,
+            )?))
+        }
         crate::config::StagingConfig::Local { root } => {
             Ok(std::sync::Arc::new(LocalStager::new(root.clone())))
         }
@@ -592,9 +756,7 @@ pub fn validate_blob_key(prefix: &str) -> Result<(), StageError> {
     }
     for b in prefix.bytes() {
         if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'/') {
-            tracing::warn!(
-                "staging prefix has invalid byte {b:?}: {prefix}; rejecting lease"
-            );
+            tracing::warn!("staging prefix has invalid byte {b:?}: {prefix}; rejecting lease");
             return Err(StageError::BadKey(format!(
                 "staging prefix has invalid byte {b:?}: {prefix}"
             )));
@@ -609,9 +771,7 @@ pub fn validate_blob_key(prefix: &str) -> Result<(), StageError> {
     }
     for seg in body.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            tracing::warn!(
-                "staging prefix has empty or dot segment: {prefix}; rejecting lease"
-            );
+            tracing::warn!("staging prefix has empty or dot segment: {prefix}; rejecting lease");
             return Err(StageError::BadKey(format!(
                 "staging prefix has empty or dot segment: {prefix}"
             )));
@@ -745,16 +905,16 @@ mod tests {
     #[test]
     fn validate_blob_key_rejects_invalid_prefixes() {
         let invalid = [
-            "stage\\\\raw\\\\ingest",   // backslash (Windows traversal)
-            "C:\\\\staging",           // drive-absolute Windows path
-            "c:/mix",                  // colon
-            "stage/../escape",         // .. segment
-            "stage/./raw",             // . segment
-            "stage/raw/..",            // trailing ..
-            "stage//raw",              // empty segment
-            "/stage/raw",              // leading empty segment
-            "Stage/raw",               // uppercase
-            "stage/RAW",               // uppercase
+            "stage\\\\raw\\\\ingest", // backslash (Windows traversal)
+            "C:\\\\staging",          // drive-absolute Windows path
+            "c:/mix",                 // colon
+            "stage/../escape",        // .. segment
+            "stage/./raw",            // . segment
+            "stage/raw/..",           // trailing ..
+            "stage//raw",             // empty segment
+            "/stage/raw",             // leading empty segment
+            "Stage/raw",              // uppercase
+            "stage/RAW",              // uppercase
         ];
         for prefix in invalid {
             assert!(
@@ -768,10 +928,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_zstd_rejects_invalid_prefix() {
-        let dir = std::env::temp_dir().join(format!(
-            "lh-zstd-bad-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lh-zstd-bad-{}", std::process::id()));
         let stager = LocalStager::new(&dir);
         let err = put_zstd(&stager, "stage\\\\bad\\\\prefix", "x.zst", b"hi")
             .await
@@ -780,5 +937,186 @@ mod tests {
         // Nothing was staged under the bad prefix.
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------------------------------------------------------------------------
+    // WorkerStager tests (fake HTTP transport via wiremock)
+    // ---------------------------------------------------------------------------
+
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn worker_stager(server: &MockServer, lease_id: &str, prefix: &str) -> WorkerStager {
+        WorkerStager::new(
+            reqwest::Client::new(),
+            server.uri().as_str(),
+            "test-client-id",
+            "test-auth-token",
+            lease_id,
+            prefix,
+        )
+        .unwrap()
+    }
+
+    /// POST /v1/upload with lease_id + blob query, X-LH-Client-Id / X-LH-Auth-Token
+    /// headers, raw bytes as body — 200 on success.
+    #[tokio::test]
+    async fn worker_stager_put_sends_route_query_headers_and_body() {
+        let server = MockServer::start().await;
+        let lease_id = "lease-abc-123";
+        let prefix = "stage/raw/ingest/wi/55011/lease-abc-123/";
+        let blob_name = "pages/0000.zst";
+        let body = b"raw blob payload";
+
+        Mock::given(method("POST"))
+            .and(path("/v1/upload"))
+            .and(query_param("lease_id", lease_id))
+            .and(query_param("blob", blob_name))
+            .and(header("X-LH-Client-Id", "test-client-id"))
+            .and(header("X-LH-Auth-Token", "test-auth-token"))
+            .and(header("content-type", "application/zstd"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let stager = worker_stager(&server, lease_id, prefix);
+        let key = format!("{prefix}{blob_name}");
+        stager
+            .put_object(&key, "application/zstd", body.to_vec())
+            .await
+            .unwrap();
+    }
+
+    /// GET /v1/upload with same query + headers — 200 returns the stored bytes.
+    #[tokio::test]
+    async fn worker_stager_get_sends_route_query_headers_and_returns_bytes() {
+        let server = MockServer::start().await;
+        let lease_id = "lease-def-456";
+        let prefix = "stage/raw/ingest/wi/55011/lease-def-456/";
+        let blob_name = "pages/0000.zst";
+        let expected = b"stored blob bytes";
+
+        Mock::given(method("GET"))
+            .and(path("/v1/upload"))
+            .and(query_param("lease_id", lease_id))
+            .and(query_param("blob", blob_name))
+            .and(header("X-LH-Client-Id", "test-client-id"))
+            .and(header("X-LH-Auth-Token", "test-auth-token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(expected.to_vec(), "application/zstd"),
+            )
+            .mount(&server)
+            .await;
+
+        let stager = worker_stager(&server, lease_id, prefix);
+        let key = format!("{prefix}{blob_name}");
+        let got = stager.get_object(&key).await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    /// Blobs over the 8 MiB client cap are refused with an error naming the cap.
+    #[tokio::test]
+    async fn worker_stager_rejects_blob_over_8mib_cap() {
+        let server = MockServer::start().await;
+        let lease_id = "lease-cap-test";
+        let prefix = "stage/raw/ingest/wi/55011/lease-cap-test/";
+        let stager = worker_stager(&server, lease_id, prefix);
+
+        let oversized = vec![0u8; (MAX_BLOB_BYTES as usize) + 1];
+        let key = format!("{prefix}pages/0000.zst");
+        let err = stager
+            .put_object(&key, "application/zstd", oversized)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("8 MiB") && msg.contains("cap"),
+            "cap error must name the 8 MiB limit, got: {msg}"
+        );
+    }
+
+    /// A blob exactly at the 8 MiB cap is accepted (boundary check).
+    #[tokio::test]
+    async fn worker_stager_accepts_blob_at_8mib_cap() {
+        let server = MockServer::start().await;
+        let lease_id = "lease-boundary";
+        let prefix = "stage/raw/ingest/wi/55011/lease-boundary/";
+        let blob_name = "pages/0000.zst";
+
+        Mock::given(method("POST"))
+            .and(path("/v1/upload"))
+            .and(query_param("lease_id", lease_id))
+            .and(query_param("blob", blob_name))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let stager = worker_stager(&server, lease_id, prefix);
+        let key = format!("{prefix}{blob_name}");
+        let exactly_cap = vec![0u8; MAX_BLOB_BYTES as usize];
+        stager
+            .put_object(&key, "application/zstd", exactly_cap)
+            .await
+            .unwrap();
+    }
+
+    /// lease_id from the live lease is bound into the upload query param.
+    #[tokio::test]
+    async fn worker_stager_uses_lease_id_from_lease() {
+        let server = MockServer::start().await;
+        let lease_id = "lease-00000000-0000-4000-8000-000000000001";
+        let prefix = format!("stage/raw/ingest/wi/55011/{lease_id}/");
+        let blob_name = "pages/0000.zst";
+
+        Mock::given(method("POST"))
+            .and(path("/v1/upload"))
+            .and(query_param("lease_id", lease_id))
+            .and(query_param("blob", blob_name))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let stager = WorkerStager::new(
+            reqwest::Client::new(),
+            server.uri().as_str(),
+            "cid",
+            "tok",
+            lease_id,
+            &prefix,
+        )
+        .unwrap();
+        let key = format!("{prefix}{blob_name}");
+        stager
+            .put_object(&key, "application/zstd", b"x".to_vec())
+            .await
+            .unwrap();
+    }
+
+    /// Non-200 statuses map to StageError::Http with status and body.
+    #[tokio::test]
+    async fn worker_stager_maps_error_statuses() {
+        let server = MockServer::start().await;
+        let lease_id = "lease-err";
+        let prefix = "stage/raw/ingest/wi/55011/lease-err/";
+        let blob_name = "pages/0000.zst";
+
+        Mock::given(method("POST"))
+            .and(path("/v1/upload"))
+            .and(query_param("lease_id", lease_id))
+            .and(query_param("blob", blob_name))
+            .respond_with(ResponseTemplate::new(401).set_body_raw(b"unauthorized", "text/plain"))
+            .mount(&server)
+            .await;
+
+        let stager = worker_stager(&server, lease_id, prefix);
+        let key = format!("{prefix}{blob_name}");
+        let err = stager
+            .put_object(&key, "application/zstd", b"x".to_vec())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StageError::Http { status, .. } if status == 401),
+            "expected Http 401, got {err:?}"
+        );
     }
 }

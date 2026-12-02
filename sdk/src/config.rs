@@ -144,6 +144,13 @@ pub enum StagingConfig {
         access_key_id: String,
         secret_access_key: String,
     },
+    /// Worker-mediated upload via the coordinator (`POST /v1/upload` with
+    /// `lease_id` + `blob` query params and `X-LH-Client-Id` /
+    /// `X-LH-Auth-Token` headers). The Worker derives the storage key
+    /// server-side from the lease row; the client sends only
+    /// `(lease_id, blob_name, bytes)`. No storage credentials or env vars
+    /// are required — this is the default transport for volunteers.
+    Worker { coordinator_url: String },
     /// Write blobs under a local directory (offline inspection / dry runs).
     Local { root: PathBuf },
 }
@@ -246,7 +253,7 @@ impl Config {
             Err(_) => None,
         };
 
-        let staging = staging_from_env(&work_dir)?;
+        let staging = staging_from_env(&work_dir, &coordinator_url)?;
         let brave_api_key = std::env::var("LH_BRAVE_API_KEY")
             .ok()
             .filter(|s| !s.is_empty());
@@ -400,9 +407,7 @@ pub fn load_credentials_for(
     if per_host.exists() {
         return read_credentials_file(&per_host);
     }
-    if credentials_host_tag(coordinator_url)
-        == credentials_host_tag(LEGACY_DEFAULT_COORDINATOR)
-    {
+    if credentials_host_tag(coordinator_url) == credentials_host_tag(LEGACY_DEFAULT_COORDINATOR) {
         let legacy = work_dir.join("credentials.json");
         if legacy.exists() {
             return read_credentials_file(&legacy);
@@ -439,8 +444,8 @@ pub fn save_credentials(
     Ok(path)
 }
 
-fn staging_from_env(work_dir: &Path) -> Result<StagingConfig, ConfigError> {
-    // 1. Presign template wins if present.
+fn staging_from_env(_work_dir: &Path, coordinator_url: &str) -> Result<StagingConfig, ConfigError> {
+    // 1. Presign template wins if present (operator override).
     if let Ok(t) = std::env::var("LH_UPLOAD_PRESIGN_TEMPLATE") {
         if !t.trim().is_empty() {
             if !t.contains("{key}") {
@@ -454,7 +459,7 @@ fn staging_from_env(work_dir: &Path) -> Result<StagingConfig, ConfigError> {
             });
         }
     }
-    // 2. Direct R2 (S3 API) when bucket + keys are configured.
+    // 2. Direct R2 (S3 API) when bucket + keys are configured (operator override).
     let bucket = std::env::var("LH_R2_BUCKET").ok().filter(|s| !s.is_empty());
     let ak = std::env::var("LH_R2_ACCESS_KEY_ID")
         .ok()
@@ -485,12 +490,12 @@ fn staging_from_env(work_dir: &Path) -> Result<StagingConfig, ConfigError> {
             secret_access_key: sk,
         });
     }
-    // 3. Local staging root (the default; used by dry runs and offline
-    // tests). Lives under the work dir so blobs land next to credentials
-    // and manifests, regardless of the process cwd. Real runs require the
-    // PresignTemplate or R2 config above and refuse Local staging.
-    Ok(StagingConfig::Local {
-        root: work_dir.join("staging"),
+    // 3. NEW DEFAULT: Worker-mediated upload via the coordinator. No env
+    // vars or storage credentials required — the runner's existing
+    // credentials (client_id + auth_token) are used, and the Worker
+    // derives storage keys server-side from the lease row.
+    Ok(StagingConfig::Worker {
+        coordinator_url: coordinator_url.to_string(),
     })
 }
 
@@ -622,7 +627,13 @@ mod tests {
 
         // Same host: adopted. A different coordinator: NOTHING loads —
         // switching the URL can never replay host A's token to host B.
-        assert_eq!(load_credentials_for(&dir, host_a).unwrap().unwrap().client_id, "a");
+        assert_eq!(
+            load_credentials_for(&dir, host_a)
+                .unwrap()
+                .unwrap()
+                .client_id,
+            "a"
+        );
         assert!(load_credentials_for(&dir, host_b).unwrap().is_none());
         // Same host, explicit default port: still the same identity.
         assert_eq!(
@@ -651,7 +662,10 @@ mod tests {
             .unwrap()
             .expect("legacy adopted");
         assert_eq!(adopted.client_id, "legacy-c");
-        assert!(dir.join("credentials.json").exists(), "adoption never deletes legacy data");
+        assert!(
+            dir.join("credentials.json").exists(),
+            "adoption never deletes legacy data"
+        );
 
         // Any other coordinator: ignored outright — no read, no send, and
         // the file is left untouched (Unregister is the only deleter).
@@ -674,7 +688,84 @@ mod tests {
             "fresh-c",
             "per-host file wins once it exists"
         );
-        assert!(dir.join("credentials.json").exists(), "legacy file still untouched");
+        assert!(
+            dir.join("credentials.json").exists(),
+            "legacy file still untouched"
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Staging config selection order
+    // ---------------------------------------------------------------------------
+
+    /// With no LH_UPLOAD_PRESIGN_TEMPLATE or LH_R2_* env vars, staging defaults
+    /// to Worker via the configured coordinator — no storage credentials needed.
+    #[test]
+    fn staging_from_env_defaults_to_worker() {
+        std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
+        std::env::remove_var("LH_R2_BUCKET");
+        std::env::remove_var("LH_R2_ACCESS_KEY_ID");
+        std::env::remove_var("LH_R2_SECRET_ACCESS_KEY");
+        std::env::remove_var("LH_R2_ENDPOINT");
+        std::env::remove_var("LH_R2_ACCOUNT_ID");
+
+        let cfg = staging_from_env(
+            Path::new("/tmp/lhc-staging-default-test"),
+            "https://tracker.example.org",
+        )
+        .unwrap();
+        assert!(
+            matches!(cfg, StagingConfig::Worker { ref coordinator_url } if coordinator_url == "https://tracker.example.org"),
+            "expected Worker default"
+        );
+    }
+
+    /// LH_UPLOAD_PRESIGN_TEMPLATE is an operator override that wins over the Worker default.
+    #[test]
+    fn staging_from_env_presign_template_wins() {
+        std::env::set_var(
+            "LH_UPLOAD_PRESIGN_TEMPLATE",
+            "https://presign.example.org/upload/{key}",
+        );
+        std::env::remove_var("LH_R2_BUCKET");
+        std::env::remove_var("LH_R2_ACCESS_KEY_ID");
+        std::env::remove_var("LH_R2_SECRET_ACCESS_KEY");
+
+        let cfg = staging_from_env(
+            Path::new("/tmp/lhc-staging-presign-test"),
+            "https://tracker.example.org",
+        )
+        .unwrap();
+        assert!(
+            matches!(cfg, StagingConfig::PresignTemplate { ref url_template } if url_template == "https://presign.example.org/upload/{key}"),
+            "expected PresignTemplate"
+        );
+        std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
+    }
+
+    /// LH_R2_* env vars are an operator override that wins over the Worker default.
+    #[test]
+    fn staging_from_env_r2_wins() {
+        std::env::set_var("LH_R2_BUCKET", "my-bucket");
+        std::env::set_var("LH_R2_ACCESS_KEY_ID", "access-key");
+        std::env::set_var("LH_R2_SECRET_ACCESS_KEY", "secret-key");
+        std::env::set_var("LH_R2_ACCOUNT_ID", "acct123");
+        std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
+
+        let cfg = staging_from_env(
+            Path::new("/tmp/lhc-staging-r2-test"),
+            "https://tracker.example.org",
+        )
+        .unwrap();
+        assert!(
+            matches!(cfg, StagingConfig::R2 { ref bucket, ref access_key_id, .. }
+                if bucket == "my-bucket" && access_key_id == "access-key"),
+            "expected R2"
+        );
+        std::env::remove_var("LH_R2_BUCKET");
+        std::env::remove_var("LH_R2_ACCESS_KEY_ID");
+        std::env::remove_var("LH_R2_SECRET_ACCESS_KEY");
+        std::env::remove_var("LH_R2_ACCOUNT_ID");
     }
 }

@@ -418,9 +418,13 @@ mod tests {
         assert!(load_signing_key_pem("   \n  ").is_err());
         assert!(load_signing_key_pem("not a key at all").is_err());
         // Well-formed PEM armoring under the wrong tag names the expectation.
-        let openssh = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----";
+        let openssh =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----";
         let err = load_signing_key_pem(openssh).unwrap_err();
-        assert!(err.contains("PKCS#8"), "error should name the expected format: {err}");
+        assert!(
+            err.contains("PKCS#8"),
+            "error should name the expected format: {err}"
+        );
     }
 
     /// Canonical-JSON byte-match against the operator seeding tool
