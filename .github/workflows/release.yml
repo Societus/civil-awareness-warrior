@@ -127,6 +127,14 @@ jobs:
             artifact_globs: |
               gui/src-tauri/target/release/bundle/**/*.deb
               gui/src-tauri/target/release/bundle/**/*.AppImage
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            bundles: deb,appimage
+            tauri_extra: ""
+            rust_targets: ""
+            artifact_globs: |
+              gui/src-tauri/target/release/bundle/**/*.deb
+              gui/src-tauri/target/release/bundle/**/*.AppImage
           - name: windows
             os: windows-latest
             bundles: nsis
@@ -164,7 +172,7 @@ jobs:
           targets: ${{ matrix.rust_targets }}
 
       - name: Linux system deps (webkit2gtk / tray / bundler tools)
-        if: matrix.name == 'linux'
+        if: startsWith(matrix.name, 'linux')
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
