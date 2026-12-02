@@ -473,15 +473,16 @@
 	/** @returns {string} */
 	function primaryLabel() {
 		if (runPending) return runPending;
-		return phase === 'running'
-			? 'Pause'
-			: phase === 'stopping'
-				? 'Pausing…'
-				: phase === 'paused'
-					? 'Resume'
-					: phase === 'error'
-						? 'Retry'
-						: 'Start';
+		if (phase === 'running') return 'Pause';
+		if (phase === 'stopping') return 'Pausing…';
+		if (phase === 'paused') return 'Resume';
+		// OC-RT-04 defense-in-depth: state the mode OUTSIDE the checkbox so
+		// mode stays legible even if the control fails to render. Undefined
+		// reads as dry run; persisted dry_run=false must read as LIVE and is
+		// never silently presented as dry.
+		const dry = status?.dry_run ?? view?.dry_run ?? true;
+		const tag = dry ? 'dry run — submits nothing' : 'LIVE — will submit results';
+		return phase === 'error' ? `Retry (${tag})` : `Start (${tag})`;
 	}
 
 	/** @param {Event & { currentTarget: HTMLInputElement }} e */
