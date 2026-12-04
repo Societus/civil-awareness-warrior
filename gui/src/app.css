@@ -804,3 +804,139 @@ details[open] summary {
 	flex-direction: column;
 	gap: 8px;
 }
+
+/* update notices (UPD-D) */
+
+.update-banner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	border: 1px solid var(--err);
+	color: var(--err);
+	border-radius: 8px;
+	padding: 7px 10px;
+	font-size: 12px;
+	overflow-wrap: break-word;
+}
+
+.update-banner-btn {
+	font-size: 11px;
+	padding: 4px 8px;
+	border-radius: 6px;
+	color: var(--err);
+	border-color: var(--err);
+	white-space: nowrap;
+}
+
+.update-banner-btn:hover:not(:disabled) {
+	border-color: var(--err);
+}
+
+.update-strip {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--panel);
+	padding: 7px 10px;
+	font-size: 12px;
+	overflow-wrap: break-word;
+}
+
+.pill.update-pill {
+	color: var(--warn);
+	border-color: var(--warn);
+}
+
+.update-strip-text {
+	flex: 1;
+	color: var(--muted);
+}
+
+.update-strip-text b {
+	color: var(--text);
+}
+
+.update-link-note {
+	margin: 0;
+	color: var(--warn);
+}
+
+/* the loud security modal shares the settings overlay's skeleton; the
+   panel sits above it (z-index 60) so the alert wins when both are up */
+.update-overlay {
+	position: fixed;
+	inset: 0;
+	background: rgba(15, 23, 42, 0.5);
+	display: flex;
+	justify-content: center;
+	padding: 10px;
+	z-index: 60;
+}
+
+.update-panel {
+	position: relative;
+	z-index: 61;
+	width: 100%;
+	max-width: 340px;
+	max-height: 100%;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	background: var(--panel);
+	border: 1px solid var(--border-strong);
+	border-radius: 12px;
+	padding: 12px 14px;
+	box-shadow: 0 8px 24px rgba(15, 23, 42, 0.25);
+}
+
+.update-panel-loud {
+	border: 2px solid var(--err);
+}
+
+.update-panel:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
+}
+
+.update-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.update-head h2 {
+	margin: 0;
+	font-size: 13px;
+	font-weight: 700;
+	letter-spacing: 0.01em;
+}
+
+.update-panel-loud .update-head h2 {
+	color: var(--err);
+}
+
+.update-body p {
+	margin: 0 0 6px;
+	font-size: 12.5px;
+	overflow-wrap: break-word;
+}
+
+.update-result {
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	padding: 6px 8px;
+	font-size: 12px;
+	color: var(--muted);
+}
+
+.update-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+	margin-top: 2px;
+}

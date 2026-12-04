@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import SettingsDialog from '#lib/SettingsDialog.svelte';
 	import LockScreen from '#lib/LockScreen.svelte';
+	import UpdateNotice from '#lib/UpdateNotice.svelte';
 	import { detectMode, captureBootstrapToken, clearSession, getTokens, setSession, api, apiData } from '#lib/transport.js';
 	import {
 		makeDemoStatus,
@@ -621,6 +622,11 @@
 	{#if isWeb && webState === 'locked'}
 		<LockScreen flags={lockFlags} onUnlocked={onWebUnlocked} />
 	{:else}
+		<!-- UPD-D: Tauri transport only — the update module is wrapper-binary
+		     only, so web dashboard and demo transports have nothing to show. -->
+		{#if inTauri}
+			<UpdateNotice />
+		{/if}
 		{#if error || status?.error}
 			<div class="banner" role="alert">{error || status.error}</div>
 		{:else if note}
