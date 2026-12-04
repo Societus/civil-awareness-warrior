@@ -1,0 +1,5 @@
+# Python tooling (tools/update-pack): bytecode
+__pycache__/
+
+# Throwaway TEST keys written by tests/run_update_pack.py — never commit key material
+tests/.tmp/

@@ -1,0 +1,503 @@
+# CAW update manifest + approver roster — format specification (v1)
+
+**Status:** normative. Produced by `tools/update-pack/update_pack.py` (UPD-B). Consumed by the
+wrapper's updater (UPD-C). Design context: `~/.hermes/plans/2026-12-04-caw-update-system.md`
+§3 (update procedure), §6 (trust — approver signatures, key rotation).
+
+**Rule of this document:** anything the wrapper verifies is defined *here*, byte-exactly. If the
+tool and this document disagree, this document wins and the tool has a bug. The test runner
+(`tests/run_update_pack.py`) pins every rule below, including two known-answer vectors (§3, §5.4)
+that any independent implementation must reproduce.
+
+Two documents travel the update channel:
+
+| Document      | Purpose                                                            | Signed by                                   |
+|---------------|--------------------------------------------------------------------|---------------------------------------------|
+| **manifest**  | one update: version, files + hashes, categories, security, rotation | release key **and** approver quorum (§7)    |
+| **roster**    | who the approvers are: key IDs + public keys, monotonic `seq`       | release key (optional approver co-signatures) |
+
+Both are JSON objects made of a **core** plus a `signatures` envelope. The core is what gets
+signed; the envelope carries the signatures over it.
+
+---
+
+## 1. Terms and conventions
+
+- **MUST / MUST NOT / SHOULD** carry their usual normative weight. "Refuse" = treat the document
+  as untrusted: do not act on it, log, keep the current version (plan §3.4).
+- *Fail closed.* Every check below is a conjunction. One failure = the document is refused, even
+  if every other check passed.
+- **Fail closed on the unexpected.** Unknown keys, wrong types, non-integer numbers, duplicate
+  keys: all refused. A verifier that silently ignores a key it does not recognise is reading a
+  different document from the one that was approved.
+- Identifiers, hex strings and paths are **case-sensitive ASCII** unless stated otherwise.
+
+---
+
+## 2. Signature scheme (byte-exact)
+
+The scheme is the one already proven for chunk contracts (`caw-issue-chunks.py` ⇄ the tracker's
+`auth.ts`). One scheme across chunk contracts, manifests and rosters.
+
+### 2.1 Signed string
+
+```
+signed_string = DOMAIN ":" canonical_json(core)
+```
+
+| Document | `DOMAIN`                      |
+|----------|-------------------------------|
+| manifest | `caw-update-manifest/v1`      |
+| roster   | `caw-approver-roster/v1`      |
+
+- `core` = the document object with its `signatures` member removed. Nothing else is removed.
+- The domain tag is a domain-separation prefix: a roster core can never be replayed as a manifest
+  core (or as a chunk contract) because the signed bytes differ.
+- The document's `schema` member MUST equal its `DOMAIN` (checked before anything else).
+
+### 2.2 Canonical JSON
+
+Applied recursively to `core`:
+
+| Rule                    | Definition                                                                 |
+|-------------------------|----------------------------------------------------------------------------|
+| Whitespace              | None. Separators are `,` and `:` only.                                     |
+| Object keys             | Sorted ascending by **UTF-16 code unit** (what JS `Object.keys().sort()` produces). Identical to byte order for the ASCII keys this format uses (§2.4). |
+| Arrays                  | Order preserved; never sorted.                                             |
+| Non-ASCII characters    | Emitted raw (UTF-8), never `\u`-escaped.                                    |
+| `/`                     | Never escaped.                                                             |
+| `"` `\`                 | Escaped as `\"` `\\`.                                                      |
+| Control chars U+0000–001F | `\b \f \n \r \t` short forms; others `\u00xx` — **cannot occur** (forbidden, §2.4). |
+| Numbers                 | JSON integers only (§2.4): decimal digits, no fraction, no exponent, no leading `-` (all values are ≥ 0). |
+| Booleans                | `true` / `false`.                                                          |
+| `null`                  | Never inside a core. Appears only in an unsigned envelope (`release: null`). |
+
+Reference implementation (Python, `update_pack.py`): `canonical_json()`.
+
+### 2.3 Payload, signature, keys
+
+| Item          | Encoding                                                                                      |
+|---------------|-----------------------------------------------------------------------------------------------|
+| payload bytes | UTF-8 encoding of `signed_string`                                                             |
+| signature     | ed25519 over the payload bytes (PureDSA, no hashing by the caller — `openssl pkeyutl -rawin`); **raw 64 bytes**, written as **128 lowercase hex** |
+| public key    | ed25519 raw 32 bytes, written as **64 lowercase hex**                                        |
+
+Private keys are PEM files with mode `0600`. Only `openssl` ever reads them.
+
+Every signature in a document — release key and approvers alike — is over the **identical**
+`signed_string`. An approver's signature is a co-signature of the same core, not of the
+release-key-signed envelope.
+
+### 2.4 Cross-serializer constraints (why the rules exist)
+
+The wrapper re-creates `signed_string` from the *parsed* document. Three stacks parse the same
+file (Python at issue time, Rust in the wrapper, JS if a tool ever reads it), so the format
+forbids every input on which their serializations would differ:
+
+| Constraint                                    | Enforced by the format                      | Without it                                                                 |
+|-----------------------------------------------|---------------------------------------------|---------------------------------------------------------------------------|
+| Object keys are ASCII                         | fixed key set (§4.1, §5.1), all ASCII       | UTF-16 order ≠ byte order for keys mixing U+E000–FFFF with astral chars   |
+| No `Cc` control characters in any string      | validator + path charset                    | hygiene: a control character in a signed path/identifier is a display-spoofing vector (reviewer sees one string, machine acts on another). Not a byte-agreement issue — all three stacks escape C0 identically and emit DEL/C1 raw |
+| No lone surrogates                            | UTF-8 input                                 | not representable in UTF-8                                                |
+| Numbers are integers in `[0, 2^53 − 1]`       | validator                                   | JS loses precision above 2^53; `5.0` renders as `5` in JS, `5.0` in Python |
+| No duplicate keys                             | issuer refuses; verifiers SHOULD refuse     | parsers disagree on which value wins                                       |
+| No unknown keys                               | validator                                   | a verifier that drops a key verifies a different document                  |
+
+### 2.5 Canonical JSON in the wrapper (Rust)
+
+**Reuse `sdk::crypto::canonical_json`** — the chunk-contract verifier's implementation. Do not
+write a parallel one. For every document that satisfies §2.4 it produces exactly the bytes of
+§2.2: `keys.sort()` on `String` is byte order (= UTF-16 order for ASCII keys); `write_json_string`
+escapes `"`, `\`, `\b \f \n \r \t`, other C0 controls as lowercase `\u00xx`, and emits everything
+else raw — identical to Python's `ensure_ascii=False`; integers print as decimal. *(Verified
+Dec 4 2026 with a throwaway sdk integration test, bare-metal Linux x86_64: `canonical_json`
+reproduces the §3 signed string byte-for-byte, `parse_public_key_hex` + ed25519-dalek verifies its
+signature, and the float-folding case below behaves exactly as described.)*
+
+**One divergence to design around.** `sdk::crypto::canonical_json` folds integer-valued floats
+(`7.0`, `1e2` → `7`, `100`) to match `JSON.stringify`; the issuer's Python does not. Valid
+documents never contain a float (§2.4), so issued documents are unaffected. But an attacker who
+rewrites a signed `"size": 7` as `"size": 7.0` produces a document that canonicalises to the same
+bytes in the wrapper and therefore **passes the signature check**. The wrapper's structural
+validation MUST therefore require every number to be a JSON integer
+(`serde_json::Number::is_u64()` and `≤ 2^53 − 1`) *before acting on the document* — type-check the
+parsed document; do not rely on the signature to reject it. Add that exact case to the wrapper's
+tests.
+
+(`serde_json::to_string(&Value)` with the `preserve_order` feature off is byte-equivalent for
+valid documents and does not fold floats — but a second implementation is worse than reuse.
+`serde_json::Value` accepts duplicate keys, last wins; rejecting them is RECOMMENDED, not required
+for safety, since the signature covers the parsed object.)
+
+---
+
+## 3. Worked vector (manifest)
+
+Core:
+
+```json
+{"categories":["rules"],"files":[{"category":"rules","path":"rules/us-az/rules.json","sha256":"9d80fd5b8b1e66e0eb1a8f15644749bbdcb6304691b9d3de20aa4010cdac2bc1","size":7}],"issued_at":1764900000000,"schema":"caw-update-manifest/v1","security":false,"version":"0.1.10"}
+```
+
+Signed string (exactly these bytes, UTF-8; note key order `categories, files, issued_at, schema,
+security, version` and, inside `files[0]`, `category, path, sha256, size`):
+
+```
+caw-update-manifest/v1:{"categories":["rules"],"files":[{"category":"rules","path":"rules/us-az/rules.json","sha256":"9d80fd5b8b1e66e0eb1a8f15644749bbdcb6304691b9d3de20aa4010cdac2bc1","size":7}],"issued_at":1764900000000,"schema":"caw-update-manifest/v1","security":false,"version":"0.1.10"}
+```
+
+| Item            | Value                                                                                                                           |
+|-----------------|---------------------------------------------------------------------------------------------------------------------------------|
+| public key      | `baf56e2890eaf440132e3e087cefdc71c89799ec1aae1608d920688a0a7f0418`                                                              |
+| signature       | `4f79e41da19d1e84136a355bbd607eaf8b4941b9d2325ed8ce336844fac0ae6b0bf20bbf6e9b08a2ebe36cac1fa55425336261c8ecb0b8ba2aa5f7dc0ec69408` |
+| sha256(payload) | `6131fac9e9ea25dcdeaaedac71732ebb1841b5aec9de35fc592458ac03a05db6` (the *core digest*, §10)                                      |
+
+Produced with a throwaway TEST key (discarded). An implementation that reproduces the signed
+string and accepts this signature has the scheme right.
+
+---
+
+## 4. Update manifest
+
+### 4.1 Core members
+
+| Member       | Type                | Required | Rules                                                                                                   |
+|--------------|---------------------|----------|---------------------------------------------------------------------------------------------------------|
+| `schema`     | string              | yes      | Exactly `caw-update-manifest/v1`.                                                                        |
+| `version`    | string              | yes      | `MAJOR.MINOR.PATCH`: three decimal integers, no leading zeros (except `0`), nothing else. Compared as the integer triple (§10). |
+| `issued_at`  | integer             | yes      | Unix **milliseconds**, `0..2^53−1`. Informational/audit only. There is deliberately **no expiry**: volunteers may be offline for weeks; ordering is by `version`, never by time. |
+| `security`   | boolean             | yes      | `true` = security update → loud notice (plan §5). MUST be `true` when `key_rotation` is present.          |
+| `categories` | array of identifiers| yes      | Sorted ascending, unique. MUST equal the sorted set of `files[].category`. MAY be empty only when `files` is empty (rotation-only manifest). MUST NOT contain `resolver` (plan §8). |
+| `files`      | array of objects    | yes      | See 4.2. Sorted ascending by `path` (byte order). Paths unique and unique case-insensitively. MAY be empty only when `key_rotation` is present. |
+| `key_rotation` | object            | no       | See 4.3.                                                                                                |
+
+*Identifier* = `^[a-z0-9][a-z0-9_-]{0,31}$` (lowercase ASCII letter or digit, then lowercase letters,
+digits, `_`, `-`; 1–32 chars). Used for category names and approver key IDs.
+
+No other members are permitted.
+
+### 4.2 `files[]` entry
+
+Exactly four members:
+
+| Member     | Type    | Rules                                                                                                   |
+|------------|---------|---------------------------------------------------------------------------------------------------------|
+| `path`     | string  | Relative, `/`-separated, **at least two segments**. See path rules below.                               |
+| `category` | string  | An identifier. MUST equal the first path segment. MUST be in `categories`.                               |
+| `sha256`   | string  | 64 lowercase hex — SHA-256 of the file's bytes.                                                         |
+| `size`     | integer | File length in bytes, `0..2^53−1`.                                                                       |
+
+**Path rules** (each violation = refuse the manifest):
+
+- At least `<category>/<file>`; no leading `/`, no trailing `/`, no empty segment, no `\`.
+- Total length ≤ 512; each segment matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` — so: no
+  dotfiles, no `.` or `..`, no spaces, no non-ASCII (NFC/NFD drift between macOS and Linux),
+  no control characters.
+- No segment ends with `.` (Windows silently strips it).
+- No segment whose stem (before the first `.`) is a Windows device name, case-insensitively:
+  `con prn aux nul com1..com9 lpt1..lpt9`.
+- Paths MUST be unique **case-insensitively** across the list (Windows/macOS filesystems).
+
+Content layout on the build side mirrors this: `<content-dir>/<category>/<relative path>`. The
+packer refuses symlinks (files and directories), special files, hidden files, and any file whose
+category is outside the operator's allowlist.
+
+### 4.3 `key_rotation` (optional)
+
+Exactly one member:
+
+| Member             | Type   | Rules                                                   |
+|--------------------|--------|---------------------------------------------------------|
+| `new_release_key`  | string | 64 lowercase hex — the NEXT release public key. MUST differ from the key that signed this manifest. |
+
+Presence forces `security: true` (rotation shows the loud notice, plan §6). Procedure and chain
+semantics: §8.
+
+### 4.4 `signatures` envelope
+
+```json
+"signatures": {
+  "release":   null | { "key": "<64 hex>", "signature": "<128 hex>" },
+  "approvers": [ { "key_id": "<identifier>", "key": "<64 hex>", "signature": "<128 hex>" }, ... ]
+}
+```
+
+| Member              | Rules                                                                                                         |
+|---------------------|---------------------------------------------------------------------------------------------------------------|
+| `release`           | `null` in an unsigned manifest. Otherwise `key` = the raw public key that made `signature`. The verifier MUST check `key` equals the currently-held release key **and** that the signature verifies. |
+| `approvers`         | Sorted ascending by `key_id`, unique `key_id`. Each entry: `key` = the raw public key that made `signature`; MUST equal the roster's key for `key_id`. May be empty (then quorum fails unless the roster is empty — which is itself invalid). |
+
+Exactly these two members; no others.
+
+### 4.5 File form
+
+The tool writes the document pretty-printed (`indent=2`, keys sorted, trailing `\n`). **File
+formatting is not significant and MUST NOT be relied upon**: a verifier canonicalises the parsed
+core (§2.2). Re-serialising a manifest with any whitespace or key order leaves it valid.
+
+### 4.6 Example (signed, one approver)
+
+```json
+{
+  "categories": ["rules"],
+  "files": [
+    {
+      "category": "rules",
+      "path": "rules/us-az/rules.json",
+      "sha256": "9d80fd5b8b1e66e0eb1a8f15644749bbdcb6304691b9d3de20aa4010cdac2bc1",
+      "size": 7
+    }
+  ],
+  "issued_at": 1764900000000,
+  "key_rotation": { "new_release_key": "97364cbc50f2ee0eda63a6e8d0a1b04a3c42ba53ebd6e3960558dc5bb07ec01a" },
+  "schema": "caw-update-manifest/v1",
+  "security": true,
+  "signatures": {
+    "approvers": [
+      {
+        "key": "98fe8bd180e6cb61d855d48665e32b46deecd4869d0e0390efc596518a9fb932",
+        "key_id": "alice",
+        "signature": "<128 hex: alice's signature over the SAME signed string>"
+      }
+    ],
+    "release": {
+      "key": "baf56e2890eaf440132e3e087cefdc71c89799ec1aae1608d920688a0a7f0418",
+      "signature": "<128 hex: release signature over the signed string>"
+    }
+  },
+  "version": "0.1.10"
+}
+```
+
+(Shows every member including an optional `key_rotation`; the signatures are elided here — the
+verifiable vector is §3.)
+
+---
+
+## 5. Approver roster
+
+### 5.1 Core members
+
+| Member       | Type                | Required | Rules                                                                                                         |
+|--------------|---------------------|----------|---------------------------------------------------------------------------------------------------------------|
+| `schema`     | string              | yes      | Exactly `caw-approver-roster/v1`.                                                                               |
+| `seq`        | integer             | yes      | `≥ 1`. Monotonic: the wrapper MUST refuse a roster whose `seq` is lower than the one it already holds (§8.2). |
+| `issued_at`  | integer             | yes      | Unix milliseconds, `0..2^53−1`. Informational.                                                                 |
+| `approvers`  | array of objects    | yes      | Non-empty. Sorted ascending by `key_id`. `key_id` unique; **`key` unique** (one key listed twice would inflate the quorum count). Each entry has exactly `key_id` (identifier) and `key` (64 lowercase hex). |
+
+No other members are permitted.
+
+### 5.2 `signatures` envelope
+
+Same shape as §4.4: `release` (never `null` in a roster the wrapper accepts) and `approvers`
+(optional approver **co-signatures** over the identical roster signed string — §8.3).
+
+### 5.3 Structural rules (refuse the roster on any violation)
+
+- All of §5.1; all of §2.4; no duplicate keys; no unknown keys.
+- `signatures.release.key` MUST equal the currently-held release key and the signature MUST verify.
+  *A rotation therefore requires re-signing the roster under the new key (§8.1 step 4).*
+- The currently-held release key MUST NOT appear among `approvers[].key`. One key must never be
+  able to satisfy both signatures.
+- If co-signatures are present (§8.3), each `key_id` MUST be a member of the roster that
+  *governs the replacement* (the current one), its `key` MUST equal that roster's key, and its
+  signature MUST verify — otherwise refuse.
+
+### 5.4 Worked vector (roster)
+
+Core:
+
+```json
+{"approvers":[{"key":"98fe8bd180e6cb61d855d48665e32b46deecd4869d0e0390efc596518a9fb932","key_id":"alice"},{"key":"6dac4730e9a73bdf1dcba97ac8d604e2889fd45ee434f40a15f49b0db7085d24","key_id":"bob"}],"issued_at":1764900000000,"schema":"caw-approver-roster/v1","seq":1}
+```
+
+Signed string (note: inside each approver object `key` sorts before `key_id`):
+
+```
+caw-approver-roster/v1:{"approvers":[{"key":"98fe8bd180e6cb61d855d48665e32b46deecd4869d0e0390efc596518a9fb932","key_id":"alice"},{"key":"6dac4730e9a73bdf1dcba97ac8d604e2889fd45ee434f40a15f49b0db7085d24","key_id":"bob"}],"issued_at":1764900000000,"schema":"caw-approver-roster/v1","seq":1}
+```
+
+| Item            | Value                                                                                                                           |
+|-----------------|---------------------------------------------------------------------------------------------------------------------------------|
+| public key      | `97364cbc50f2ee0eda63a6e8d0a1b04a3c42ba53ebd6e3960558dc5bb07ec01a`                                                              |
+| signature       | `1643cbcdd36511662e01815e162a986bc57d2b90b6f8fdfbfe469137d93ee59330477ea73cb4b693933d1706791f79a6a51971eca84757f098887c1d78999b00` |
+| sha256(payload) | `6108dbfbffa0d3e89a7005ce8f69cc8908dd3abb9d5ab0f87e154400ef19b4c3`                                                                |
+
+---
+
+## 6. Verification algorithm — manifest (normative)
+
+Inputs: manifest document, roster document, `current_release_key` (the key the wrapper holds
+now), optional `known_categories` (the wrapper's built-in set).
+
+1. **Parse** strictly: UTF-8 JSON object; refuse duplicate keys (RECOMMENDED) and non-finite
+   numbers (MUST).
+2. **Structure** (§4.1–4.4, §2.4). Any problem → refuse.
+3. **Signed string** `S = "caw-update-manifest/v1:" + canonical_json(core)`.
+4. **Rotation sanity.** If `key_rotation` is present and `new_release_key == current_release_key`
+   → refuse (no-op rotation is never legitimate).
+5. **Release signature.** `signatures.release` MUST be present, its `key` MUST equal
+   `current_release_key`, and ed25519(`key`, UTF-8(`S`), `signature`) MUST verify. Else refuse.
+6. **Roster.** Verify the roster (§5.3) under the same `current_release_key`: structure,
+   release signature. Apply the wrapper's `seq` monotonicity rule (§8.2). Else refuse.
+7. **Approver signatures.** For each `signatures.approvers[i]`: `key_id` MUST be in the roster,
+   `key` MUST equal the roster's key for that `key_id`, and the signature MUST verify over
+   UTF-8(`S`). Count **distinct** valid `key_id`s. Any entry that fails is a refusal, not a
+   skip (the document contains an invalid signature record).
+8. **Quorum** (§7): `valid_count ≥ required(len(roster.approvers))`. Else refuse.
+9. **Categories.** Every `categories[i]` MUST be in `known_categories`; MUST NOT be `resolver`.
+   Unknown category = new function = new version: do not load, show notice (plan §3.5).
+10. **Result.** All passed → the core is trusted. If `key_rotation` is present: persist
+    `new_release_key` as the release key **now** (after step 5 verified under the old key) and
+    show the security notice. Continue with the plan's download step (§3.6): fetch every
+    `files[i].path`, verify `sha256` (MUST; `size` SHOULD be checked first as a cheap reject),
+    then the atomic pointer switch (§3.7).
+
+Reference implementation: `verify_manifest()` in `update_pack.py`; its report lines map 1:1 to
+these steps.
+
+---
+
+## 7. Quorum
+
+Fixed wrapper logic (plan §6, resolved decision Dec 4 2026). **Not** manifest data. The release
+key cannot lower it.
+
+```
+n         = number of approvers in the (verified) roster
+required  = 1  if n ≤ 4
+            2  if n ≥ 5
+valid     = distinct roster members with a verifying signature over S
+accept    = valid ≥ required
+```
+
+| Roster size | 1 | 2 | 3 | 4 | 5 | 6 | … |
+|-------------|---|---|---|---|---|---|---|
+| Required    | 1 | 1 | 1 | 1 | 2 | 2 | 2 |
+
+- Extra valid approver signatures beyond `required` are fine.
+- The same approver listed twice counts once (and is refused as a duplicate anyway).
+- A roster with zero approvers is structurally invalid (refused); it could never satisfy quorum.
+- The release key's own signature never counts toward `valid`.
+
+---
+
+## 8. Key rotation, roster replacement, and the trust note
+
+### 8.1 Rotation procedure (issuer)
+
+1. Generate the new release key by hand (§9). Never through chat or this tool.
+2. Build the rotation manifest: `manifest-build --rotate-to-key <new pub> [--content-dir …]`.
+   `security` is forced to `true`. A rotation can ride with a content update or stand alone
+   (`files: []`).
+3. `sign` with the **current** release key (`--expect-key <current pub>` guards against the wrong
+   key). The signer refuses a rotation that names its own key.
+4. `co-sign` to quorum (approvers confirm the *core digest* printed by the dry run matches what
+   they reviewed).
+5. **Re-sign the roster under the new key**: `roster-sign --key <new key>`. The wrapper verifies
+   the roster under the key it holds *now* (§5.3), so the published roster must carry the new
+   key's signature from the moment the rotation is adopted. `seq` need not change for this.
+6. Commit the rotation record (manifest + roster) to the repo — history stays auditable (plan §6).
+7. Publish: rotation manifest, then subsequent manifests signed with the new key.
+
+### 8.2 Chain semantics (wrapper)
+
+- A client at K1 verifies rotation R1 (K1→K2) with K1, adopts K2, and from then on verifies the
+  manifest **and** the roster with K2. R2 (K2→K3) verifies only under K2. A client that missed R1
+  cannot accept R2 — it must receive rotations in order; the host serves them as versioned
+  updates.
+- Rotation manifests carry a `version` and are subject to the same **no-downgrade** rule as any
+  manifest (plan §3.5). Serving an old rotation to a client that has already moved past its
+  version is refused as a downgrade.
+- The binary pins the first key only; storage holds the adopted key (plan §6).
+- A stolen release key alone cannot rotate: the rotation manifest still needs approver quorum.
+
+### 8.3 Roster replacement — trust note and the stronger policy
+
+Plan §6 specifies that *the release key signs the roster*. Read literally, that means a stolen
+release key alone can publish a new roster containing only an attacker-controlled approver key,
+then satisfy both signatures by itself — defeating the two-key rule without a rotation. The
+`seq` monotonicity rule (§5.1) stops *rollback* of the roster, not *replacement*.
+
+This format therefore carries optional **approver co-signatures on the roster**
+(`signatures.approvers`, §5.2), and the tool enforces the stronger policy when asked:
+
+```
+roster-sign --roster v2.json --key <release> --current-roster v1.json \
+            --approver-key <current approver> [--approver-key <second current approver>]
+```
+
+- Co-signers MUST be members of the **current** roster (v1), at v1's quorum; `seq` MUST increase.
+  A new approver cannot co-sign the roster that adds them — they can co-sign the *next* one.
+- The tool refuses to write a roster that does not meet this when `--current-roster` is given.
+- `verify-roster --current-roster v1.json` evaluates it.
+
+**Decision for UPD-C (flagged by UPD-B):** the wrapper SHOULD require roster co-signatures at
+the current roster's quorum for any roster with `seq > 1` (the first roster is established at
+the key ceremony). This costs no format change; it is policy only. If the human prefers the
+plan's literal rule, the wrapper ignores `signatures.approvers` on rosters — and the finding
+above stands as an accepted risk. The red-team card (UPD-RT) should confirm either way.
+
+---
+
+## 9. Key ceremony (manual — never through chat, never through `keygen`)
+
+`keygen` makes **TEST keys only**: it refuses any output directory without a `test`/`tmp` path
+component and writes a `.TEST-KEY` marker beside every key it creates. Real keys are generated
+by hand, on the operator's machine, with `openssl` alone:
+
+```sh
+umask 077
+openssl genpkey -algorithm ed25519 -out release.pem        # release key
+openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   # public key (64 hex)
+```
+
+- Keys live in `0600` PEM files; the tool refuses looser modes (`--allow-loose-key` exists for odd
+  filesystems only).
+- Public halves are public: the release public key is pinned in the wrapper binary; approver
+  public keys go into the roster (`roster-build --approvers FILE`, `key_id <64-hex>` per line).
+- Roster v1 is signed with `roster-sign --key release.pem --expect-key <release pub>`.
+- Private keys never pass through chat, tools, logs or any repo (plan §10, human step).
+
+---
+
+## 10. Division of responsibility
+
+| Concern                                                     | Owner        | Where it is defined            |
+|-------------------------------------------------------------|--------------|--------------------------------|
+| Canonical JSON, signed string, signature encoding           | this spec    | §2 — both sides implement; wrapper reuses `sdk::crypto::canonical_json` (§2.5) |
+| Document structure + structural rules                       | this spec    | §4, §5 — both sides implement  |
+| Release signature, roster check, approver signatures, quorum| this spec    | §6, §7 — both sides implement  |
+| Core digest (`sha256(payload)`) for reviewer confirmation   | tool         | printed by build/sign dry runs |
+| Category allowlist file, content hashing, path rules on disk| tool         | `manifest-build`               |
+| Refusing `resolver`, unsafe paths, release key in roster, no-op rotation, rotation without `security` | tool | `update_pack.py` (and the spec rules, which the wrapper also enforces) |
+| `version` ordering + no-downgrade                           | **wrapper**  | plan §3.5; triple compare      |
+| Roster `seq` monotonicity                                   | **wrapper**  | §5.1, §8.2                     |
+| Built-in known-category set; refusing unknown categories    | **wrapper**  | plan §3.5; §6 step 9           |
+| Download + per-file `sha256`/`size` verification, atomic switch, delete-after-clean-run | **wrapper** | plan §3.6–3.7 |
+| Persisting the adopted release key; serving rotations in order | **wrapper** / host | §8.2                    |
+| Notices (silent / badge / loud security modal)              | **wrapper**  | plan §5; `security` flag       |
+| Where files are downloaded from (URL layout)                | host (UPD-F) | manifest is location-independent; files are identified by `path` |
+
+---
+
+## 11. Tool ↔ spec cross-reference
+
+| Spec rule                                   | `update_pack.py`                                         | Test(s) in `tests/run_update_pack.py` |
+|---------------------------------------------|---------------------------------------------------------|---------------------------------------|
+| Canonical JSON, UTF-16 key order (§2.2)     | `canonical_json`, `_utf16_key`                          | §1 canonical vectors; cross-check vs `caw-issue-chunks.py` |
+| Signed string, digest (§2.1)                | `signed_string`, `core_digest`                          | known-answer vectors (§2)             |
+| ed25519 via openssl, hex encodings (§2.3)   | `openssl_sign`, `openssl_verify`, `derive_public_key_hex` | vectors; deterministic-equality cross-check |
+| Key mode 0600 (§9)                          | `check_key_file`                                        | 0644 refused; `--allow-loose-key`     |
+| Identifiers, versions, paths (§4.1–4.2)     | `IDENT_RE`, `parse_version`, `path_problems`             | manifest-build §4                     |
+| Core/envelope structure (§4, §5)            | `validate_manifest_core/_document`, `validate_roster_core/_document` | tamper + structure checks |
+| Content scan, allowlist, resolver guard     | `scan_content_dir`, `load_allowlist`                    | manifest-build §4                     |
+| Quorum (§7)                                 | `required_approver_signatures`, `check_approver_signatures` | quorum vectors §7               |
+| Verification algorithm (§6)                 | `verify_manifest`                                       | sign/verify §6, rotation chain §8     |
+| Roster rules incl. release-key-not-approver (§5.3) | `verify_roster`, `_check_roster_release`         | roster §5                             |
+| Rotation: no-op refused, security forced (§4.3, §8) | `add_release_signature`, `build_manifest_core` | rotation §8                     |
+| Roster replacement policy (§8.3)            | `cmd_roster_sign --current-roster`, `verify_roster(current_roster=…)` | roster §5, CLI §9     |
+| Dry-run default, `--yes`                    | `cmd_sign`, `cmd_cosign`, `cmd_roster_sign`, `cmd_keygen` | CLI §9                       |
+| TEST keys only (§9)                         | `is_test_dir`, `cmd_keygen`                             | keygen §3, CLI §9                     |
+
+Exit codes: `0` ok · `1` verification failure · `2` usage or safety abort.
