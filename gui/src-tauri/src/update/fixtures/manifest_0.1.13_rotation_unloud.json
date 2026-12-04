@@ -1,0 +1,24 @@
+{
+  "categories": [],
+  "files": [],
+  "issued_at": 1764900000000,
+  "key_rotation": {
+    "new_release_key": "279775e85421c28c01e61513612a21b45fbc4d87a09f2c34faffef223aa1c8f7"
+  },
+  "schema": "caw-update-manifest/v1",
+  "security": false,
+  "signatures": {
+    "approvers": [
+      {
+        "key": "15e3229949c1b752f653f810db2e47269dac302a331fdf0af8fa3634290155d1",
+        "key_id": "alice",
+        "signature": "256125ab4f3889189f0fa0a670a5d6b463ed49469ab108119c733c4e7d4fd588ce18a7dda7ad71071cddaebc6446f6ca92f21fd63124b120d357410e910cbd0d"
+      }
+    ],
+    "release": {
+      "key": "bcdfdb7a3a54fa4374b2b5ee78395ce0236e88fb4f9fe7eda35c394763673d2e",
+      "signature": "f259aa72bd745c21f9b5a44125e3aafb2cb3b7cd091f81d5f09e657d777921b5b62ba65be0633b83b6f26940fcb02e3f079e16925a1125361a7f03899dc28d0a"
+    }
+  },
+  "version": "0.1.13"
+}

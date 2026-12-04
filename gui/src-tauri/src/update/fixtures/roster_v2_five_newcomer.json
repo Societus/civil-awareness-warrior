@@ -1,0 +1,40 @@
+{
+  "approvers": [
+    {
+      "key": "15e3229949c1b752f653f810db2e47269dac302a331fdf0af8fa3634290155d1",
+      "key_id": "alice"
+    },
+    {
+      "key": "f29384976f83bb593b604a573c36a231ecb30792bc61354ae031cd1ecf664fb7",
+      "key_id": "bob"
+    },
+    {
+      "key": "1503cf7e21258f0b706e5f60b536621aa33c633495f116bc17b89acb7eb1961d",
+      "key_id": "carol"
+    },
+    {
+      "key": "55e3c140210a13492abfb05f93dbd76a1b0f8ccf032162bc3c5e861b87f26263",
+      "key_id": "dave"
+    },
+    {
+      "key": "eafa8321405e9b09ccb26dc2a5c9858c61ed064199fcf425bca3ce828ad38abe",
+      "key_id": "erin"
+    }
+  ],
+  "issued_at": 1764900000000,
+  "schema": "caw-approver-roster/v1",
+  "seq": 2,
+  "signatures": {
+    "approvers": [
+      {
+        "key": "1503cf7e21258f0b706e5f60b536621aa33c633495f116bc17b89acb7eb1961d",
+        "key_id": "carol",
+        "signature": "faf9e27e947b98017302ec0e30059bb8639b3d6ee9dce5dfaac2533a840589541b270640db41fc0eae3c8cb24d54702e2f8110e4b91232cf4c17a0985ab2d00e"
+      }
+    ],
+    "release": {
+      "key": "bcdfdb7a3a54fa4374b2b5ee78395ce0236e88fb4f9fe7eda35c394763673d2e",
+      "signature": "592b5d1142fa88fb4619ad12da73c7062bc767c349cd66d455d46abf2a5accda4a104af72a2d08ec286878161bade3d7314f726a4f2d335df946c0d993431c0e"
+    }
+  }
+}

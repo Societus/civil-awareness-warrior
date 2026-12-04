@@ -1,0 +1,1264 @@
+//! Update-channel document verification — the trust core of the wrapper
+//! (plan §3, §6; wire contract: `tools/update-pack/MANIFEST.md`).
+//!
+//! Two documents travel the update channel, each a `core` plus a
+//! `signatures` envelope:
+//!
+//! | document | signed string                                      | signed by                                   |
+//! |----------|----------------------------------------------------|---------------------------------------------|
+//! | manifest | `caw-update-manifest/v1:` + canonical JSON of core | release key **and** approver quorum (§7)    |
+//! | roster   | `caw-approver-roster/v1:` + canonical JSON of core | release key (+ approver co-signatures, §8.3) |
+//!
+//! Every check is a conjunction and fails closed: one problem refuses the
+//! document — do not act on it, log, keep the current version. Nothing here
+//! does I/O; the module is pure so every rule is pinned by a unit test against
+//! documents signed by the issuer (`tools/update-pack`).
+//!
+//! Canonical JSON is REUSED from the chunk-contract verifier
+//! (`lh_contributor_client::crypto::canonical_json`): one scheme across
+//! contracts, manifests and rosters. Its one divergence from the issuer —
+//! integer-valued floats fold to integers — is designed around here rather
+//! than patched there: before anything acts on a document, every number in it
+//! must be a JSON integer (`Number::is_u64()`, `≤ 2^53−1`). A signed
+//! `"size": 7` rewritten as `7.0` canonicalises to the same bytes and would
+//! otherwise pass the signature check (MANIFEST.md §2.5).
+//!
+//! Wrapper policy that lives here (not in the format): the quorum rule (§7),
+//! roster `seq` monotonicity + the co-signature requirement for replacements
+//! (§8.2–8.3), `version` ordering + no-downgrade (§10), and the built-in
+//! known-category set (plan §3.5).
+
+use std::fmt;
+use std::str::FromStr;
+
+use ed25519_dalek::{Signature, Verifier};
+use lh_contributor_client::crypto::{canonical_json, parse_public_key_hex};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+pub const MANIFEST_SCHEMA: &str = "caw-update-manifest/v1";
+pub const ROSTER_SCHEMA: &str = "caw-approver-roster/v1";
+/// Never a content category (plan §8): resolution logic stays out of the
+/// update channel. A signed manifest carrying it is refused like any other
+/// structural violation.
+pub const RESOLVER_CATEGORY: &str = "resolver";
+/// Largest integer any JSON stack round-trips exactly (JS safe integer).
+pub const MAX_JSON_INT: u64 = (1_u64 << 53) - 1;
+pub const MAX_PATH_LEN: usize = 512;
+
+const MANIFEST_CORE_KEYS: &[&str] = &[
+    "schema",
+    "version",
+    "issued_at",
+    "security",
+    "categories",
+    "files",
+    "key_rotation",
+];
+const MANIFEST_REQUIRED_KEYS: &[&str] = &[
+    "schema",
+    "version",
+    "issued_at",
+    "security",
+    "categories",
+    "files",
+];
+const FILE_ENTRY_KEYS: &[&str] = &["path", "category", "sha256", "size"];
+const ROSTER_CORE_KEYS: &[&str] = &["schema", "seq", "issued_at", "approvers"];
+const APPROVER_ENTRY_KEYS: &[&str] = &["key_id", "key"];
+const ENVELOPE_KEYS: &[&str] = &["approvers", "release"];
+const RELEASE_SIG_KEYS: &[&str] = &["key", "signature"];
+const APPROVER_SIG_KEYS: &[&str] = &["key_id", "key", "signature"];
+
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+/// Which step of the verification algorithm (MANIFEST.md §6) refused the
+/// document. Logged with the reason so a refusal can be diagnosed from the
+/// update log alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Parse,
+    Structure,
+    Rotation,
+    ReleaseSignature,
+    Roster,
+    Approver,
+    Quorum,
+    Version,
+}
+
+impl Step {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Step::Parse => "parse",
+            Step::Structure => "structure",
+            Step::Rotation => "rotation",
+            Step::ReleaseSignature => "release-signature",
+            Step::Roster => "roster",
+            Step::Approver => "approver-signature",
+            Step::Quorum => "quorum",
+            Step::Version => "version",
+        }
+    }
+}
+
+/// The document was refused. Never panics on malformed input: every failure
+/// mode is a `Refusal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub step: Step,
+    pub reason: String,
+}
+
+impl Refusal {
+    fn new(step: Step, reason: impl Into<String>) -> Refusal {
+        Refusal {
+            step,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.step.as_str(), self.reason)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Version (strict X.Y.Z, integer-triple ordering)
+// ---------------------------------------------------------------------------
+
+/// `MAJOR.MINOR.PATCH`: three decimal integers, no leading zeros (except
+/// `0`), nothing else. Ordered as the integer triple (§10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl Version {
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Version {
+        Version {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// Strict parse; `None` on anything but `X.Y.Z` (a pre-release or build
+    /// suffix is a new wrapper version, never a content update).
+    pub fn parse(s: &str) -> Option<Version> {
+        let (major, rest) = s.split_once('.')?;
+        let (minor, patch) = rest.split_once('.')?;
+        if patch.contains('.') {
+            return None;
+        }
+        Some(Version::new(
+            parse_component(major)?,
+            parse_component(minor)?,
+            parse_component(patch)?,
+        ))
+    }
+}
+
+/// `0 | [1-9][0-9]*` → u64.
+fn parse_component(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+impl FromStr for Version {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Version, ()> {
+        Version::parse(s).ok_or(())
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 1 — strict parse
+// ---------------------------------------------------------------------------
+
+/// §6 step 1: UTF-8 JSON object whose `schema` member equals the expected
+/// domain (checked before anything else, §2.1). Numbers and strings are
+/// type-checked by the structure step, which also covers callers handing in
+/// an in-memory `Value`.
+pub fn parse_document(bytes: &[u8], expected_schema: &str) -> Result<Value, Refusal> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| Refusal::new(Step::Parse, format!("document is not UTF-8: {e}")))?;
+    let doc: Value = serde_json::from_str(text)
+        .map_err(|e| Refusal::new(Step::Parse, format!("invalid JSON: {e}")))?;
+    let schema = doc
+        .as_object()
+        .ok_or_else(|| Refusal::new(Step::Parse, "top-level JSON value must be an object"))?
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Refusal::new(Step::Parse, "missing or non-string schema member"))?;
+    if schema != expected_schema {
+        return Err(Refusal::new(
+            Step::Parse,
+            format!("schema must be {expected_schema}, found {schema}"),
+        ));
+    }
+    Ok(doc)
+}
+
+// ---------------------------------------------------------------------------
+// Step 2 — structure (§4, §5, §2.4)
+// ---------------------------------------------------------------------------
+
+/// Structural rules for a manifest document. Any problem → refuse.
+pub fn validate_manifest(doc: &Value) -> Result<(), Refusal> {
+    let probs = manifest_problems(doc);
+    if probs.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal::new(Step::Structure, probs.join("; ")))
+    }
+}
+
+/// Structural rules for a roster document. Any problem → refuse.
+pub fn validate_roster(doc: &Value) -> Result<(), Refusal> {
+    let probs = roster_problems(doc);
+    if probs.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal::new(Step::Structure, probs.join("; ")))
+    }
+}
+
+fn manifest_problems(doc: &Value) -> Vec<String> {
+    let mut probs = Vec::new();
+    let Some(core) = document_core(doc) else {
+        probs.push("manifest document must be a JSON object".to_string());
+        return probs;
+    };
+    let core = Value::Object(core);
+    let Some(obj) = exact_keys(
+        &core,
+        MANIFEST_CORE_KEYS,
+        MANIFEST_REQUIRED_KEYS,
+        "manifest",
+        &mut probs,
+    ) else {
+        envelope_problems(doc, "manifest", &mut probs);
+        return probs;
+    };
+
+    if obj.get("schema").and_then(Value::as_str) != Some(MANIFEST_SCHEMA) {
+        probs.push(format!("manifest.schema must be {MANIFEST_SCHEMA}"));
+    }
+    let version_ok = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .is_some_and(|v| Version::parse(v).is_some());
+    if !version_ok {
+        probs.push(format!(
+            "manifest.version {:?} must be X.Y.Z (decimal components, no leading zeros)",
+            obj.get("version")
+        ));
+    }
+    if !is_json_int(obj.get("issued_at")) {
+        probs.push("manifest.issued_at must be a JSON integer (unix milliseconds)".to_string());
+    }
+    if !obj.get("security").is_some_and(Value::is_boolean) {
+        probs.push("manifest.security must be a JSON boolean".to_string());
+    }
+
+    // categories: sorted, unique identifiers; `resolver` never permitted.
+    let mut cats: Option<Vec<&str>> = None;
+    match obj.get("categories") {
+        Some(Value::Array(items)) if items.iter().all(|c| c.as_str().is_some_and(is_ident)) => {
+            let list: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if !is_sorted_unique(&list) {
+                probs.push("manifest.categories must be sorted and unique".to_string());
+            } else if list.contains(&RESOLVER_CATEGORY) {
+                probs.push(format!(
+                    "manifest.categories contains '{RESOLVER_CATEGORY}' — never permitted"
+                ));
+            } else {
+                cats = Some(list);
+            }
+        }
+        _ => probs.push(format!(
+            "manifest.categories must be a list of identifiers ({IDENT_RULE})"
+        )),
+    }
+
+    // files[]
+    let mut file_cats: Vec<&str> = Vec::new();
+    let mut paths: Vec<&str> = Vec::new();
+    match obj.get("files") {
+        Some(Value::Array(files)) => {
+            for (i, entry) in files.iter().enumerate() {
+                let where_ = format!("manifest.files[{i}]");
+                let Some(e) =
+                    exact_keys(entry, FILE_ENTRY_KEYS, FILE_ENTRY_KEYS, &where_, &mut probs)
+                else {
+                    continue;
+                };
+                let path = e.get("path").and_then(Value::as_str).unwrap_or_default();
+                let pp = path_problems(path);
+                if pp.is_empty() {
+                    let first_segment = path.split('/').next().unwrap_or_default();
+                    let category = e
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if category != first_segment {
+                        probs.push(format!(
+                            "{where_}.category {category:?} != first path segment"
+                        ));
+                    }
+                    if !is_ident(category) {
+                        probs.push(format!("{where_}.category must be an identifier"));
+                    }
+                    file_cats.push(first_segment);
+                    paths.push(path);
+                } else {
+                    probs.extend(pp.into_iter().map(|p| format!("{where_}.path: {p}")));
+                }
+                if !e
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_hex64)
+                {
+                    probs.push(format!("{where_}.sha256 must be 64 lowercase hex"));
+                }
+                if !is_json_int(e.get("size")) {
+                    probs.push(format!("{where_}.size must be a JSON integer (bytes)"));
+                }
+            }
+            if !is_sorted_unique(&paths) {
+                probs.push("manifest.files must be sorted by path".to_string());
+            }
+            let mut lowered: Vec<String> = paths.iter().map(|p| p.to_ascii_lowercase()).collect();
+            lowered.sort_unstable();
+            lowered.dedup();
+            if lowered.len() != paths.len() {
+                probs.push(
+                    "manifest.files paths collide case-insensitively (Windows/macOS filesystems)"
+                        .to_string(),
+                );
+            }
+            file_cats.sort_unstable();
+            file_cats.dedup();
+            match &cats {
+                Some(cats) if cats != &file_cats => {
+                    probs.push(
+                        "manifest.categories must equal the sorted set of file categories"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+            if files.is_empty() && !obj.contains_key("key_rotation") {
+                probs.push("manifest with no files must carry key_rotation".to_string());
+            }
+        }
+        _ => probs.push("manifest.files must be a list".to_string()),
+    }
+
+    // key_rotation
+    if let Some(rot) = obj.get("key_rotation") {
+        if let Some(r) = exact_keys(
+            rot,
+            &["new_release_key"],
+            &["new_release_key"],
+            "manifest.key_rotation",
+            &mut probs,
+        ) {
+            if !r
+                .get("new_release_key")
+                .and_then(Value::as_str)
+                .is_some_and(is_hex64)
+            {
+                probs.push(
+                    "manifest.key_rotation.new_release_key must be 64 lowercase hex".to_string(),
+                );
+            }
+        }
+        if obj.get("security") != Some(&Value::Bool(true)) {
+            probs.push(
+                "key_rotation requires security=true (rotation shows the loud notice)".to_string(),
+            );
+        }
+    }
+
+    envelope_problems(doc, "manifest", &mut probs);
+    cross_serializer_problems(doc, "manifest", &mut probs);
+    probs
+}
+
+fn roster_problems(doc: &Value) -> Vec<String> {
+    let mut probs = Vec::new();
+    let Some(core) = document_core(doc) else {
+        probs.push("roster document must be a JSON object".to_string());
+        return probs;
+    };
+    let core = Value::Object(core);
+    let Some(obj) = exact_keys(
+        &core,
+        ROSTER_CORE_KEYS,
+        ROSTER_CORE_KEYS,
+        "roster",
+        &mut probs,
+    ) else {
+        envelope_problems(doc, "roster", &mut probs);
+        return probs;
+    };
+    if obj.get("schema").and_then(Value::as_str) != Some(ROSTER_SCHEMA) {
+        probs.push(format!("roster.schema must be {ROSTER_SCHEMA}"));
+    }
+    match obj.get("seq") {
+        Some(v) if is_json_int(Some(v)) && v.as_u64().is_some_and(|n| n >= 1) => {}
+        _ => probs.push("roster.seq must be a JSON integer >= 1".to_string()),
+    }
+    if !is_json_int(obj.get("issued_at")) {
+        probs.push("roster.issued_at must be a JSON integer (unix milliseconds)".to_string());
+    }
+    match obj.get("approvers") {
+        Some(Value::Array(list)) if !list.is_empty() => {
+            let mut ids: Vec<&str> = Vec::new();
+            let mut keys: Vec<&str> = Vec::new();
+            for (i, a) in list.iter().enumerate() {
+                let where_ = format!("roster.approvers[{i}]");
+                let Some(e) = exact_keys(
+                    a,
+                    APPROVER_ENTRY_KEYS,
+                    APPROVER_ENTRY_KEYS,
+                    &where_,
+                    &mut probs,
+                ) else {
+                    continue;
+                };
+                let id = e.get("key_id").and_then(Value::as_str).unwrap_or_default();
+                if !is_ident(id) {
+                    probs.push(format!(
+                        "{where_}.key_id must be an identifier ({IDENT_RULE})"
+                    ));
+                }
+                let key = e.get("key").and_then(Value::as_str).unwrap_or_default();
+                if !is_hex64(key) {
+                    probs.push(format!("{where_}.key must be 64 lowercase hex"));
+                }
+                ids.push(id);
+                keys.push(key);
+            }
+            if !is_sorted_unique(&ids) {
+                probs.push(
+                    "roster.approvers must be sorted by key_id with unique key_ids".to_string(),
+                );
+            }
+            if keys
+                .iter()
+                .any(|k| keys.iter().filter(|q| *q == k).count() > 1)
+            {
+                probs.push(
+                    "roster.approvers lists one public key twice (would inflate the quorum count)"
+                        .to_string(),
+                );
+            }
+        }
+        _ => probs.push("roster.approvers must be a non-empty list".to_string()),
+    }
+    envelope_problems(doc, "roster", &mut probs);
+    cross_serializer_problems(doc, "roster", &mut probs);
+    probs
+}
+
+/// §4.4 / §5.2 envelope: exactly `release` + `approvers`.
+fn envelope_problems(doc: &Value, label: &str, probs: &mut Vec<String>) {
+    let Some(sigs) = doc.get("signatures") else {
+        probs.push(format!("{label}.signatures is missing"));
+        return;
+    };
+    let Some(sigs) = exact_keys(
+        sigs,
+        ENVELOPE_KEYS,
+        ENVELOPE_KEYS,
+        &format!("{label}.signatures"),
+        probs,
+    ) else {
+        return;
+    };
+    match sigs.get("release") {
+        None | Some(Value::Null) => {}
+        Some(rel) => {
+            if let Some(r) = exact_keys(
+                rel,
+                RELEASE_SIG_KEYS,
+                RELEASE_SIG_KEYS,
+                &format!("{label}.signatures.release"),
+                probs,
+            ) {
+                if !r.get("key").and_then(Value::as_str).is_some_and(is_hex64) {
+                    probs.push(format!(
+                        "{label}.signatures.release.key must be 64 lowercase hex"
+                    ));
+                }
+                if !r
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_hex128)
+                {
+                    probs.push(format!(
+                        "{label}.signatures.release.signature must be 128 lowercase hex"
+                    ));
+                }
+            }
+        }
+    }
+    match sigs.get("approvers") {
+        Some(Value::Array(list)) => {
+            let mut ids: Vec<&str> = Vec::new();
+            for (i, s) in list.iter().enumerate() {
+                let where_ = format!("{label}.signatures.approvers[{i}]");
+                let Some(e) = exact_keys(s, APPROVER_SIG_KEYS, APPROVER_SIG_KEYS, &where_, probs)
+                else {
+                    continue;
+                };
+                let id = e.get("key_id").and_then(Value::as_str).unwrap_or_default();
+                if !is_ident(id) {
+                    probs.push(format!("{where_}.key_id must be an identifier"));
+                }
+                if !e.get("key").and_then(Value::as_str).is_some_and(is_hex64) {
+                    probs.push(format!("{where_}.key must be 64 lowercase hex"));
+                }
+                if !e
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_hex128)
+                {
+                    probs.push(format!("{where_}.signature must be 128 lowercase hex"));
+                }
+                ids.push(id);
+            }
+            if !is_sorted_unique(&ids) {
+                probs.push(format!(
+                    "{label}.signatures.approvers must be sorted by key_id and unique"
+                ));
+            }
+        }
+        _ => probs.push(format!("{label}.signatures.approvers must be a list")),
+    }
+}
+
+/// The signed core: the document minus its `signatures` member.
+fn document_core(doc: &Value) -> Option<Map<String, Value>> {
+    let mut core = doc.as_object()?.clone();
+    core.remove("signatures");
+    Some(core)
+}
+
+/// Exact key set: `allowed` is every key the object may carry, `required`
+/// the ones it must. Unknown keys are a problem, never ignored — a verifier
+/// that silently drops a signed key reads a different document than the one
+/// that was approved.
+fn exact_keys<'a>(
+    v: &'a Value,
+    allowed: &[&str],
+    required: &[&str],
+    where_: &str,
+    probs: &mut Vec<String>,
+) -> Option<&'a Map<String, Value>> {
+    let Some(obj) = v.as_object() else {
+        probs.push(format!("{where_} must be an object"));
+        return None;
+    };
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        probs.push(format!("{where_}: unknown key(s) {unknown:?}"));
+    }
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|k| !obj.contains_key(*k))
+        .collect();
+    if !missing.is_empty() {
+        probs.push(format!("{where_}: missing key(s) {missing:?}"));
+    }
+    Some(obj)
+}
+
+/// §2.4 cross-serializer constraints + hygiene on everything signed:
+/// numbers are JSON integers in `0..=2^53−1` (§2.5 — this is the check that
+/// stops an integral-float rewrite from riding a valid signature), no
+/// control characters in strings (display-spoofing hygiene), ASCII object
+/// keys (byte order == UTF-16 order).
+fn cross_serializer_problems(v: &Value, where_: &str, probs: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => {
+            if !n.is_u64() || n.as_u64().is_some_and(|x| x > MAX_JSON_INT) {
+                probs.push(format!(
+                    "{where_}: numbers must be JSON integers in 0..=2^53-1, found {n} — a float or negative here is a tampered document"
+                ));
+            }
+        }
+        Value::String(s) => {
+            if let Some(c) = s.chars().find(|c| c.is_control()) {
+                probs.push(format!(
+                    "{where_}: control character U+{:04X} in string",
+                    c as u32
+                ));
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                cross_serializer_problems(item, &format!("{where_}[{i}]"), probs);
+            }
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                if !k.is_ascii() {
+                    probs.push(format!("{where_}: non-ASCII object key {k:?}"));
+                }
+                cross_serializer_problems(item, &format!("{where_}.{k}"), probs);
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalars
+// ---------------------------------------------------------------------------
+
+const IDENT_RULE: &str = "^[a-z0-9][a-z0-9_-]{0,31}$";
+
+/// `^[a-z0-9][a-z0-9_-]{0,31}$` — category names and approver key IDs.
+fn is_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && rest.len() <= 31
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` — one portable path segment.
+fn is_path_segment(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && rest.len() <= 63
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_hex64(s: &str) -> bool {
+    is_hex(s, 64)
+}
+
+fn is_hex128(s: &str) -> bool {
+    is_hex(s, 128)
+}
+
+/// JSON integer in `0..=2^53−1`. `as_u64` is `None` for every float —
+/// including `7.0`, which `canonical_json` folds to `7`.
+fn is_json_int(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_u64).is_some_and(|n| n <= MAX_JSON_INT)
+}
+
+/// Strictly ascending (hence unique). Byte order == UTF-16 order for ASCII.
+fn is_sorted_unique(items: &[&str]) -> bool {
+    items.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Path rules (§4.2): relative, `/`-separated, ≥ 2 segments, portable across
+/// Windows/macOS/Linux, traversal-free. Returns the problems found.
+pub fn path_problems(path: &str) -> Vec<String> {
+    let mut probs = Vec::new();
+    if path.is_empty() {
+        probs.push("path must be a non-empty string".to_string());
+        return probs;
+    }
+    if path.len() > MAX_PATH_LEN {
+        probs.push(format!("path longer than {MAX_PATH_LEN} chars"));
+    }
+    if path.starts_with('/') || path.ends_with('/') || path.contains("//") {
+        probs.push(
+            "path must be relative, with no leading, trailing or empty component".to_string(),
+        );
+    }
+    if path.contains('\\') {
+        probs.push("backslash is not a path separator".to_string());
+    }
+    if !path.contains('/') {
+        probs.push(
+            "path must be <category>/<file...>: the first segment is the category".to_string(),
+        );
+    }
+    if path.chars().any(char::is_control) {
+        probs.push("control characters in path".to_string());
+    }
+    for seg in path.split('/') {
+        if !is_path_segment(seg) {
+            probs.push(format!(
+                "segment {seg:?} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ (no dotfiles, no '..', no spaces/non-ASCII)"
+            ));
+            continue;
+        }
+        if seg.ends_with('.') {
+            probs.push(format!("segment {seg:?} ends with '.' (Windows strips it)"));
+        }
+        let stem = seg.split('.').next().unwrap_or_default();
+        if WINDOWS_RESERVED_STEMS
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(stem))
+        {
+            probs.push(format!("segment {seg:?} is a reserved Windows device name"));
+        }
+    }
+    probs
+}
+
+// ---------------------------------------------------------------------------
+// Signatures
+// ---------------------------------------------------------------------------
+
+/// ed25519 over the payload bytes. `false` (never an error) for a malformed
+/// key or signature: this runs on untrusted input.
+pub fn verify_signature(public_key_hex: &str, payload: &[u8], signature_hex: &str) -> bool {
+    let Ok(key) = parse_public_key_hex(public_key_hex) else {
+        return false;
+    };
+    let Ok(bytes) = hex::decode(signature_hex) else {
+        return false;
+    };
+    let Ok(arr) = <[u8; 64]>::try_from(bytes.as_slice()) else {
+        return false;
+    };
+    key.verify(payload, &Signature::from_bytes(&arr)).is_ok()
+}
+
+/// §2.1: `<schema>:<canonical core>`. The document must have passed
+/// structure validation (its `schema` is the domain tag).
+pub fn signed_string(doc: &Value) -> Result<String, Refusal> {
+    let Some(obj) = doc.as_object() else {
+        return Err(Refusal::new(
+            Step::Structure,
+            "document must be a JSON object",
+        ));
+    };
+    let Some(schema) = obj.get("schema").and_then(Value::as_str) else {
+        return Err(Refusal::new(Step::Structure, "missing schema member"));
+    };
+    let core = document_core(doc).unwrap_or_default();
+    Ok(format!("{schema}:{}", canonical_json(&Value::Object(core))))
+}
+
+/// sha256 of the signed string's UTF-8 bytes — the core digest a reviewer
+/// confirms before co-signing. Logged with every accepted document.
+pub fn core_digest(signed: &str) -> String {
+    hex::encode(Sha256::digest(signed.as_bytes()))
+}
+
+/// Plan §6 quorum — fixed wrapper logic, never manifest data. The release
+/// key cannot lower it.
+pub fn required_approver_signatures(n_approvers: usize) -> usize {
+    if n_approvers <= 4 {
+        1
+    } else {
+        2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Roster
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Approver {
+    pub key_id: String,
+    pub key: String,
+}
+
+/// A roster document that verified under a release key the client holds.
+#[derive(Debug, Clone)]
+pub struct Roster {
+    pub seq: u64,
+    /// Sorted by `key_id`, unique.
+    pub approvers: Vec<Approver>,
+    /// The release key whose signature verified: the held key, or — mid
+    /// rotation — the key the verified rotation manifest names.
+    pub signed_by: String,
+    /// The verified document, persisted as the held roster.
+    pub document: Value,
+    pub core_digest: String,
+}
+
+impl Roster {
+    /// Rebuild the held roster from its stored document. It was fully
+    /// verified when it was stored; this only re-reads it and refuses a
+    /// document that no longer even parses structurally (corrupt store).
+    pub fn from_stored(document: &Value) -> Result<Roster, Refusal> {
+        validate_roster(document)?;
+        let (seq, approvers) = roster_members(document);
+        let signed = signed_string(document)?;
+        let signed_by = document["signatures"]["release"]["key"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        Ok(Roster {
+            seq,
+            approvers,
+            signed_by,
+            document: document.clone(),
+            core_digest: core_digest(&signed),
+        })
+    }
+
+    pub fn required_signatures(&self) -> usize {
+        required_approver_signatures(self.approvers.len())
+    }
+
+    fn key_for(&self, key_id: &str) -> Option<&str> {
+        self.approvers
+            .iter()
+            .find(|a| a.key_id == key_id)
+            .map(|a| a.key.as_str())
+    }
+}
+
+fn roster_members(document: &Value) -> (u64, Vec<Approver>) {
+    let seq = document["seq"].as_u64().unwrap_or_default();
+    let approvers = document["approvers"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|a| Approver {
+                    key_id: a["key_id"].as_str().unwrap_or_default().to_string(),
+                    key: a["key"].as_str().unwrap_or_default().to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (seq, approvers)
+}
+
+/// §5.3 + §8.2/§8.3 — verify a roster document against the key(s) the client
+/// holds and the roster it already trusts.
+///
+/// * The release signature must be made by `current_key` — or, when a
+///   verified rotation named `new_key`, by that key: the issuer re-signs the
+///   roster under the new key as the rotation is published (§8.1 step 5), so
+///   the client must accept it in the same update that adopts the key.
+/// * The held release key must not appear among the approvers. (A rotation
+///   that names an approver key is refused by the manifest step, so the
+///   two roles can never merge from either direction.)
+/// * `seq` policy against the held roster (`held`):
+///     - **none held** — the first roster a client adopts is established by
+///       the release key alone (plan §6); it becomes the baseline.
+///     - **lower** — refused (rollback).
+///     - **equal** — the approver set must be identical (only the release
+///       signature / `issued_at` may differ: a re-sign under a new key).
+///     - **higher** — a replacement: it needs co-signatures from distinct
+///       members of the *current* roster at the *current* roster's quorum.
+///       A release-signed-only replacement is what lets a stolen release key
+///       swap in attacker keys and then satisfy both manifest signatures by
+///       itself (§8.3).
+/// * Any co-signature record present must itself be valid — an invalid
+///   record is a refusal, not a skip.
+pub fn verify_roster(
+    document: &Value,
+    current_key: &str,
+    new_key: Option<&str>,
+    held: Option<&Roster>,
+) -> Result<Roster, Refusal> {
+    validate_roster(document)?;
+    let payload = signed_string(document)?;
+
+    let release = document["signatures"]["release"]
+        .as_object()
+        .ok_or_else(|| Refusal::new(Step::Roster, "roster has no release signature"))?;
+    let key = release["key"].as_str().unwrap_or_default();
+    let signature = release["signature"].as_str().unwrap_or_default();
+    let signed_by = if key == current_key {
+        current_key
+    } else if new_key == Some(key) {
+        key
+    } else {
+        return Err(Refusal::new(
+            Step::Roster,
+            format!("roster was signed by {key}, not the held release key {current_key} (re-sign the roster under the current key)"),
+        ));
+    };
+    if !verify_signature(key, payload.as_bytes(), signature) {
+        return Err(Refusal::new(
+            Step::Roster,
+            "roster release signature INVALID",
+        ));
+    }
+
+    let (seq, approvers) = roster_members(document);
+    if approvers.iter().any(|a| a.key == current_key) {
+        return Err(Refusal::new(
+            Step::Roster,
+            "roster lists a release key as an approver — one key must never satisfy both signatures",
+        ));
+    }
+    let roster = Roster {
+        seq,
+        approvers,
+        signed_by: signed_by.to_string(),
+        document: document.clone(),
+        core_digest: core_digest(&payload),
+    };
+
+    let co_signatures = document["signatures"]["approvers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let step = Step::Roster;
+    match held {
+        None => {
+            // Established by the release key alone; any co-signatures are
+            // checked for validity against the roster itself.
+            check_approver_signatures(payload.as_bytes(), &co_signatures, &roster, step)?;
+            Ok(roster)
+        }
+        Some(held) => {
+            if roster.seq < held.seq {
+                return Err(Refusal::new(
+                    Step::Roster,
+                    format!(
+                        "roster seq {} is lower than the held roster's seq {} (rollback refused)",
+                        roster.seq, held.seq
+                    ),
+                ));
+            }
+            if roster.seq == held.seq {
+                if roster.approvers != held.approvers {
+                    return Err(Refusal::new(
+                        Step::Roster,
+                        format!(
+                            "roster keeps seq {} but changes the approver set — a replacement must raise seq and carry current-approver co-signatures",
+                            roster.seq
+                        ),
+                    ));
+                }
+                check_approver_signatures(payload.as_bytes(), &co_signatures, &roster, step)?;
+                return Ok(roster);
+            }
+            let valid = check_approver_signatures(payload.as_bytes(), &co_signatures, held, step)?;
+            let required = held.required_signatures();
+            if valid.len() < required {
+                return Err(Refusal::new(
+                    Step::Roster,
+                    format!(
+                        "roster replacement lacks approver co-signatures from the current roster: {} valid, {required} required",
+                        valid.len()
+                    ),
+                ));
+            }
+            Ok(roster)
+        }
+    }
+}
+
+/// Distinct roster members whose signature over `payload` verifies under
+/// exactly the key the roster lists for them. Any record that fails — not a
+/// member, a different key, a bad signature, listed twice — refuses the
+/// whole document (§6 step 7). `step` names the context in the refusal:
+/// manifest approvers, or roster co-signatures.
+fn check_approver_signatures(
+    payload: &[u8],
+    records: &[Value],
+    roster: &Roster,
+    step: Step,
+) -> Result<Vec<String>, Refusal> {
+    let refuse = |reason: String| Refusal::new(step, reason);
+    let mut valid: Vec<String> = Vec::new();
+    for record in records {
+        let key_id = record["key_id"].as_str().unwrap_or_default();
+        if valid.iter().any(|v| v == key_id) {
+            return Err(refuse(format!("'{key_id}' appears more than once")));
+        }
+        let Some(expected) = roster.key_for(key_id) else {
+            return Err(refuse(format!("'{key_id}' is not in the roster")));
+        };
+        let key = record["key"].as_str().unwrap_or_default();
+        if key != expected {
+            return Err(refuse(format!(
+                "'{key_id}' signed with {key}; the roster lists {expected}"
+            )));
+        }
+        let signature = record["signature"].as_str().unwrap_or_default();
+        if !verify_signature(key, payload, signature) {
+            return Err(refuse(format!("'{key_id}' signature INVALID")));
+        }
+        valid.push(key_id.to_string());
+    }
+    Ok(valid)
+}
+
+// ---------------------------------------------------------------------------
+// Manifest — the §6 algorithm
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: String,
+    pub category: String,
+    /// 64 lowercase hex.
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// A manifest document whose core is trusted: release-signed by the held
+/// key, approver quorum met against a verified roster.
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub version: Version,
+    pub issued_at: u64,
+    pub security: bool,
+    pub categories: Vec<String>,
+    pub files: Vec<FileEntry>,
+    /// `key_rotation.new_release_key` when present (rotation ⇒ `security`).
+    pub new_release_key: Option<String>,
+    pub core_digest: String,
+    /// The roster the approver signatures were counted against.
+    pub roster: Roster,
+    pub valid_approvers: Vec<String>,
+    pub required_approvers: usize,
+}
+
+/// What the wrapper does with a trusted manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Newer than installed: download, verify every file, switch.
+    Apply,
+    /// A rotation at the already-installed version: adopt the key, load nothing.
+    AdoptKey,
+    /// Same version, no rotation: nothing to do.
+    UpToDate,
+    /// Carries a category this wrapper does not know: new function = a new
+    /// wrapper version. Load nothing, show the badge (plan §3.5).
+    NewVersion,
+}
+
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub action: Action,
+    pub manifest: Manifest,
+}
+
+/// MANIFEST.md §6 — the normative algorithm, with the wrapper's policy steps
+/// (`version` ordering, known categories) in their places.
+///
+/// `current_key` is the release key the client holds now; `held` the roster
+/// it trusts (if any); `installed` the version to compare against.
+pub fn verify_manifest(
+    document: &Value,
+    roster_document: &Value,
+    current_key: &str,
+    held: Option<&Roster>,
+    installed: Version,
+    known_categories: &[&str],
+) -> Result<Decision, Refusal> {
+    // 1–2. Structure (§4.1–4.4, §2.4), including the number type-check.
+    validate_manifest(document)?;
+
+    // 3. Signed string.
+    let payload = signed_string(document)?;
+
+    let new_release_key = document["key_rotation"]["new_release_key"]
+        .as_str()
+        .map(str::to_string);
+
+    // 4. Rotation sanity.
+    if let Some(new_key) = &new_release_key {
+        if new_key == current_key {
+            return Err(Refusal::new(
+                Step::Rotation,
+                "key_rotation names the CURRENT release key (no-op rotation)",
+            ));
+        }
+        if parse_public_key_hex(new_key).is_err() {
+            return Err(Refusal::new(
+                Step::Rotation,
+                "key_rotation.new_release_key is not a valid ed25519 public key",
+            ));
+        }
+    }
+
+    // 5. Release signature: present, made by the held key, verifies.
+    let release = document["signatures"]["release"]
+        .as_object()
+        .ok_or_else(|| Refusal::new(Step::ReleaseSignature, "no release signature"))?;
+    let release_key = release["key"].as_str().unwrap_or_default();
+    if release_key != current_key {
+        return Err(Refusal::new(
+            Step::ReleaseSignature,
+            format!("release signature was made by {release_key}, not the held key {current_key}"),
+        ));
+    }
+    if !verify_signature(
+        release_key,
+        payload.as_bytes(),
+        release["signature"].as_str().unwrap_or_default(),
+    ) {
+        return Err(Refusal::new(
+            Step::ReleaseSignature,
+            "release signature INVALID",
+        ));
+    }
+
+    // 6. Roster under the same key (or the key this verified rotation names).
+    let roster = verify_roster(
+        roster_document,
+        current_key,
+        new_release_key.as_deref(),
+        held,
+    )?;
+    if let Some(new_key) = &new_release_key {
+        if roster.approvers.iter().any(|a| &a.key == new_key) {
+            return Err(Refusal::new(
+                Step::Rotation,
+                "key_rotation names an approver key — one key must never satisfy both signatures",
+            ));
+        }
+    }
+
+    // 7. Approver signatures over the same signed string.
+    let approver_records = document["signatures"]["approvers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let valid_approvers = check_approver_signatures(
+        payload.as_bytes(),
+        &approver_records,
+        &roster,
+        Step::Approver,
+    )?;
+
+    // 8. Quorum (§7): fixed logic over the verified roster's size.
+    let required_approvers = roster.required_signatures();
+    if valid_approvers.len() < required_approvers {
+        return Err(Refusal::new(
+            Step::Quorum,
+            format!(
+                "quorum NOT met: {} valid approver signature(s), {required_approvers} required",
+                valid_approvers.len()
+            ),
+        ));
+    }
+
+    // Typed core (structure validation guarantees every member's shape).
+    let version = Version::parse(document["version"].as_str().unwrap_or_default())
+        .ok_or_else(|| Refusal::new(Step::Structure, "manifest.version is not X.Y.Z"))?;
+    let manifest = Manifest {
+        version,
+        issued_at: document["issued_at"].as_u64().unwrap_or_default(),
+        security: document["security"].as_bool().unwrap_or(false),
+        categories: string_list(&document["categories"]),
+        files: document["files"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|e| FileEntry {
+                        path: e["path"].as_str().unwrap_or_default().to_string(),
+                        category: e["category"].as_str().unwrap_or_default().to_string(),
+                        sha256: e["sha256"].as_str().unwrap_or_default().to_string(),
+                        size: e["size"].as_u64().unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        new_release_key,
+        core_digest: core_digest(&payload),
+        roster,
+        valid_approvers,
+        required_approvers,
+    };
+
+    // Version ordering + no-downgrade (§10; plan §3.5). Older is refused
+    // outright — a rotation included (§8.2). Equal is not an update: the
+    // only thing it may still carry is a rotation, which adopts the key
+    // without touching content (a version label never maps to two content
+    // sets).
+    if manifest.version < installed {
+        return Err(Refusal::new(
+            Step::Version,
+            format!(
+                "downgrade refused: manifest {} is older than the installed {}",
+                manifest.version, installed
+            ),
+        ));
+    }
+    let action = if manifest.version == installed {
+        if manifest.new_release_key.is_some() {
+            Action::AdoptKey
+        } else {
+            Action::UpToDate
+        }
+    } else {
+        // 9. Categories must be within the wrapper's built-in set.
+        let unknown: Vec<&str> = manifest
+            .categories
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !known_categories.contains(c))
+            .collect();
+        if unknown.is_empty() {
+            Action::Apply
+        } else {
+            Action::NewVersion
+        }
+    };
+
+    // 10. All passed: the core is trusted.
+    Ok(Decision { action, manifest })
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests;

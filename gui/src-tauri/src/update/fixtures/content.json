@@ -1,0 +1,22 @@
+{
+  "data/notes.txt": {
+    "content_utf8": "hello\n",
+    "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+    "size": 6
+  },
+  "plugins/x.bin": {
+    "content_utf8": "plug\n",
+    "sha256": "670950e64a6a4f7ef24133a616de851f430adf195f2d167e9b15fe7874fe83e9",
+    "size": 5
+  },
+  "resolver/x.js": {
+    "content_utf8": "1\n",
+    "sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "size": 2
+  },
+  "rules/us-az/rules.json": {
+    "content_utf8": "{\"z\":1}",
+    "sha256": "9d80fd5b8b1e66e0eb1a8f15644749bbdcb6304691b9d3de20aa4010cdac2bc1",
+    "size": 7
+  }
+}

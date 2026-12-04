@@ -1,0 +1,37 @@
+{
+  "categories": [
+    "data",
+    "rules"
+  ],
+  "files": [
+    {
+      "category": "data",
+      "path": "data/../etc/passwd",
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+      "size": 6
+    },
+    {
+      "category": "rules",
+      "path": "rules/us-az/rules.json",
+      "sha256": "9d80fd5b8b1e66e0eb1a8f15644749bbdcb6304691b9d3de20aa4010cdac2bc1",
+      "size": 7
+    }
+  ],
+  "issued_at": 1764900000000,
+  "schema": "caw-update-manifest/v1",
+  "security": false,
+  "signatures": {
+    "approvers": [
+      {
+        "key": "15e3229949c1b752f653f810db2e47269dac302a331fdf0af8fa3634290155d1",
+        "key_id": "alice",
+        "signature": "cfd07ce597c41ab78f5623b37d1db683d41bda0df658eb92626373188497d37ac87e8f1fc654edd2811be668346c29fd87fa1588d1a2472c2bc9db6ff867590a"
+      }
+    ],
+    "release": {
+      "key": "bcdfdb7a3a54fa4374b2b5ee78395ce0236e88fb4f9fe7eda35c394763673d2e",
+      "signature": "d91699e343a638bd39a13718f674803978a8edfa643e82bbffbf4e07a2148d0091065f06d07ccb4ba24e5bb04575b9691e6c4f0337e41758a01749b22f157d0b"
+    }
+  },
+  "version": "0.1.13"
+}

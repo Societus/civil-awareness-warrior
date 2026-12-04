@@ -70,6 +70,14 @@ getrandom = "0.3"
 argon2 = "0.5"
 p256 = "0.13"
 base64 = "0.23"
+# Update system (UPD-C): ed25519 verification of update manifests and
+# approver rosters REUSES the client lib's canonical JSON + key parser
+# (sdk::crypto); the dalek `Verifier` trait and the `hex` crate it hands
+# back are the same versions the client lib compiles (zero extra build).
+# Direct deps so this crate may call them (same zero-cost precedent as
+# chrono).
+ed25519-dalek = { version = "2" }
+hex = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 # "Can I AI?" Windows probe half: DXGI DedicatedVideoMemory + GlobalMemoryStatusEx.
@@ -80,3 +88,11 @@ base64 = "0.23"
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+
+# Update system (UPD-C): ed25519 verification of update manifests and
+# approver rosters reuses the client lib's canonical JSON + key parser
+# (sdk::crypto); the Verifier trait and the `hex` crate it hands back are
+# the same versions the client lib compiles (zero extra build). Direct deps
+# so this crate may call them (same zero-cost precedent as chrono).
+ed25519-dalek = { version = "2" }
+hex = "0.4"

@@ -7,6 +7,7 @@ mod hardware;
 mod operator_bridge;
 mod settings;
 mod sidecar;
+mod update;
 mod web_auth;
 mod web_dashboard;
 
@@ -87,6 +88,12 @@ fn main() {
             // by default; failures log loudly and never trap the app.
             web_dashboard::launch(&handle, state.clone());
 
+            // Content update system (UPD-C): reap the previous content after
+            // a clean run, re-emit any pending notice, and schedule the
+            // startup + daily check. Nothing here blocks startup — the first
+            // fetch happens off the startup path, after the tray exists.
+            update::init(&handle);
+
             // Tray menu: Show / Settings… / Web dashboard / Pause / Quit —
             // ONE builder, shared with the Pause⇄Resume rebuild.
             let menu = contributor::build_tray_menu(&handle)?;
@@ -165,7 +172,10 @@ fn main() {
             web_dashboard::list_webauthn_keys,
             web_dashboard::remove_webauthn_key,
             hardware::check_hardware,
-            contributor::quit_app
+            contributor::quit_app,
+            update::check_for_updates,
+            update::get_update_notice,
+            update::get_update_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -176,6 +186,13 @@ fn main() {
             // already stops it; this covers routes that skip it.
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 contributor::emergency_kill_sidecar(app_handle);
+            }
+            // A run that ends through the app's exit path was a clean run:
+            // the previous content directory may go at the next start
+            // (plan §3.7). A crash never marks one, so a bad update always
+            // leaves its predecessor on disk.
+            if let tauri::RunEvent::Exit = event {
+                update::mark_clean_run(app_handle);
             }
         });
 }

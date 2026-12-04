@@ -1,0 +1,30 @@
+{
+  "categories": [
+    "resolver"
+  ],
+  "files": [
+    {
+      "category": "resolver",
+      "path": "resolver/x.js",
+      "sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+      "size": 2
+    }
+  ],
+  "issued_at": 1764900000000,
+  "schema": "caw-update-manifest/v1",
+  "security": false,
+  "signatures": {
+    "approvers": [
+      {
+        "key": "15e3229949c1b752f653f810db2e47269dac302a331fdf0af8fa3634290155d1",
+        "key_id": "alice",
+        "signature": "acbf9c7607969962aec89a81ff301ac1d3149dfa6a3cc71272e6cda11a695e3926d1311923c9c11705d33f9915f9d7de216363e28217eedbf7f5b45407970f07"
+      }
+    ],
+    "release": {
+      "key": "bcdfdb7a3a54fa4374b2b5ee78395ce0236e88fb4f9fe7eda35c394763673d2e",
+      "signature": "353ff0180dec67d16477d9a548fd49347c43d3b3c3645e9762ec498219288786ddcbc090cc8a1986aaf16e310f26e89c8c8c18dfbb0fd4762cb2ddaf844db605"
+    }
+  },
+  "version": "0.1.13"
+}
