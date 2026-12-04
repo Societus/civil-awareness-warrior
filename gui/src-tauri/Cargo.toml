@@ -68,7 +68,7 @@ getrandom = "0.3"
 #   — a direct dep for the b64url credential-id / COSE / clientDataJSON
 #   encodings, zero extra compile (same zero-cost precedent as chrono).
 argon2 = "0.5"
-p256 = "0.13"
+p256 = "0.14"
 base64 = "0.23"
 
 [target.'cfg(windows)'.dependencies]
