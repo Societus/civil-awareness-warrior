@@ -29,6 +29,57 @@ Civil Awareness Warrior is a volunteer-run desktop app (Windows, macOS, Linux) f
 - **Credentials stay small and hashed.** Your credentials file is written `0600`; the coordinator stores only a hash of your access token, never the token itself.
 - **Statically audited.** A two-pass static security audit (coordinator + client) is complete; all findings and their mitigations are implemented.
 
+## Updates
+
+The app updates itself in two deliberately different ways:
+
+- **Content updates apply automatically and silently.** Fixes to the working files ship as signed content: verified, downloaded, hash-checked, and swapped in atomically — no click, no admin rights, nothing to reinstall. The previous version is kept until the new one has finished one clean run, then removed.
+- **New function ships as a real release.** A content update can only touch files in function categories the app already knows. Anything genuinely new — a new capability, a new executable — arrives as a versioned installer on the [Releases](https://github.com/Societus/civil-awareness-warrior/releases) page and installs only when you choose to run it.
+
+Mechanically: shortly after startup and daily after that, the app fetches the update manifest from the coordinator, verifies it end-to-end before acting, downloads the files into a fresh versioned directory, SHA-256-checks every file against the manifest, and switches over atomically. Any failure at any step keeps the version you have, and the refusal is logged locally. Downgrades are refused — versions compare numerically, so a stale or re-signed old manifest cannot roll you back. Updates live entirely in your user profile; nothing is written to system directories and elevation never happens.
+
+A plain-language walkthrough of the same rules lives on the coordinator site: [Updates & Trust](https://caw.landhunter.app/updates-docs).
+
+### Who signs an update
+
+Before the app acts on a manifest, two independent parties must have signed the exact same bytes:
+
+1. **The release key** — its public half is built into the app binary.
+2. **Approver signatures** — signatures from human reviewers listed in the approver roster (below).
+
+How many approver signatures are required scales with the roster itself: **one** while the roster lists at most 4 approvers, **two** at 5 or more. The rule is fixed in the app's logic, not in data the update channel carries — no signing key can lower it. The release key is never allowed to appear in the roster as an approver, and every signature covers the same canonical bytes with a document-type tag, so a roster signature can't be replayed as a manifest signature.
+
+The wire format is normative and public: see [tools/update-pack/MANIFEST.md](tools/update-pack/MANIFEST.md) for the byte-exact specification, worked test vectors, and the `update-pack` tooling.
+
+### The approver roster
+
+The roster is one signed JSON document listing each approver — a key ID and a public key per person:
+
+- It carries the release key's signature and a sequence number that only moves forward; the app refuses any roster older than the one it already holds, so the reviewer list cannot be rolled back.
+- Replacing the roster takes more than the release key: adding or removing an approver requires co-signatures from the *current* approvers at the current quorum. A roster update signed by the release key alone is refused once a roster is established.
+- An approver's signature on a manifest is over the identical bytes the release key signed — an approver signs the update itself, not the release key's say-so.
+
+### Becoming an approver
+
+Approvers are contributors with a demonstrated track record of careful, reviewed work on the project. The path:
+
+1. **Contribute.** Land chunks, review results, build a reputation for care.
+2. **Generate your own signing key locally.** ed25519, any standard tooling. The private key never leaves your machine and never passes through chat, tickets, or repos — you publish only the 64-hex-character public key.
+3. **Get added by the current quorum.** Existing approvers nominate you; the addition lands as a new roster version co-signed by the current approvers. (A new approver can't co-sign the roster that adds them — the next one, yes.)
+4. **Review and sign.** From then on you review content updates before they ship and sign the ones you approve. Your signature means: *a human reviewed exactly this update.*
+
+### Key rotation
+
+The release key is replaced only by an announced rotation: the rotation manifest names the next public key, must carry approver approval at quorum, and always triggers the loud security notice — rotations are never silent. Signed rotation records are committed to this repository, so the key history is public and auditable. If your installation has been offline across a rotation and updates stop verifying, reinstalling from the [Releases](https://github.com/Societus/civil-awareness-warrior/releases/latest) page returns you to the current trust baseline.
+
+### What you'll see
+
+| Event | What the app does |
+|---|---|
+| Content update | Applies silently. Nothing to click. |
+| New version available | Badge + text strip with a Releases link, until you install that version. |
+| Security update / key rotation | Loud: modal dialog, sound, and a banner re-shown at every start until it's installed. |
+
 ## Download
 
 Installers live on the [GitHub Releases](https://github.com/Societus/civil-awareness-warrior/releases) page:
