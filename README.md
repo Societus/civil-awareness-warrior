@@ -36,6 +36,7 @@ Installers live on the [GitHub Releases](https://github.com/Societus/civil-aware
 - **Windows** 10/11 (x64): NSIS installer — per-user, no admin rights — plus a portable zip.
 - **macOS** 13+ (Apple Silicon and Intel): universal `.dmg`.
 - **Linux** (x86_64): `.deb` (Debian/Ubuntu-family) or `.AppImage` (any modern distro).
+- **Linux** (aarch64): `.deb` (Debian/Ubuntu-family) — cross-compiled in CI.
 
 *First public release pending — watch this page.*
 

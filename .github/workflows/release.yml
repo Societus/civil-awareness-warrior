@@ -1,5 +1,12 @@
 # Release pipeline for the Civil Awareness Warrior GUI (card t_f9279e25;
-# rebrand t_417bde85).
+# rebrand t_417bde85; 4-target matrix t_f92d75ec / UPD-E).
+#
+# Targets: windows-x64, macos-universal (arm64 + x86_64 slices), linux-x64,
+# linux-aarch64. linux-aarch64 is CROSS-COMPILED on the same x86_64 runner
+# as linux-x64 (replaces the former native ARM-runner leg); it ships the
+# .deb only — the Tauri bundler cannot cross-build ARM AppImages on x86_64
+# ("ARM AppImages can only be built on ARM devices or emulators", official
+# AppImage docs), and emulated ARM CI is out of scope.
 #
 # Trigger: a tag push matching v* (or a manual dispatch — see README
 # "Releasing" for what each does). One build per OS on GitHub-hosted
@@ -116,7 +123,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux
+          - name: linux-x64
             os: ubuntu-24.04
             bundles: deb,appimage
             tauri_extra: ""
@@ -127,15 +134,19 @@ jobs:
             artifact_globs: |
               gui/src-tauri/target/release/bundle/**/*.deb
               gui/src-tauri/target/release/bundle/**/*.AppImage
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-            bundles: deb,appimage
-            tauri_extra: ""
-            rust_targets: ""
+          # UPD-E (t_f92d75ec): built on the SAME x86_64 runner as linux-x64,
+          # cross-compiled for aarch64 — no native ARM runner leg anymore.
+          # .deb only: Tauri's bundler cannot cross-build ARM AppImages on
+          # x86_64 (see header comment), so the .deb is the aarch64 asset.
+          - name: linux-aarch64
+            os: ubuntu-24.04
+            bundles: deb
+            tauri_extra: --target aarch64-unknown-linux-gnu
+            rust_targets: aarch64-unknown-linux-gnu
+            bundle_dir: aarch64-unknown-linux-gnu/release
             artifact_globs: |
-              gui/src-tauri/target/release/bundle/**/*.deb
-              gui/src-tauri/target/release/bundle/**/*.AppImage
-          - name: windows
+              gui/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/**/*.deb
+          - name: windows-x64
             os: windows-latest
             bundles: nsis
             tauri_extra: ""
@@ -179,6 +190,32 @@ jobs:
             libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
+      # UPD-E: aarch64 cross-compile prep (same x86_64 runner). Ubuntu's deb822
+      # sources pin the default archive to amd64, then the ports archive serves
+      # arm64; without the arch restriction apt-get update tries to fetch arm64
+      # indexes from hosts that do not carry them. The :arm64 dev libs give
+      # pkg-config the foreign-arch .pc files (each lands under
+      # /usr/lib/aarch64-linux-gnu/pkgconfig, so both arches co-install).
+      - name: AArch64 cross toolchain + multiarch system libs
+        if: matrix.name == 'linux-aarch64'
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          sudo sed -i '/^Types: deb$/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' \
+            'Types: deb' \
+            'URIs: http://ports.ubuntu.com/ubuntu-ports' \
+            'Suites: noble noble-updates noble-backports noble-security' \
+            'Components: main universe restricted multiverse' \
+            'Architectures: arm64' \
+            'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+            | sudo tee /etc/apt/sources.list.d/ubuntu-ports-arm64.sources >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 \
+            libayatana-appindicator3-dev:arm64 librsvg2-dev:arm64
+
       - name: npm ci
         working-directory: gui
         run: npm ci
@@ -199,6 +236,15 @@ jobs:
 
       - name: Build bundles
         working-directory: gui
+        env:
+          # Cross knobs only bite on the linux-aarch64 leg: point the linker
+          # at the GNU cross toolchain and pkg-config at the foreign-arch .pc
+          # files (PKG_CONFIG_LIBDIR replaces the default search path, so only
+          # arm64 + arch-independent dirs are consulted — host x86_64 libs
+          # cannot leak into the link).
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.name == 'linux-aarch64' && 'aarch64-linux-gnu-gcc' || '' }}
+          PKG_CONFIG_ALLOW_CROSS: ${{ matrix.name == 'linux-aarch64' && '1' || '' }}
+          PKG_CONFIG_LIBDIR: ${{ matrix.name == 'linux-aarch64' && '/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig' || '' }}
         run: npx tauri build ${{ matrix.tauri_extra }} --bundles ${{ matrix.bundles }}
 
       # The bundler names bundle artifacts after the DISPLAY productName
@@ -242,7 +288,7 @@ jobs:
       # tag name can contain shell metacharacters, so ${{ github.ref_name
       # }} is deliberately NOT interpolated into the pwsh line.
       - name: Portable zip (Windows)
-        if: matrix.name == 'windows'
+        if: matrix.name == 'windows-x64'
         working-directory: gui
         shell: pwsh
         run: |
@@ -259,7 +305,7 @@ jobs:
           retention-days: 14
 
       - name: Upload portable zip
-        if: matrix.name == 'windows'
+        if: matrix.name == 'windows-x64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundles-${{ matrix.name }}-portable
