@@ -25,8 +25,9 @@
 //!
 //! Wrapper policy that lives here (not in the format): the quorum rule (§7),
 //! roster `seq` monotonicity + the co-signature requirement for replacements
-//! (§8.2–8.3), `version` ordering + no-downgrade (§10), and the built-in
-//! known-category set (plan §3.5).
+//! (§8.2–8.3), the pinned roster anchor a client with nothing held may
+//! baseline on (§8.2, §9), `version` ordering + no-downgrade (§10), and the
+//! built-in known-category set (plan §3.5).
 
 use std::fmt;
 use std::str::FromStr;
@@ -858,6 +859,38 @@ impl Roster {
     }
 }
 
+/// The roster anchor a build pins: the ONE roster a client that holds
+/// nothing may adopt as its baseline, by `seq` and core digest.
+///
+/// A client with no held roster cannot tell the issuer's roster from one a
+/// stolen release key minted — both carry a valid release signature — so it
+/// does not try: the answer is in the binary (`PINNED_ROSTER_DIGEST_HEX`,
+/// `PINNED_ROSTER_SEQ` in `mod.rs`), not on the host. Later rosters still
+/// chain from it by co-signature (plan §6: approvers join without a wrapper
+/// change); only the anchor is pinned. A build cut after a rotation or
+/// roster change re-pins the newest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterAnchor {
+    /// `seq` of the pinned roster (1 for roster v1).
+    pub seq: u64,
+    /// `core_digest(signed_string(roster))` of the pinned roster: 64
+    /// lowercase hex. The digest covers `seq` (a core member); `seq` is
+    /// carried separately so a refusal can say which of the two drifted.
+    pub core_digest: String,
+}
+
+impl RosterAnchor {
+    /// Shape-checked: 64 lowercase hex digest (trimmed), `seq >= 1`. `None`
+    /// means this build pins no roster — no baseline can be established.
+    pub fn new(core_digest: &str, seq: u64) -> Option<RosterAnchor> {
+        let core_digest = core_digest.trim();
+        (seq >= 1 && is_hex64(core_digest)).then(|| RosterAnchor {
+            seq,
+            core_digest: core_digest.to_string(),
+        })
+    }
+}
+
 fn roster_members(document: &Value) -> (u64, Vec<Approver>) {
     let seq = document["seq"].as_u64().unwrap_or_default();
     let approvers = document["approvers"]
@@ -885,8 +918,11 @@ fn roster_members(document: &Value) -> (u64, Vec<Approver>) {
 ///   that names an approver key is refused by the manifest step, so the
 ///   two roles can never merge from either direction.)
 /// * `seq` policy against the held roster (`held`):
-///     - **none held** — the first roster a client adopts is established by
-///       the release key alone (plan §6); it becomes the baseline.
+///     - **none held** — only the pinned anchor (`anchor`) may become the
+///       baseline: `seq` and core digest must equal the pin, and no anchor
+///       pinned means no baseline. The release signature alone establishes
+///       nothing — a stolen release key must not get to pick the approvers
+///       on a fresh or reset client (U1).
 ///     - **lower** — refused (rollback).
 ///     - **equal** — the approver set must be identical (only the release
 ///       signature / `issued_at` may differ: a re-sign under a new key).
@@ -902,6 +938,7 @@ pub fn verify_roster(
     current_key: &str,
     new_key: Option<&str>,
     held: Option<&Roster>,
+    anchor: Option<&RosterAnchor>,
 ) -> Result<Roster, Refusal> {
     validate_roster(document)?;
     let payload = signed_string(document)?;
@@ -950,8 +987,37 @@ pub fn verify_roster(
     let step = Step::Roster;
     match held {
         None => {
-            // Established by the release key alone; any co-signatures are
-            // checked for validity against the roster itself.
+            // Nothing held: the pinned anchor is the only roster that may
+            // become the baseline. Checked before any co-signature record
+            // is even looked at — the question "is this the roster the
+            // build pins" does not depend on what the document says about
+            // itself.
+            let anchor = anchor.ok_or_else(|| {
+                Refusal::new(
+                    step,
+                    "no roster anchor is pinned in this build — a baseline cannot be established",
+                )
+            })?;
+            if roster.seq != anchor.seq {
+                return Err(Refusal::new(
+                    step,
+                    format!(
+                        "first roster has seq {}, but this build pins seq {} — only the pinned roster may establish trust",
+                        roster.seq, anchor.seq
+                    ),
+                ));
+            }
+            if roster.core_digest != anchor.core_digest {
+                return Err(Refusal::new(
+                    step,
+                    format!(
+                        "first roster core digest {} is not the one pinned in this build ({}) — a roster the release key alone chose cannot establish trust",
+                        roster.core_digest, anchor.core_digest
+                    ),
+                ));
+            }
+            // The anchor's core is pinned; any co-signature record present
+            // is still validated against the roster itself.
             check_approver_signatures(payload.as_bytes(), &co_signatures, &roster, step)?;
             Ok(roster)
         }
@@ -1085,12 +1151,14 @@ pub struct Decision {
 /// (`version` ordering, known categories) in their places.
 ///
 /// `current_key` is the release key the client holds now; `held` the roster
-/// it trusts (if any); `installed` the version to compare against.
+/// it trusts (if any); `anchor` the roster this build pins, consulted only
+/// when nothing is held; `installed` the version to compare against.
 pub fn verify_manifest(
     document: &Value,
     roster_document: &Value,
     current_key: &str,
     held: Option<&Roster>,
+    anchor: Option<&RosterAnchor>,
     installed: Version,
     known_categories: &[&str],
 ) -> Result<Decision, Refusal> {
@@ -1142,12 +1210,14 @@ pub fn verify_manifest(
         ));
     }
 
-    // 6. Roster under the same key (or the key this verified rotation names).
+    // 6. Roster under the same key (or the key this verified rotation names);
+    //    with nothing held, the pinned anchor only.
     let roster = verify_roster(
         roster_document,
         current_key,
         new_release_key.as_deref(),
         held,
+        anchor,
     )?;
     if let Some(new_key) = &new_release_key {
         if roster.approvers.iter().any(|a| &a.key == new_key) {

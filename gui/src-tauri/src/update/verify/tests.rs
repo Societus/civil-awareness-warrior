@@ -35,6 +35,7 @@ fn doc(name: &str) -> Value {
         "roster_v2_five_nocosig.json" => fixture!("roster_v2_five_nocosig.json"),
         "roster_v2_five_newcomer.json" => fixture!("roster_v2_five_newcomer.json"),
         "roster_v1_swapped.json" => fixture!("roster_v1_swapped.json"),
+        "roster_v1_poison.json" => fixture!("roster_v1_poison.json"),
         "roster_v1_release_as_approver.json" => fixture!("roster_v1_release_as_approver.json"),
         "roster_v1_mallory.json" => fixture!("roster_v1_mallory.json"),
         "manifest_0.1.10.json" => fixture!("manifest_0.1.10.json"),
@@ -75,6 +76,20 @@ fn held(name: &str) -> Roster {
     Roster::from_stored(&doc(name)).expect("held roster")
 }
 
+/// The anchor a build pins in these tests: roster v1 as issued.
+fn anchor() -> RosterAnchor {
+    anchor_for("roster_v1_k1.json")
+}
+
+/// The anchor a build would carry if it had pinned roster fixture `name`.
+fn anchor_for(name: &str) -> RosterAnchor {
+    let r = held(name);
+    RosterAnchor {
+        seq: r.seq,
+        core_digest: r.core_digest,
+    }
+}
+
 fn verify(
     manifest: &str,
     roster: &str,
@@ -87,6 +102,7 @@ fn verify(
         &doc(roster),
         current_key,
         held,
+        Some(&anchor()),
         installed,
         KNOWN,
     )
@@ -213,6 +229,7 @@ fn float_rewrite_rides_the_signature_but_is_refused_by_the_type_check() {
         &doc("roster_v1_k1.json"),
         &key("release"),
         None,
+        Some(&anchor()),
         INSTALLED,
         KNOWN,
     );
@@ -592,7 +609,13 @@ fn rotation_chain_in_order() {
     refused(r, Step::ReleaseSignature, "not the held key");
 
     // Outside a rotation, a roster signed by any other key is refused.
-    let r = verify_roster(&doc("roster_v1_k2.json"), &k1, None, Some(&current));
+    let r = verify_roster(
+        &doc("roster_v1_k2.json"),
+        &k1,
+        None,
+        Some(&current),
+        Some(&anchor()),
+    );
     refused(
         Err(r.expect_err("K2 roster under K1 without a rotation")),
         Step::Roster,
@@ -637,7 +660,7 @@ fn roster_replacement_needs_current_approver_co_signatures_at_current_quorum() {
     let held = held("roster_v1_k1.json");
     // Legitimate: seq 1 → 2, co-signed by alice (a CURRENT member; v1's
     // quorum is 1).
-    let r = verify_roster(&doc("roster_v2_five.json"), &k, None, Some(&held))
+    let r = verify_roster(&doc("roster_v2_five.json"), &k, None, Some(&held), None)
         .expect("legitimate replacement");
     assert_eq!(r.seq, 2);
     assert_eq!(
@@ -647,7 +670,13 @@ fn roster_replacement_needs_current_approver_co_signatures_at_current_quorum() {
     );
 
     // The §8.3 finding: release-signed-only replacement.
-    let r = verify_roster(&doc("roster_v2_five_nocosig.json"), &k, None, Some(&held));
+    let r = verify_roster(
+        &doc("roster_v2_five_nocosig.json"),
+        &k,
+        None,
+        Some(&held),
+        None,
+    );
     refused(
         Err(r.expect_err("release-only replacement")),
         Step::Roster,
@@ -655,7 +684,13 @@ fn roster_replacement_needs_current_approver_co_signatures_at_current_quorum() {
     );
 
     // A new approver cannot co-sign the roster that adds them.
-    let r = verify_roster(&doc("roster_v2_five_newcomer.json"), &k, None, Some(&held));
+    let r = verify_roster(
+        &doc("roster_v2_five_newcomer.json"),
+        &k,
+        None,
+        Some(&held),
+        None,
+    );
     refused(
         Err(r.expect_err("newcomer co-signature")),
         Step::Roster,
@@ -683,7 +718,7 @@ fn roster_rollback_and_same_seq_swap_are_refused() {
     let v2 = held("roster_v2_five.json");
 
     // Lower seq than held.
-    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, Some(&v2));
+    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, Some(&v2), None);
     refused(
         Err(r.expect_err("rollback")),
         Step::Roster,
@@ -691,7 +726,7 @@ fn roster_rollback_and_same_seq_swap_are_refused() {
     );
 
     // Same seq, different approvers (release-only swap under the same label).
-    let r = verify_roster(&doc("roster_v1_swapped.json"), &k, None, Some(&v1));
+    let r = verify_roster(&doc("roster_v1_swapped.json"), &k, None, Some(&v1), None);
     refused(
         Err(r.expect_err("same-seq swap")),
         Step::Roster,
@@ -706,6 +741,7 @@ fn roster_rollback_and_same_seq_swap_are_refused() {
         &k,
         Some(&key("release2")),
         Some(&v1),
+        None,
     )
     .expect("re-sign");
     assert_eq!(r.seq, 1);
@@ -715,13 +751,25 @@ fn roster_rollback_and_same_seq_swap_are_refused() {
 #[test]
 fn roster_release_key_rules() {
     let k = key("release");
-    let r = verify_roster(&doc("roster_v1_release_as_approver.json"), &k, None, None);
+    let r = verify_roster(
+        &doc("roster_v1_release_as_approver.json"),
+        &k,
+        None,
+        None,
+        Some(&anchor()),
+    );
     refused(
         Err(r.expect_err("release key as approver")),
         Step::Roster,
         "lists a release key as an approver",
     );
-    let r = verify_roster(&doc("roster_v1_mallory.json"), &k, None, None);
+    let r = verify_roster(
+        &doc("roster_v1_mallory.json"),
+        &k,
+        None,
+        None,
+        Some(&anchor()),
+    );
     refused(
         Err(r.expect_err("signed by an outsider")),
         Step::Roster,
@@ -729,26 +777,196 @@ fn roster_release_key_rules() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The pinned anchor (UPD-RT U1) — what a client that holds nothing may trust
+// ---------------------------------------------------------------------------
+
+/// With nothing held, the release key alone establishes nothing: the
+/// baseline must be the roster the build pins, by `seq` AND core digest.
+/// The `roster_v1_swapped` fixture is the attack — signed by the genuine
+/// release key (as a stolen key would be), listing an attacker approver in
+/// place of bob, at the anchor's own `seq`. Before the pin, it was adopted
+/// as the baseline; `manifest_0.1.13_outsider` is then a complete
+/// two-signature package under it (release + alice, both genuine).
 #[test]
-fn first_roster_is_established_by_the_release_key_alone() {
+fn first_roster_is_the_pinned_anchor_only() {
     let k = key("release");
-    // Nothing held yet: the first roster a client adopts is the baseline
-    // (plan §6). Co-signatures, when present, are still validated.
-    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None).expect("initial roster");
+    let anchor = anchor();
+
+    // The anchor itself: the baseline.
+    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None, Some(&anchor))
+        .expect("the pinned roster baselines");
     assert_eq!(r.seq, 1);
     assert_eq!(r.required_signatures(), 1);
-    let r = verify_roster(&doc("roster_v2_five_nocosig.json"), &k, None, None)
-        .expect("first contact at seq 2");
+
+    // The attack: same seq, release-signed, different approvers.
+    let r = verify_roster(
+        &doc("roster_v1_swapped.json"),
+        &k,
+        None,
+        None,
+        Some(&anchor),
+    );
+    refused(
+        Err(r.expect_err("release-key-only attacker roster")),
+        Step::Roster,
+        "is not the one pinned in this build",
+    );
+    // …and it is otherwise a perfectly valid roster: with ITS digest pinned,
+    // nothing else refuses it. The pin is the whole defence, which is why
+    // the release gate must refuse a build with the wrong pin (U7).
+    verify_roster(
+        &doc("roster_v1_swapped.json"),
+        &k,
+        None,
+        None,
+        Some(&anchor_for("roster_v1_swapped.json")),
+    )
+    .expect("valid under its own digest — only the pin refuses it");
+
+    // Any other seq is not the anchor, however legitimate: a co-signed
+    // replacement cannot be a client's FIRST roster (it must chain from one).
+    for name in [
+        "roster_v2_five.json",
+        "roster_v2_five_nocosig.json",
+        "roster_v1_poison.json",
+    ] {
+        let r = verify_roster(&doc(name), &k, None, None, Some(&anchor));
+        refused(
+            Err(r.expect_err(name)),
+            Step::Roster,
+            "but this build pins seq 1",
+        );
+    }
+
+    // The pin must be exact on the digest too: same seq, same approvers,
+    // a different `issued_at` is a different document.
+    let mut reissued = doc("roster_v1_k1.json");
+    reissued["issued_at"] = json!(1764900000001_u64);
+    let reissued = {
+        // Re-sign the edited core with the release key is impossible here
+        // (no private keys); a stale signature would be refused earlier, so
+        // build the digest check the other way: a pin of the reissued core
+        // must not accept the genuine roster.
+        let stale = reissued.clone();
+        let digest = core_digest(&signed_string(&stale).unwrap());
+        assert_ne!(digest, anchor.core_digest, "issued_at is covered");
+        RosterAnchor::new(&digest, 1).unwrap()
+    };
+    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None, Some(&reissued));
+    refused(
+        Err(r.expect_err("digest mismatch")),
+        Step::Roster,
+        "is not the one pinned in this build",
+    );
+
+    // No anchor pinned: no baseline at all — never "the release key decides".
+    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None, None);
+    refused(
+        Err(r.expect_err("unpinned build")),
+        Step::Roster,
+        "no roster anchor is pinned in this build",
+    );
+
+    // A build that moved its anchor to a co-signed successor accepts that
+    // one at first contact — the re-pin rule (release checklist), not a
+    // chain walk.
+    let v2 = anchor_for("roster_v2_five.json");
+    assert_eq!(v2.seq, 2);
+    let r = verify_roster(&doc("roster_v2_five.json"), &k, None, None, Some(&v2))
+        .expect("re-pinned build baselines on its own anchor");
     assert_eq!(r.seq, 2);
-    // But an invalid co-signature record is still a refusal.
+
+    // Mid-rotation at first contact: the issuer's K2 re-sign of the anchor
+    // (same core) is the anchor.
+    let r = verify_roster(
+        &doc("roster_v1_k2.json"),
+        &k,
+        Some(&key("release2")),
+        None,
+        Some(&anchor),
+    )
+    .expect("re-sign of the anchor under the rotation's new key");
+    assert_eq!(r.core_digest, anchor.core_digest);
+
+    // An invalid co-signature record on the anchored roster is still a
+    // refusal, not a skip.
     let mut bad = doc("roster_v1_k1.json");
     bad["signatures"]["approvers"] =
         json!([{"key_id": "bob", "key": key("bob"), "signature": "00".repeat(64)}]);
-    let r = verify_roster(&bad, &k, None, None);
+    let r = verify_roster(&bad, &k, None, None, Some(&anchor));
     refused(
         Err(r.expect_err("bad co-sig")),
         Step::Roster,
         "'bob' signature INVALID",
+    );
+}
+
+/// Through the manifest path: the complete attacker package — release key
+/// plus an approver the attacker controls — is refused at the roster step,
+/// and the control shows it verifies under the attacker's own digest.
+#[test]
+fn attacker_package_is_refused_by_the_anchor_not_by_its_signatures() {
+    let k = key("release");
+    let attacker = anchor_for("roster_v1_swapped.json");
+    // Control: with the attacker's roster pinned, both signatures count and
+    // the package applies — this is exactly what a fresh client did before
+    // the anchor existed.
+    let d = verify_manifest(
+        &doc("manifest_0.1.13_outsider.json"),
+        &doc("roster_v1_swapped.json"),
+        &k,
+        None,
+        Some(&attacker),
+        INSTALLED,
+        KNOWN,
+    )
+    .expect("the package is complete: release + alice, both genuine");
+    assert_eq!(d.action, Action::Apply);
+    assert_eq!(d.manifest.valid_approvers, vec!["alice", "mallory"]);
+
+    // With the real anchor pinned: refused, nothing trusted.
+    let r = verify_manifest(
+        &doc("manifest_0.1.13_outsider.json"),
+        &doc("roster_v1_swapped.json"),
+        &k,
+        None,
+        Some(&anchor()),
+        INSTALLED,
+        KNOWN,
+    );
+    refused(
+        Err(r.expect_err("attacker package")),
+        Step::Roster,
+        "is not the one pinned in this build",
+    );
+}
+
+#[test]
+fn anchor_shape_is_checked() {
+    assert_eq!(
+        RosterAnchor::new(
+            "6108dbfbffa0d3e89a7005ce8f69cc8908dd3abb9d5ab0f87e154400ef19b4c3",
+            1
+        )
+        .map(|a| a.core_digest),
+        Some("6108dbfbffa0d3e89a7005ce8f69cc8908dd3abb9d5ab0f87e154400ef19b4c3".to_string())
+    );
+    // Trimmed, not repaired.
+    assert!(RosterAnchor::new(
+        "  6108dbfbffa0d3e89a7005ce8f69cc8908dd3abb9d5ab0f87e154400ef19b4c3 ",
+        1
+    )
+    .is_some());
+    assert!(RosterAnchor::new("", 1).is_none(), "unconfigured");
+    assert!(
+        RosterAnchor::new(&"AB".repeat(32), 1).is_none(),
+        "pins are lowercase hex"
+    );
+    assert!(RosterAnchor::new(&"ab".repeat(31), 1).is_none(), "63 hex");
+    assert!(
+        RosterAnchor::new(&"ab".repeat(32), 0).is_none(),
+        "seq starts at 1"
     );
 }
 

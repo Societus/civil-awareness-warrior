@@ -397,6 +397,9 @@ accept    = valid ≥ required
 5. **Re-sign the roster under the new key**: `roster-sign --key <new key>`. The wrapper verifies
    the roster under the key it holds *now* (§5.3), so the published roster must carry the new
    key's signature from the moment the rotation is adopted. `seq` need not change for this.
+   Keep `issued_at` as well (`roster-build --issued-at <the current roster's>`) unless the roster
+   itself changed: the core digest covers `issued_at`, and only an unchanged core is still the
+   anchor (§8.2) for a client whose first contact is this rotation.
 6. Commit the rotation record (manifest + roster) to the repo — history stays auditable (plan §6).
 7. Publish: rotation manifest, then subsequent manifests signed with the new key.
 
@@ -409,7 +412,26 @@ accept    = valid ≥ required
 - Rotation manifests carry a `version` and are subject to the same **no-downgrade** rule as any
   manifest (plan §3.5). Serving an old rotation to a client that has already moved past its
   version is refused as a downgrade.
-- The binary pins the first key only; storage holds the adopted key (plan §6).
+- The binary pins the first key **and** the first roster — its `seq` and core digest, the
+  *anchor*: `PINNED_RELEASE_KEY_HEX`, `PINNED_ROSTER_DIGEST_HEX`, `PINNED_ROSTER_SEQ` in
+  `gui/src-tauri/src/update/mod.rs`. Storage holds the adopted key and the held roster (plan §6).
+- **Anchor rule (UPD-RT U1).** A client that holds no roster accepts ONLY the anchor roster:
+  `seq` and core digest must equal the pin, else refuse — the release signature alone establishes
+  nothing, so a stolen release key cannot choose the approvers on a fresh install (and could
+  before this rule). A replacement roster (`seq > 1`) therefore chains from a roster the client
+  *holds*, never from nothing: the host must serve the anchor roster, with a manifest verified
+  under it, to fresh installs. Step bundles (U3) are how one host does that once the live roster
+  has moved on.
+- **A lost store is not a fresh start (UPD-RT U1).** Adopting a roster writes a `baselined.json`
+  marker beside `trust.json`. If that marker exists and neither `trust.json` nor
+  `trust.json.bak` holds a roster, every check refuses ("trust store lost — reinstall or
+  restore"); the binary pin is never a fallback for a client that may have rotated past it.
+  Before the first baseline a corrupt store simply starts over — from the anchor. The backup
+  is the store that was good immediately before the last save; it is restored automatically.
+  Every state write is fsync-then-rename (file, then directory).
+- **Re-pin per build.** A build cut after a rotation or a roster change re-pins the newest
+  (key, roster digest, seq) and must never ship still naming a rotated-away key — release
+  checklist (`gui/CHANGELOG.md`), §9 for where the digest comes from.
 - A stolen release key alone cannot rotate: the rotation manifest still needs approver quorum.
 
 ### 8.3 Roster replacement — trust note and the stronger policy
@@ -438,6 +460,13 @@ the key ceremony). This costs no format change; it is policy only. If the human 
 plan's literal rule, the wrapper ignores `signatures.approvers` on rosters — and the finding
 above stands as an accepted risk. The red-team card (UPD-RT) should confirm either way.
 
+**UPD-C took the stronger policy, and UPD-RT closed the gap it left (U1).** The first roster is
+no longer "whatever the release key signed": the ceremony's roster is pinned in the wrapper
+binary by `seq` and core digest (§8.2, §9), so the release key establishes *nothing* on a client
+that holds no roster. Plan §6's "wrapper checks the roster signature, not a pinned hash — so
+approvers can join without a wrapper change" still holds for every roster *after* the first;
+only the anchor is pinned.
+
 ---
 
 ## 9. Key ceremony (manual — never through chat, never through `keygen`)
@@ -457,6 +486,12 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 - Public halves are public: the release public key is pinned in the wrapper binary; approver
   public keys go into the roster (`roster-build --approvers FILE`, `key_id <64-hex>` per line).
 - Roster v1 is signed with `roster-sign --key release.pem --expect-key <release pub>`.
+- **Record roster v1's core digest** beside the key pin (UPD-RT U1). `roster-sign`'s dry run
+  prints it (`core sha256 …`); it is `sha256("caw-approver-roster/v1:" + canonical core)`, the
+  §5.4 recipe. In `gui/src-tauri/src/update/mod.rs`: `PINNED_ROSTER_DIGEST_HEX` = that digest,
+  `PINNED_ROSTER_SEQ` = `1`. The wrapper accepts no first roster but this one (§8.2); a build
+  with either pin empty keeps the channel disabled (`not_configured`). A later build that moves
+  the anchor (after a rotation or roster change) re-pins all three together.
 - Private keys never pass through chat, tools, logs or any repo (plan §10, human step).
 
 ---
@@ -473,6 +508,7 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | Refusing `resolver`, unsafe paths, release key in roster, no-op rotation, rotation without `security` | tool | `update_pack.py` (and the spec rules, which the wrapper also enforces) |
 | `version` ordering + no-downgrade                           | **wrapper**  | plan §3.5; triple compare      |
 | Roster `seq` monotonicity                                   | **wrapper**  | §5.1, §8.2                     |
+| Roster anchor (first roster = pinned `seq` + core digest); lost-store refusal; `trust.json.bak` | **wrapper** | §8.2, §9 |
 | Built-in known-category set; refusing unknown categories    | **wrapper**  | plan §3.5; §6 step 9           |
 | Download + per-file `sha256`/`size` verification, atomic switch, delete-after-clean-run | **wrapper** | plan §3.6–3.7 |
 | Persisting the adopted release key; serving rotations in order | **wrapper** / host | §8.2                    |

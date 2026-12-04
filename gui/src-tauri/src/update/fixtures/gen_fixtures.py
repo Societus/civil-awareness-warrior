@@ -139,6 +139,10 @@ written.append(write("roster_v2_five_nocosig.json", roster(["alice", "bob", "car
 # v2 co-signed only by carol, who is NOT in v1: a new approver cannot co-sign
 # the roster that adds them.
 written.append(write("roster_v2_five_newcomer.json", roster(["alice", "bob", "carol", "dave", "erin"], 2, "release", ["carol"])))
+# seq poisoning (UPD-RT U1): v1's approvers at the largest seq the format
+# allows, release-signed — accepted at first contact, every later roster is
+# a "rollback". Only the pinned anchor refuses it (the seq is format-legal).
+written.append(write("roster_v1_poison.json", roster(["alice", "bob"], 9007199254740991, "release")))
 # seq 1 with attacker key mallory in place of bob, release-only: same seq as
 # the held v1 but a different approver set.
 written.append(write("roster_v1_swapped.json", roster(["alice", "mallory"], 1, "release")))

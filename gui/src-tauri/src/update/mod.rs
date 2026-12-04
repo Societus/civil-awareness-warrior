@@ -22,13 +22,19 @@
 //!
 //! 1. fetch the manifest (`…/manifest.json?from=<installed>`) and the roster;
 //! 2. verify both against the key the client holds and the roster it holds
-//!    ([`verify::verify_manifest`] — structure, release signature, roster,
-//!    approver quorum, rotation sanity, version ordering, categories);
+//!    — or, when it holds no roster yet, the one roster this build pins
+//!    ([`verify::RosterAnchor`]) — ([`verify::verify_manifest`] — structure,
+//!    release signature, roster, approver quorum, rotation sanity, version
+//!    ordering, categories);
 //! 3. download every file into staging and gate it on `size` + `sha256`;
 //! 4. rename staging into place, then repoint the loader atomically;
 //! 5. commit trust (adopted key, roster, notices) and emit the notice.
 //!
 //! Steps 3–5 only run for a trusted manifest that is newer than installed.
+//! A client that has baselined and then lost its trust store is refused
+//! before step 1 ([`store::TrustLost`]): the binary pin is not a fallback
+//! for it, because the pin is the *first* key and the first roster, and the
+//! client may have rotated past both.
 
 pub mod loader;
 pub mod store;
@@ -43,7 +49,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub use loader::{Fetcher, HttpFetcher, UpdateUrls};
 pub use store::{Notice, NoticeOut, TrustStore};
-pub use verify::{Action, Decision, Manifest, Version};
+pub use verify::{Action, Decision, Manifest, RosterAnchor, Version};
 
 /// The FIRST release public key (64 lowercase hex), pinned in the binary.
 ///
@@ -54,6 +60,34 @@ pub use verify::{Action, Decision, Manifest, Version};
 /// arrive as verified `key_rotation` manifests and live in the trust store
 /// (plan §6: "binary pins the first key only").
 pub const PINNED_RELEASE_KEY_HEX: &str = "";
+
+/// The core digest (64 lowercase hex, `core_digest(signed_string(roster))`)
+/// of the FIRST approver roster, pinned beside the key.
+///
+/// With nothing held, a client accepts ONLY the roster with this digest at
+/// [`PINNED_ROSTER_SEQ`] ([`verify::verify_roster`]). Before this pin the
+/// first roster was whatever the release key had signed — so a stolen
+/// release key alone chose the approvers on every fresh install and on
+/// every client that lost its trust store, then satisfied both signatures
+/// by itself (UPD-RT U1). The key is pinned so the *content* cannot be
+/// forged without an approver; this is pinned so the *approvers* cannot.
+///
+/// Same empty-until-ceremony semantics as the key: [`pinned_roster_anchor`]
+/// is `None` and the channel reports [`Outcome::NotConfigured`]. Later
+/// rosters chain from it by co-signature; a build cut after a rotation or
+/// roster change re-pins the newest (key, digest, seq) — release checklist,
+/// MANIFEST.md §8.2 / §9.
+pub const PINNED_ROSTER_DIGEST_HEX: &str = "";
+
+/// The `seq` of the pinned roster (`1` at the key ceremony; re-pinned
+/// together with [`PINNED_ROSTER_DIGEST_HEX`] when a build moves the anchor).
+pub const PINNED_ROSTER_SEQ: u64 = 1;
+
+/// The roster anchor this build pins, or `None` while the digest is empty
+/// or malformed (no ceremony yet — the channel is disabled).
+pub fn pinned_roster_anchor() -> Option<RosterAnchor> {
+    RosterAnchor::new(PINNED_ROSTER_DIGEST_HEX, PINNED_ROSTER_SEQ)
+}
 
 /// Default update host: the tracker's `/updates` routes (UPD-F serves
 /// `manifest.json` there). `LH_UPDATE_BASE_URL` overrides it — a mirror
@@ -169,26 +203,56 @@ fn report(installed: &Version, outcome: Outcome, notice: Option<NoticeOut>) -> C
 // ---------------------------------------------------------------------------
 
 /// Run one full check against `base_url`. The client trusts the adopted
-/// release key in its store, else `pin` (the binary's). `on_notice`
-/// receives every notice the check produces; the caller decides how to
-/// surface it (the app emits a Tauri event).
+/// release key in its store, else `pin` (the binary's); with no roster held
+/// it can adopt only `anchor` (the binary's). `on_notice` receives every
+/// notice the check produces; the caller decides how to surface it (the
+/// app emits a Tauri event).
+///
+/// Either pin missing → [`Outcome::NotConfigured`], nothing fetched. A
+/// baselined client whose trust store is gone → [`Outcome::Refused`] with
+/// [`store::TrustLost`]'s reason, nothing fetched, nothing written.
 pub async fn run_check(
     data_dir: &Path,
     base_url: &str,
     pin: &str,
+    anchor: Option<&RosterAnchor>,
     fetcher: &dyn Fetcher,
     on_notice: &mut (dyn FnMut(&NoticeOut) + Send),
 ) -> CheckReport {
     let installed = store::installed_version(data_dir);
-    let mut trust = store::load_trust(data_dir);
-    let Some(current_key) = release_key_now(&trust, pin) else {
-        // Nothing is trusted and nothing is fetched. Say it once.
-        if trust.last_check_ms.is_none() {
-            store::log_line(data_dir, "release key not pinned in this build — update channel disabled until the key ceremony");
-            trust.last_check_ms = Some(store::now_ms());
-            let _ = store::save_trust(data_dir, &trust);
+    let mut trust = match store::load_trust(data_dir) {
+        Ok(trust) => trust,
+        Err(lost) => {
+            store::log_line(data_dir, &format!("REFUSED {lost}; keeping {installed}"));
+            return report(
+                &installed,
+                Outcome::Refused {
+                    detail: lost.to_string(),
+                },
+                None,
+            );
         }
-        return report(&installed, Outcome::NotConfigured, None);
+    };
+    let current_key = match (release_key_now(&trust, pin), anchor) {
+        (Some(key), Some(_)) => key,
+        (key, _) => {
+            // Nothing is trusted and nothing is fetched. Say it once.
+            // (Here with a key means the anchor is missing.)
+            let why = if key.is_none() {
+                "release key not pinned in this build"
+            } else {
+                "roster anchor not pinned in this build"
+            };
+            if trust.last_check_ms.is_none() {
+                store::log_line(
+                    data_dir,
+                    &format!("{why} — update channel disabled until the key ceremony"),
+                );
+                trust.last_check_ms = Some(store::now_ms());
+                let _ = store::save_trust(data_dir, &trust);
+            }
+            return report(&installed, Outcome::NotConfigured, None);
+        }
     };
     trust.last_check_ms = Some(store::now_ms());
     let urls = match UpdateUrls::new(base_url) {
@@ -235,6 +299,7 @@ pub async fn run_check(
         &current_key,
         data_dir,
         &trust,
+        anchor,
         installed,
     ) {
         Ok(d) => d,
@@ -454,13 +519,15 @@ pub async fn run_check(
 }
 
 /// Steps 1–2 of MANIFEST.md §6 on raw bytes: strict parse of both
-/// documents, then the algorithm against the key and roster the client holds.
+/// documents, then the algorithm against the key and roster the client
+/// holds (the pinned anchor standing in for a roster it has yet to adopt).
 fn verify_documents(
     manifest_bytes: &[u8],
     roster_bytes: &[u8],
     current_key: &str,
     data_dir: &Path,
     trust: &TrustStore,
+    anchor: Option<&RosterAnchor>,
     installed: Version,
 ) -> Result<Decision, verify::Refusal> {
     let manifest = verify::parse_document(manifest_bytes, verify::MANIFEST_SCHEMA)?;
@@ -471,6 +538,7 @@ fn verify_documents(
         &roster,
         current_key,
         held.as_ref(),
+        anchor,
         installed,
         KNOWN_CATEGORIES,
     )
@@ -614,7 +682,15 @@ pub fn init(app: &AppHandle) {
         ),
     }
     let installed = store::installed_version(&data_dir);
-    let mut trust = store::load_trust(&data_dir);
+    // A lost store is logged here too (once per start) so the fact is in
+    // the log before the first check runs; the check itself refuses on it.
+    let mut trust = match store::load_trust(&data_dir) {
+        Ok(trust) => trust,
+        Err(lost) => {
+            store::log_line(&data_dir, &lost.to_string());
+            TrustStore::default()
+        }
+    };
     if let Some(notice) = trust.notice.clone() {
         if notice.resolved_at(installed) {
             trust.notice = None;
@@ -673,6 +749,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<CheckReport, String> {
         &data_dir,
         &update_base_url(),
         PINNED_RELEASE_KEY_HEX,
+        pinned_roster_anchor().as_ref(),
         &fetcher,
         &mut |notice: &NoticeOut| {
             let _ = handle.emit(NOTICE_EVENT, notice);
@@ -687,7 +764,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<CheckReport, String> {
 #[tauri::command]
 pub fn get_update_notice(app: AppHandle) -> Option<NoticeOut> {
     let data_dir = data_dir_of(&app).ok()?;
-    let trust = store::load_trust(&data_dir);
+    let trust = store::load_trust(&data_dir).unwrap_or_default();
     pending_notice(&trust, &store::installed_version(&data_dir), &mut |_| {})
 }
 

@@ -1,0 +1,22 @@
+{
+  "approvers": [
+    {
+      "key": "15e3229949c1b752f653f810db2e47269dac302a331fdf0af8fa3634290155d1",
+      "key_id": "alice"
+    },
+    {
+      "key": "f29384976f83bb593b604a573c36a231ecb30792bc61354ae031cd1ecf664fb7",
+      "key_id": "bob"
+    }
+  ],
+  "issued_at": 1764900000000,
+  "schema": "caw-approver-roster/v1",
+  "seq": 9007199254740991,
+  "signatures": {
+    "approvers": [],
+    "release": {
+      "key": "bcdfdb7a3a54fa4374b2b5ee78395ce0236e88fb4f9fe7eda35c394763673d2e",
+      "signature": "0ed671e1e7bfd5a134d22eb1cb890a4100a9d0114ace1efc24415677e27464f42fc2c845208ceffb477f8c0d6309c585304518d231f428446029c31c68890100"
+    }
+  }
+}

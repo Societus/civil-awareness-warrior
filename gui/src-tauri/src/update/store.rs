@@ -3,18 +3,29 @@
 //! anywhere).
 //!
 //! ```text
-//! <data_dir>/update/trust.json      adopted release key, held roster, pending notices
-//! <data_dir>/update/update.log      append-only refusals / applies (size-capped)
-//! <data_dir>/content/current.json   the pointer: which versioned dir is live
-//! <data_dir>/content/v<X.Y.Z>/      one directory per applied content version
-//! <data_dir>/content/.staging-*/    an in-progress download (removed on failure)
+//! <data_dir>/update/trust.json        adopted release key, held roster, pending notices
+//! <data_dir>/update/trust.json.bak    the last-known-good copy of the above
+//! <data_dir>/update/baselined.json    "this client has baselined" — see `Baseline`
+//! <data_dir>/update/update.log        append-only refusals / applies (size-capped)
+//! <data_dir>/content/current.json     the pointer: which versioned dir is live
+//! <data_dir>/content/v<X.Y.Z>/        one directory per applied content version
+//! <data_dir>/content/.staging-*/      an in-progress download (removed on failure)
 //! ```
 //!
 //! Every write lands through [`atomic_write`]: a temp file in the target
-//! directory, then rename. A crash mid-write leaves the previous file
-//! intact, never a half-written one — the pointer especially must either
-//! name the old content or the new, never a mix (plan §3.7).
+//! directory, fsynced, then rename, then the directory fsynced. A crash
+//! mid-write leaves the previous file intact, never a half-written one —
+//! the pointer especially must either name the old content or the new,
+//! never a mix (plan §3.7) — and a crash after the write cannot bring the
+//! old name back.
+//!
+//! The trust store is the one file whose *absence* is a security state, not
+//! a fresh start: a client that has baselined and then loses `trust.json`
+//! is refused ([`TrustLost`]) until a human restores it. Rebuilding it from
+//! the binary pin would resurrect a rotated-away release key with no
+//! roster — the exact state a stolen key needs (UPD-RT U1).
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +36,8 @@ use serde_json::Value;
 use super::verify::{Roster, Version};
 
 pub const TRUST_FILE: &str = "trust.json";
+pub const TRUST_BAK_FILE: &str = "trust.json.bak";
+pub const BASELINE_FILE: &str = "baselined.json";
 pub const LOG_FILE: &str = "update.log";
 pub const POINTER_FILE: &str = "current.json";
 /// The update log is a diagnostic tail, not an archive: past this size it
@@ -37,9 +50,11 @@ const LOG_KEEP_BYTES: u64 = 32 * 1024;
 // ---------------------------------------------------------------------------
 
 /// What the client trusts between runs. Written only after a document
-/// verified; a corrupt or missing store fails closed to "binary pin, no
-/// roster" — the client then refuses everything until it re-establishes
-/// trust through the release key.
+/// verified. Missing or corrupt is NOT a reset: for a client that has
+/// baselined, [`load_trust`] answers [`TrustLost`] and every check refuses
+/// until the store is restored. Only a client that never baselined starts
+/// from defaults — and even it can adopt only the roster the binary pins
+/// ([`super::verify::RosterAnchor`]), never whatever the host serves.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrustStore {
     /// The adopted release public key (64 hex). `None` → the binary pin.
@@ -58,6 +73,43 @@ pub struct TrustStore {
     /// The most recent refusal, for the status surface (the log has them all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refusal: Option<String>,
+}
+
+/// "This client has baselined": a roster has been persisted here at least
+/// once. Kept in its own file beside `trust.json` — inside it the marker
+/// would be lost together with the store it is meant to vouch for. Its
+/// presence turns a missing or unreadable `trust.json` (with no usable
+/// `.bak`) into [`TrustLost`] instead of a fresh start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Baseline {
+    /// `seq` of the roster that was held when the marker was written.
+    pub roster_seq: u64,
+    /// Its core digest (diagnostics: tells a human which roster the
+    /// client was on when the store was lost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_core_digest: Option<String>,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+/// A baselined client whose trust store is gone. The check refuses with
+/// this: nothing is fetched, nothing is written, the binary pin is not
+/// consulted. Recovery is a human action — reinstall, or put `trust.json`
+/// (or `trust.json.bak`) back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustLost {
+    /// What was found on disk, for the log and the status surface.
+    pub detail: String,
+}
+
+impl fmt::Display for TrustLost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "trust store lost — reinstall or restore ({})",
+            self.detail
+        )
+    }
 }
 
 /// A notice the UI must keep showing. `ContentApplied` is deliberately not
@@ -105,51 +157,219 @@ pub fn trust_path(data_dir: &Path) -> PathBuf {
     update_dir(data_dir).join(TRUST_FILE)
 }
 
+pub fn trust_bak_path(data_dir: &Path) -> PathBuf {
+    update_dir(data_dir).join(TRUST_BAK_FILE)
+}
+
+pub fn baseline_path(data_dir: &Path) -> PathBuf {
+    update_dir(data_dir).join(BASELINE_FILE)
+}
+
 pub fn log_path(data_dir: &Path) -> PathBuf {
     update_dir(data_dir).join(LOG_FILE)
 }
 
-/// Load the trust store. Missing → defaults. Corrupt → defaults plus a log
-/// line: a store we cannot parse is not a store we can trust, and the
-/// release-key path re-establishes everything legitimately.
-pub fn load_trust(data_dir: &Path) -> TrustStore {
-    let path = trust_path(data_dir);
-    let Some(text) = fs::read_to_string(&path).ok() else {
-        return TrustStore::default();
-    };
-    match serde_json::from_str::<TrustStore>(&text) {
-        Ok(store) => store,
-        Err(e) => {
-            log_line(
-                data_dir,
-                &format!("trust store unreadable ({e}); starting from the binary pin"),
-            );
-            TrustStore::default()
+/// Load the trust store, putting the last-known-good copy back in place
+/// when the primary is missing or unreadable.
+///
+/// * Primary readable and (for a baselined client) holding a roster → it.
+///   A readable file *without* a roster is not "the store" on a baselined
+///   client, it is a placeholder — the marker says a roster used to be here.
+/// * Otherwise `trust.json.bak`, under the same rule → copied back over
+///   the primary, logged, returned.
+/// * Otherwise a client that never baselined starts from defaults (an
+///   unreadable file is logged); a client that has baselined gets
+///   [`TrustLost`] — never defaults, never the binary pin. The caller
+///   decides how loud that is; the check refuses on it.
+pub fn load_trust(data_dir: &Path) -> Result<TrustStore, TrustLost> {
+    let baseline = read_baseline(data_dir);
+    let must_hold = baseline_path(data_dir).exists();
+    let primary = read_store(&trust_path(data_dir));
+    if let Ok(store) = &primary {
+        if acceptable(store, must_hold) {
+            return Ok(store.clone());
         }
     }
+    let backup = read_store(&trust_bak_path(data_dir));
+    if let Ok(bak) = &backup {
+        if acceptable(bak, must_hold) {
+            let bytes = fs::read(trust_bak_path(data_dir)).unwrap_or_default();
+            if let Err(e) = atomic_write(&trust_path(data_dir), &bytes) {
+                log_line(
+                    data_dir,
+                    &format!("could not put the last-known-good trust store back in place: {e}"),
+                );
+            }
+            log_line(
+                data_dir,
+                &format!(
+                    "{TRUST_FILE} {}; restored the last-known-good copy {TRUST_BAK_FILE}",
+                    unreadable(&primary)
+                ),
+            );
+            return Ok(bak.clone());
+        }
+    }
+    // Neither copy holds a roster (or exists). What that means depends on
+    // the marker's *presence*, never on whether its content parses.
+    if must_hold {
+        let baseline = baseline
+            .map(|b| {
+                format!(
+                    "seq {}{}",
+                    b.roster_seq,
+                    b.roster_core_digest
+                        .as_deref()
+                        .map(|d| format!(" (core {d})"))
+                        .unwrap_or_default()
+                )
+            })
+            .unwrap_or_else(|| "unknown (marker unreadable)".to_string());
+        return Err(TrustLost {
+            detail: format!(
+                "{TRUST_FILE} {}; {TRUST_BAK_FILE} {}; baseline roster {baseline}",
+                unreadable(&primary),
+                unreadable(&backup)
+            ),
+        });
+    }
+    if let Err(e) = &primary {
+        log_line(
+            data_dir,
+            &format!("{TRUST_FILE} {e}; never baselined — starting from the pinned roster anchor"),
+        );
+    }
+    Ok(TrustStore::default())
+}
+
+/// The marker, if present. An unreadable marker still counts as present
+/// (`baseline_path().exists()` is the signal; the content is diagnostics).
+fn read_baseline(data_dir: &Path) -> Option<Baseline> {
+    let text = fs::read_to_string(baseline_path(data_dir)).ok()?;
+    serde_json::from_str::<Baseline>(&text).ok()
+}
+
+/// `Err` says why in one clause: "is missing" / "is unreadable (…)".
+fn read_store(path: &Path) -> Result<TrustStore, String> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "is missing".to_string()
+        } else {
+            format!("cannot be read ({e})")
+        }
+    })?;
+    serde_json::from_str::<TrustStore>(&text).map_err(|e| format!("is unreadable ({e})"))
+}
+
+fn unreadable(result: &Result<TrustStore, String>) -> String {
+    match result {
+        Ok(_) => "is readable but holds no roster".to_string(),
+        Err(e) => e.clone(),
+    }
+}
+
+/// A store that may be trusted as "the" store: readable, and holding a
+/// roster that still parses whenever the client has baselined.
+fn acceptable(store: &TrustStore, must_hold: bool) -> bool {
+    !must_hold || holds_roster(store)
+}
+
+fn holds_roster(store: &TrustStore) -> bool {
+    roster_from_store(store).is_some()
+}
+
+/// The roster a store holds, rebuilt from its stored document — `None`
+/// when it holds none or the document no longer parses.
+fn roster_from_store(store: &TrustStore) -> Option<Roster> {
+    Roster::from_stored(store.roster.as_ref()?).ok()
 }
 
 /// The roster the client holds, rebuilt from the stored document. `None`
 /// when nothing is held or the stored document no longer parses — the
-/// latter is logged and leaves the client re-establishing its baseline.
+/// latter is logged and leaves the client re-establishing its baseline
+/// from the pinned anchor (which is all it can do: a baselined client
+/// never gets this far with a store that holds no roster, see
+/// [`load_trust`]).
 pub fn held_roster(data_dir: &Path, store: &TrustStore) -> Option<Roster> {
-    let document = store.roster.as_ref()?;
-    match Roster::from_stored(document) {
-        Ok(roster) => Some(roster),
-        Err(e) => {
-            log_line(
-                data_dir,
-                &format!("held roster unreadable ({e}); treating none as held"),
-            );
-            None
-        }
+    let roster = roster_from_store(store);
+    if roster.is_none() && store.roster.is_some() {
+        log_line(
+            data_dir,
+            "held roster document no longer parses; treating none as held",
+        );
     }
+    roster
 }
 
 pub fn save_trust(data_dir: &Path, store: &TrustStore) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(store).map_err(|e| format!("trust store serialize: {e}"))?;
-    atomic_write(&trust_path(data_dir), json.as_bytes())
+    let path = trust_path(data_dir);
+    // Whatever is a good store right now becomes the last-known-good copy
+    // before it is replaced. Best-effort: a failure here is logged and the
+    // save goes on — the primary write is what the caller is waiting for.
+    let must_hold = baseline_path(data_dir).exists();
+    if let Ok(current) = fs::read(&path) {
+        if let Ok(store) = serde_json::from_slice::<TrustStore>(&current) {
+            if acceptable(&store, must_hold) {
+                if let Err(e) = atomic_write(&trust_bak_path(data_dir), &current) {
+                    log_line(
+                        data_dir,
+                        &format!("could not refresh {TRUST_BAK_FILE}: {e}"),
+                    );
+                }
+            }
+        }
+    }
+    atomic_write(&path, json.as_bytes())?;
+    mark_baselined(data_dir, store);
+    Ok(())
+}
+
+/// Write the baseline marker once a roster is held, and again whenever the
+/// held roster changes (first baseline, replacement). Written *after*
+/// `trust.json`: a crash between the two leaves a client that holds a
+/// roster without the marker — the next save writes it. The reverse order
+/// would turn the same crash into a client that refuses every check.
+fn mark_baselined(data_dir: &Path, store: &TrustStore) {
+    let Some(roster) = roster_from_store(store) else {
+        return;
+    };
+    let path = baseline_path(data_dir);
+    if read_baseline(data_dir).is_some_and(|b| {
+        b.roster_seq == roster.seq && b.roster_core_digest.as_deref() == Some(&roster.core_digest)
+    }) {
+        return;
+    }
+    let first = !path.exists();
+    let marker = Baseline {
+        roster_seq: roster.seq,
+        roster_core_digest: Some(roster.core_digest.clone()),
+        at_ms: now_ms(),
+    };
+    let write = serde_json::to_string_pretty(&marker)
+        .map_err(|e| format!("serialize: {e}"))
+        .and_then(|json| atomic_write(&path, json.as_bytes()));
+    match write {
+        Ok(()) if first => log_line(
+            data_dir,
+            &format!(
+                "BASELINED roster seq {} (core {}): from now on a lost trust store is refused, never re-baselined",
+                roster.seq, roster.core_digest
+            ),
+        ),
+        Ok(()) => log_line(
+            data_dir,
+            &format!(
+                "baseline now roster seq {} (core {})",
+                roster.seq, roster.core_digest
+            ),
+        ),
+        Err(e) => log_line(
+            data_dir,
+            &format!("could not write {BASELINE_FILE}: {e} — a lost trust store would go unnoticed"),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -280,7 +500,10 @@ pub fn now_ms() -> u64 {
 
 /// Write `bytes` to `path` through a temp file in the same directory
 /// followed by rename: readers see the old content or the new, never a mix.
-/// Mode 0600 on unix, matching every other state file in the data dir.
+/// The file is fsynced before the rename (no empty file under a valid name
+/// after a power loss) and the directory after it (the rename itself is
+/// metadata the power loss would otherwise take back). Mode 0600 on unix,
+/// matching every other state file in the data dir.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -293,19 +516,41 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .ok_or_else(|| format!("{} has no file name", path.display()))?;
     let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
     let write = (|| -> Result<(), String> {
-        fs::write(&tmp, bytes).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+        let mut file = fs::File::create(&tmp)
+            .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
+        // Bytes and mode must be on the medium before anything can point
+        // at them.
+        file.sync_all()
+            .map_err(|e| format!("could not flush {}: {e}", tmp.display()))?;
+        drop(file);
         fs::rename(&tmp, path)
-            .map_err(|e| format!("could not move {} into place: {e}", tmp.display()))
+            .map_err(|e| format!("could not move {} into place: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        sync_dir(parent);
+        Ok(())
     })();
     if write.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     write
+}
+
+/// Best-effort on purpose: a filesystem that refuses directory fsync must
+/// not turn every state write into a failure — the file itself was flushed
+/// before the rename. (Windows offers no directory fsync through std; the
+/// file sync above is what holds there.)
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+        eprintln!("update: could not flush {}: {e}", dir.display());
+    }
 }
 
 #[cfg(test)]
@@ -319,18 +564,31 @@ mod tests {
         dir
     }
 
+    const ROSTER_V1: &str = include_str!("fixtures/roster_v1_k1.json");
+
+    /// A fixture roster as the fixtures issue it, and its core digest —
+    /// what a build that pinned it would carry.
+    fn roster_doc(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn roster_digest(text: &str) -> String {
+        Roster::from_stored(&roster_doc(text)).unwrap().core_digest
+    }
+
     #[test]
     fn trust_store_roundtrip_is_atomic_and_0600() {
         let dir = temp_dir("trust");
         assert_eq!(
             load_trust(&dir),
-            TrustStore::default(),
+            Ok(TrustStore::default()),
             "missing → defaults"
         );
+        assert!(!baseline_path(&dir).exists(), "nothing baselined yet");
 
         let store = TrustStore {
             release_key: Some("ab".repeat(32)),
-            roster: Some(serde_json::json!({"schema": "caw-approver-roster/v1"})),
+            roster: Some(roster_doc(ROSTER_V1)),
             notice: Some(Notice::SecurityRequired {
                 version: "0.1.10".to_string(),
             }),
@@ -338,13 +596,28 @@ mod tests {
             last_refusal: None,
         };
         save_trust(&dir, &store).unwrap();
-        assert_eq!(load_trust(&dir), store);
+        assert_eq!(load_trust(&dir), Ok(store.clone()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(trust_path(&dir)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        // Persisting a roster is what baselines the client: the marker says
+        // so, naming the roster. The first save had nothing to back up.
+        let marker: Baseline =
+            serde_json::from_str(&fs::read_to_string(baseline_path(&dir)).unwrap()).unwrap();
+        assert_eq!(marker.roster_seq, 1);
+        assert_eq!(
+            marker.roster_core_digest.as_deref(),
+            Some(roster_digest(ROSTER_V1).as_str()),
+            "the digest of the roster the client adopted"
+        );
+        assert!(!trust_bak_path(&dir).exists());
+        assert!(fs::read_to_string(log_path(&dir))
+            .unwrap()
+            .contains("BASELINED roster seq 1 (core "));
+
         // No temp file is left behind.
         let leftovers: Vec<String> = fs::read_dir(update_dir(&dir))
             .unwrap()
@@ -353,12 +626,199 @@ mod tests {
             .filter(|n| n.contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        // Corrupt store: defaults, and the fact is logged.
+    /// UPD-RT U1 fix 2: once a client has baselined, a trust store that is
+    /// gone is a loss to refuse on — never a fresh start that falls back to
+    /// the binary pin and re-baselines from whatever the host serves.
+    #[test]
+    fn a_baselined_client_whose_store_is_lost_is_refused_not_reset() {
+        let dir = temp_dir("lost");
+        let roster: Value =
+            serde_json::from_str(include_str!("fixtures/roster_v1_k2.json")).unwrap();
+        let store = TrustStore {
+            release_key: Some("cd".repeat(32)),
+            roster: Some(roster),
+            ..TrustStore::default()
+        };
+        // Two saves, so a backup exists and "lost" below means BOTH copies.
+        save_trust(&dir, &store).unwrap();
+        save_trust(&dir, &store).unwrap();
+        assert!(trust_bak_path(&dir).exists());
+        let wipe = |dir: &Path| {
+            let _ = fs::remove_file(trust_path(dir));
+            let _ = fs::remove_file(trust_bak_path(dir));
+        };
+
+        // Both deleted: lost, and a loss writes nothing.
+        wipe(&dir);
+        let lost = load_trust(&dir).expect_err("baselined + no store = lost");
+        assert!(
+            lost.to_string()
+                .starts_with("trust store lost — reinstall or restore ("),
+            "{lost}"
+        );
+        assert!(
+            lost.detail.contains("trust.json is missing"),
+            "{}",
+            lost.detail
+        );
+        assert!(
+            lost.detail.contains("trust.json.bak is missing"),
+            "{}",
+            lost.detail
+        );
+        assert!(
+            lost.detail.contains("baseline roster seq 1 (core "),
+            "{}",
+            lost.detail
+        );
+        assert!(!trust_path(&dir).exists(), "a loss writes nothing");
+
+        // Truncated / garbage, no backup: lost.
+        save_trust(&dir, &store).unwrap();
         fs::write(trust_path(&dir), "{not json").unwrap();
-        assert_eq!(load_trust(&dir), TrustStore::default());
+        let lost = load_trust(&dir).expect_err("garbage + baselined = lost");
+        assert!(
+            lost.detail.contains("trust.json is unreadable"),
+            "{}",
+            lost.detail
+        );
+
+        // A readable placeholder is not "the store": the marker says a
+        // roster used to be here, and `{}` has none.
+        fs::write(trust_path(&dir), "{}").unwrap();
+        let lost = load_trust(&dir).expect_err("roster-less store + baselined = lost");
+        assert!(
+            lost.detail
+                .contains("trust.json is readable but holds no roster"),
+            "{}",
+            lost.detail
+        );
+
+        // A roster that no longer parses counts the same.
+        save_trust(&dir, &store).unwrap();
+        let mut bad = store.clone();
+        bad.roster = Some(serde_json::json!({"schema": "caw-approver-roster/v1", "seq": "one"}));
+        fs::write(trust_path(&dir), serde_json::to_string(&bad).unwrap()).unwrap();
+        assert!(load_trust(&dir).is_err(), "unparseable roster = lost");
+
+        // An unreadable marker still counts as "baselined": the file is the
+        // signal, its content only diagnostics.
+        save_trust(&dir, &store).unwrap();
+        wipe(&dir);
+        fs::write(baseline_path(&dir), "not json").unwrap();
+        let lost = load_trust(&dir).expect_err("unreadable marker still vouches");
+        assert!(
+            lost.to_string()
+                .starts_with("trust store lost — reinstall or restore ("),
+            "{lost}"
+        );
+        assert!(
+            lost.detail
+                .contains("baseline roster unknown (marker unreadable)"),
+            "{}",
+            lost.detail
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// UPD-RT U1 fix 2: `trust.json.bak` is the last-known-good copy — the
+    /// store that was good immediately before the last save — and it is put
+    /// back in place before anything refuses.
+    #[test]
+    fn a_lost_store_is_restored_from_the_last_known_good_copy() {
+        let dir = temp_dir("restore");
+        let roster: Value =
+            serde_json::from_str(include_str!("fixtures/roster_v1_k1.json")).unwrap();
+        let a = TrustStore {
+            roster: Some(roster.clone()),
+            ..TrustStore::default()
+        };
+        let b = TrustStore {
+            release_key: Some("cd".repeat(32)),
+            roster: Some(roster),
+            ..TrustStore::default()
+        };
+        save_trust(&dir, &a).unwrap();
+        save_trust(&dir, &b).unwrap();
+        // One save behind by construction: whatever was good right before.
+        assert_eq!(
+            fs::read_to_string(trust_bak_path(&dir)).unwrap(),
+            serde_json::to_string_pretty(&a).unwrap()
+        );
+
+        // Corrupt primary → the backup is put back, on disk and in hand.
+        fs::write(trust_path(&dir), "{not json").unwrap();
+        assert_eq!(load_trust(&dir), Ok(a.clone()));
+        assert_eq!(
+            fs::read_to_string(trust_path(&dir)).unwrap(),
+            serde_json::to_string_pretty(&a).unwrap(),
+            "the backup was copied back over the garbage"
+        );
+        assert!(fs::read_to_string(log_path(&dir))
+            .unwrap()
+            .contains("trust.json is unreadable ("));
+        assert!(fs::read_to_string(log_path(&dir))
+            .unwrap()
+            .contains("; restored the last-known-good copy trust.json.bak"));
+
+        // Deleted primary → the same way.
+        wipe_file(&dir);
+        assert_eq!(load_trust(&dir), Ok(a.clone()));
+        assert!(trust_path(&dir).exists());
+        assert!(fs::read_to_string(log_path(&dir))
+            .unwrap()
+            .contains("trust.json is missing; restored the last-known-good copy"));
+
+        // Both gone → lost, not defaults.
+        wipe_file(&dir);
+        let _ = fs::remove_file(trust_bak_path(&dir));
+        assert!(load_trust(&dir).is_err());
+
+        // Once baselined, a roster-less placeholder never becomes the
+        // backup: it would be worth nothing to restore from.
+        save_trust(&dir, &b).unwrap();
+        save_trust(&dir, &b).unwrap();
+        let good_bak = fs::read(trust_bak_path(&dir)).unwrap();
+        fs::write(trust_path(&dir), "{}").unwrap();
+        save_trust(&dir, &b).unwrap();
+        assert_eq!(
+            fs::read(trust_bak_path(&dir)).unwrap(),
+            good_bak,
+            "placeholder never became the backup"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wipe_file(dir: &Path) {
+        let _ = fs::remove_file(trust_path(dir));
+    }
+
+    /// Before the first baseline there is nothing to lose: a corrupt store
+    /// on a fresh client is logged and starts over — and "over" can only
+    /// mean the pinned anchor.
+    #[test]
+    fn a_never_baselined_client_with_a_corrupt_store_starts_fresh() {
+        let dir = temp_dir("fresh");
+        fs::create_dir_all(update_dir(&dir)).unwrap();
+        fs::write(trust_path(&dir), "{not json").unwrap();
+        assert_eq!(load_trust(&dir), Ok(TrustStore::default()));
         let log = fs::read_to_string(log_path(&dir)).unwrap();
-        assert!(log.contains("trust store unreadable"), "{log}");
+        assert!(
+            log.contains("trust.json is unreadable (")
+                && log.contains("never baselined — starting from the pinned roster anchor"),
+            "{log}"
+        );
+        // A pre-baseline store (no roster yet) round-trips as-is.
+        let pre = TrustStore {
+            last_check_ms: Some(7),
+            ..TrustStore::default()
+        };
+        save_trust(&dir, &pre).unwrap();
+        assert_eq!(load_trust(&dir), Ok(pre));
+        assert!(!baseline_path(&dir).exists(), "no roster → not baselined");
         let _ = fs::remove_dir_all(&dir);
     }
 

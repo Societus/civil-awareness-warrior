@@ -8,7 +8,7 @@ cross-checks the Rust verifier against the Python side of the scheme on every ru
 | file                 | what it is                                                                 |
 |----------------------|----------------------------------------------------------------------------|
 | `manifest_*.json`    | update manifests — valid updates, plus every refusal case the tests pin   |
-| `roster_*.json`      | approver rosters — the baseline, the mid-rotation re-sign, replacements   |
+| `roster_*.json`      | approver rosters — the baseline (the pinned anchor), the mid-rotation re-sign, replacements, the release-key-only attacker roster (`_swapped`), a seq-poison |
 | `keys.json`          | the TEST **public** keys (never private material)                          |
 | `content.json`       | the exact bytes each manifest's files hash to (served by the in-memory host) |
 | `gen_fixtures.py`    | regenerates everything above (run on purpose — every key and signature changes) |

@@ -17,6 +17,9 @@ fn fixture(name: &str) -> &'static str {
         "roster_v1_k2.json" => include_str!("fixtures/roster_v1_k2.json"),
         "roster_v2_five.json" => include_str!("fixtures/roster_v2_five.json"),
         "roster_v1_mallory.json" => include_str!("fixtures/roster_v1_mallory.json"),
+        // The release-key-only attacker package (UPD-RT U1).
+        "roster_v1_swapped.json" => include_str!("fixtures/roster_v1_swapped.json"),
+        "manifest_0.1.13_outsider.json" => include_str!("fixtures/manifest_0.1.13_outsider.json"),
         "manifest_0.1.10.json" => include_str!("fixtures/manifest_0.1.10.json"),
         "manifest_0.1.10_security.json" => include_str!("fixtures/manifest_0.1.10_security.json"),
         "manifest_0.1.11_rotation.json" => include_str!("fixtures/manifest_0.1.11_rotation.json"),
@@ -149,10 +152,45 @@ async fn run(dir: &Path, host: Host, pin: &str) -> (CheckReport, Vec<NoticeOut>)
     run_with(dir, host.build(), pin).await
 }
 
+/// A check by a build that pins the v1 roster (as every test here does
+/// unless it says otherwise).
 async fn run_with(dir: &Path, fetcher: MapFetcher, pin: &str) -> (CheckReport, Vec<NoticeOut>) {
+    run_anchored(dir, fetcher, pin, Some(&anchor())).await
+}
+
+/// A check by a build that pins no roster at all.
+async fn run_unanchored(
+    dir: &Path,
+    fetcher: MapFetcher,
+    pin: &str,
+) -> (CheckReport, Vec<NoticeOut>) {
+    run_anchored(dir, fetcher, pin, None).await
+}
+
+async fn run_anchored(
+    dir: &Path,
+    fetcher: MapFetcher,
+    pin: &str,
+    anchor: Option<&verify::RosterAnchor>,
+) -> (CheckReport, Vec<NoticeOut>) {
     let mut notices = Vec::new();
-    let report = run_check(dir, BASE, pin, &fetcher, &mut |n| notices.push(n.clone())).await;
+    let report = run_check(dir, BASE, pin, anchor, &fetcher, &mut |n| {
+        notices.push(n.clone())
+    })
+    .await;
     (report, notices)
+}
+
+/// The roster anchor the build under test pins: roster v1 as issued.
+fn anchor() -> verify::RosterAnchor {
+    let r = verify::Roster::from_stored(
+        &serde_json::from_str::<Value>(fixture("roster_v1_k1.json")).unwrap(),
+    )
+    .unwrap();
+    verify::RosterAnchor {
+        seq: r.seq,
+        core_digest: r.core_digest,
+    }
 }
 
 fn log(dir: &Path) -> String {
@@ -183,6 +221,25 @@ fn no_key_pinned_means_the_channel_is_off_and_nothing_is_fetched() {
     assert!(rt.1.is_empty());
     assert!(log(&dir).contains("release key not pinned"));
     assert!(!store::content_root(&dir).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The roster anchor has the same empty-until-ceremony semantics as the
+/// key: a build with a key but no pinned roster trusts nothing rather than
+/// letting the key pick the approvers.
+#[tokio::test]
+async fn no_roster_anchor_pinned_means_the_channel_is_off_and_nothing_is_fetched() {
+    let dir = temp_dir("unanchored");
+    seed_installed(&dir, "0.1.9");
+    let fetcher = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json")
+        .build();
+    let (report, notices) = run_unanchored(&dir, fetcher, &k1()).await;
+    assert_eq!(report.outcome, Outcome::NotConfigured);
+    assert!(notices.is_empty());
+    assert!(log(&dir).contains("roster anchor not pinned in this build"));
+    assert!(!store::content_root(&dir).join("v0.1.10").exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -218,18 +275,24 @@ async fn a_verified_content_update_applies_silently_and_the_next_check_is_curren
     let pointer = store::load_pointer(&dir).unwrap();
     assert_eq!(pointer.previous_dir.as_deref(), Some("v0.1.9"));
     assert!(!pointer.clean);
-    let trust = store::load_trust(&dir);
+    let trust = store::load_trust(&dir).unwrap();
     assert!(
         trust.release_key.is_none(),
         "no rotation: the binary pin stays the key"
     );
     assert!(trust.roster.is_some() && trust.notice.is_none() && trust.last_refusal.is_none());
     assert!(trust.last_check_ms.is_some());
+    // Adopting the roster is what baselines this client from now on.
+    assert!(store::baseline_path(&dir).exists(), "baselined");
     let log = log(&dir);
     assert!(
         log.contains("APPLIED 0.1.10 (2 file(s), 13 bytes;")
-            && log.contains("roster seq 1 (core ")
-            && log.contains("previous v0.1.9 kept"),
+            && log.contains(&format!("roster seq 1 (core {}", anchor().core_digest))
+            && log.contains("previous v0.1.9 kept")
+            && log.contains(&format!(
+                "BASELINED roster seq 1 (core {}",
+                anchor().core_digest
+            )),
         "{log}"
     );
 
@@ -267,7 +330,7 @@ async fn a_security_update_is_loud_once_and_then_clear() {
     );
     assert_eq!(report.notice, notices.first().cloned());
     assert!(
-        store::load_trust(&dir).notice.is_none(),
+        store::load_trust(&dir).unwrap().notice.is_none(),
         "installed → no longer pending"
     );
     let _ = fs::remove_dir_all(&dir);
@@ -311,7 +374,7 @@ async fn a_pending_security_update_stays_loud_until_it_installs() {
         "staging discarded"
     );
     assert_eq!(
-        store::load_trust(&dir).notice,
+        store::load_trust(&dir).unwrap().notice,
         Some(Notice::SecurityRequired {
             version: "0.1.10".to_string()
         })
@@ -341,7 +404,7 @@ async fn a_pending_security_update_stays_loud_until_it_installs() {
             applied: true
         }]
     );
-    assert!(store::load_trust(&dir).notice.is_none());
+    assert!(store::load_trust(&dir).unwrap().notice.is_none());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -391,7 +454,7 @@ async fn refused_documents_change_nothing_and_are_logged() {
         2,
         "v0.1.9 + pointer only"
     );
-    let trust = store::load_trust(&dir);
+    let trust = store::load_trust(&dir).unwrap();
     assert!(
         trust.roster.is_none(),
         "a refused manifest never advances trust"
@@ -408,6 +471,219 @@ async fn refused_documents_change_nothing_and_are_logged() {
         "{log}"
     );
     assert_eq!(log.lines().filter(|l| l.contains("REFUSED")).count(), 3);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U1: the complete release-key-only package — a roster the release
+/// key signed with an attacker approver (`roster_v1_swapped`), plus a
+/// manifest signed by the release key AND that attacker
+/// (`manifest_0.1.13_outsider`: alice + mallory, both genuine signatures).
+/// Before the anchor, a fresh client adopted the roster and applied the
+/// manifest: two signatures, one key. Now the pin refuses it at the roster
+/// step, nothing is trusted or loaded, and the genuine update still applies.
+#[tokio::test]
+async fn a_release_key_only_attacker_package_cannot_baseline_a_fresh_client() {
+    let dir = temp_dir("attacker");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_outsider.json")
+        .roster("roster_v1_swapped.json")
+        .content_of("0.1.13", "manifest_0.1.13_outsider.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("roster: first roster core digest")
+                && detail.contains("is not the one pinned in this build")),
+        "{:?}",
+        report.outcome
+    );
+    assert!(notices.is_empty());
+    assert_eq!(store::installed_version(&dir), V_0_1_9);
+    assert!(
+        !store::content_root(&dir).join("v0.1.13").exists(),
+        "nothing staged or switched"
+    );
+    let trust = store::load_trust(&dir).unwrap();
+    assert!(
+        trust.roster.is_none(),
+        "the attacker's approvers were not adopted"
+    );
+    assert!(!store::baseline_path(&dir).exists(), "not baselined");
+    let log = log(&dir);
+    assert!(
+        log.contains("REFUSED roster: first roster core digest"),
+        "{log}"
+    );
+    assert!(!log.contains("BASELINED"), "{log}");
+
+    // The genuine package applies: the anchor is the real roster, and it
+    // is what an honest host serves.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json")
+        .content_of("0.1.10", "manifest_0.1.10.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report), ("0.1.10", false, false, 2, 13));
+    assert!(store::baseline_path(&dir).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U1 fix 2: a baselined client that loses its trust store is
+/// refused — it does not fall back to the binary pin, which is the FIRST
+/// key, and so does not re-baseline from whatever the host serves. Here
+/// the client rotated K1→K2; the lost store would have resurrected the
+/// retired K1, on which the attacker package is built.
+#[tokio::test]
+async fn a_lost_trust_store_is_refused_never_rebaselined_and_never_falls_back_to_the_pin() {
+    let dir = temp_dir("trust-lost");
+    seed_installed(&dir, "0.1.9");
+    // First contact IS the rotation: the roster is the anchor re-signed
+    // under K2 (same core), so a fresh client takes it and adopts K2.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.11_rotation.json")
+        .roster("roster_v1_k2.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report), ("0.1.11", true, true, 0, 0));
+    let good = fs::read(store::trust_path(&dir)).unwrap();
+    assert_eq!(
+        store::load_trust(&dir).unwrap().release_key.as_deref(),
+        Some(k2().as_str())
+    );
+    assert!(store::baseline_path(&dir).exists(), "baselined");
+    assert!(log(&dir).contains("BASELINED roster seq 1"));
+
+    // Both copies lost. The host serves the K1 package: before the fix the
+    // pin came back as the held key and the roster was taken on trust.
+    fs::remove_file(store::trust_path(&dir)).unwrap();
+    let _ = fs::remove_file(store::trust_bak_path(&dir));
+    let fetcher = Host::new()
+        .manifest(&Version::new(0, 1, 11), "manifest_0.1.13_outsider.json")
+        .roster("roster_v1_swapped.json")
+        .content_of("0.1.13", "manifest_0.1.13_outsider.json")
+        .build();
+    let mut notices = Vec::new();
+    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |n| {
+        notices.push(n.clone())
+    })
+    .await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.starts_with("trust store lost — reinstall or restore (")),
+        "{:?}",
+        report.outcome
+    );
+    assert!(notices.is_empty());
+    assert!(
+        fetcher.requested.lock().unwrap().is_empty(),
+        "nothing fetched: the pin is never consulted for a lost store"
+    );
+    assert!(
+        !store::trust_path(&dir).exists(),
+        "a loss writes nothing — no fresh store to mistake for a reset"
+    );
+    assert_eq!(store::installed_version(&dir), Version::new(0, 1, 11));
+    assert!(!store::content_root(&dir).join("v0.1.13").exists());
+    assert!(log(&dir).contains("REFUSED trust store lost — reinstall or restore"));
+
+    // Recovery is a human action. With the store back, the channel
+    // continues under the ADOPTED key — the retired K1 stays retired.
+    fs::write(store::trust_path(&dir), &good).unwrap();
+    let host = Host::new()
+        .manifest(&Version::new(0, 1, 11), "manifest_0.1.13_outsider.json")
+        .roster("roster_v1_swapped.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail } if detail.contains("not the held key")),
+        "{:?}",
+        report.outcome
+    );
+    let host = Host::new()
+        .manifest(&Version::new(0, 1, 11), "manifest_0.1.12_k2.json")
+        .roster("roster_v1_k2.json")
+        .content_of("0.1.12", "manifest_0.1.12_k2.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report), ("0.1.12", false, false, 2, 13));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U1 fix 2: a torn or truncated `trust.json` is repaired from the
+/// last-known-good copy before anything refuses — the check proceeds on
+/// the restored store as if nothing had happened.
+#[tokio::test]
+async fn a_corrupt_trust_store_is_restored_from_the_last_known_good_copy() {
+    let dir = temp_dir("trust-restored");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json")
+        .content_of("0.1.10", "manifest_0.1.10.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report).0, "0.1.10");
+    // One more save (an unreachable host still records the attempt) leaves
+    // the first store as the backup.
+    let (report, _) = run(&dir, Host::new(), &k1()).await;
+    assert!(matches!(report.outcome, Outcome::Failed { .. }));
+    assert!(store::trust_bak_path(&dir).exists());
+
+    // Crash mid-write / disk-full truncation.
+    fs::write(store::trust_path(&dir), "{not json").unwrap();
+    let host = Host::new()
+        .manifest(&Version::new(0, 1, 10), "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::UpToDate {
+            version: "0.1.10".to_string()
+        },
+        "restored, not lost: the check proceeds"
+    );
+    assert!(notices.is_empty());
+    let trust = store::load_trust(&dir).unwrap();
+    assert!(
+        trust.roster.is_some() && trust.release_key.is_none(),
+        "the restored store is the one the check ran on"
+    );
+    assert!(
+        trust.last_check_ms.is_some_and(|ms| ms > 0),
+        "and the check then rewrote it as usual"
+    );
+    assert!(
+        log(&dir).contains("trust.json is unreadable (")
+            && log(&dir).contains("; restored the last-known-good copy trust.json.bak")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Before the first baseline there is nothing to lose: garbage from a run
+/// that never trusted anything is logged and starts over — and "over" still
+/// means the pinned anchor, never the host's choice.
+#[tokio::test]
+async fn a_corrupt_store_on_a_never_baselined_client_starts_over_from_the_anchor() {
+    let dir = temp_dir("fresh-corrupt");
+    seed_installed(&dir, "0.1.9");
+    fs::create_dir_all(store::update_dir(&dir)).unwrap();
+    fs::write(store::trust_path(&dir), "{not json").unwrap();
+
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_outsider.json")
+        .roster("roster_v1_swapped.json")
+        .content_of("0.1.13", "manifest_0.1.13_outsider.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail } if detail.contains("is not the one pinned in this build")),
+        "fresh, but still only the anchor: {:?}",
+        report.outcome
+    );
+    assert!(log(&dir).contains("never baselined — starting from the pinned roster anchor"));
+
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json")
+        .content_of("0.1.10", "manifest_0.1.10.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report), ("0.1.10", false, false, 2, 13));
+    assert!(store::baseline_path(&dir).exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -434,7 +710,7 @@ async fn an_unknown_category_shows_the_badge_and_persists_until_that_version_is_
     );
     assert_eq!(store::installed_version(&dir), V_0_1_9, "nothing loaded");
     assert_eq!(
-        store::load_trust(&dir).notice,
+        store::load_trust(&dir).unwrap().notice,
         Some(Notice::NewVersion {
             version: "0.1.13".to_string()
         })
@@ -463,7 +739,7 @@ async fn an_unknown_category_shows_the_badge_and_persists_until_that_version_is_
         }
     );
     assert!(notices.is_empty());
-    assert!(store::load_trust(&dir).notice.is_none());
+    assert!(store::load_trust(&dir).unwrap().notice.is_none());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -490,7 +766,7 @@ async fn rotation_chain_adopts_the_new_key_and_retires_the_old_one() {
             applied: true
         }]
     );
-    let trust = store::load_trust(&dir);
+    let trust = store::load_trust(&dir).unwrap();
     assert_eq!(
         trust.release_key.as_deref(),
         Some(k2().as_str()),
@@ -555,7 +831,7 @@ async fn a_rotation_at_the_installed_version_adopts_the_key_only() {
         }]
     );
     assert_eq!(
-        store::load_trust(&dir).release_key.as_deref(),
+        store::load_trust(&dir).unwrap().release_key.as_deref(),
         Some(k2().as_str())
     );
     assert_eq!(
@@ -567,25 +843,33 @@ async fn a_rotation_at_the_installed_version_adopts_the_key_only() {
 }
 
 #[tokio::test]
-async fn a_legitimate_roster_replacement_persists_and_raises_the_quorum() {
+async fn a_legitimate_roster_replacement_chains_from_the_anchor_and_raises_the_quorum() {
     let dir = temp_dir("roster-v2");
     seed_installed(&dir, "0.1.9");
-    // v1 held; v2 (5 approvers, co-signed by a v1 member) arrives with a
+    // A replacement can only chain from a roster the client HOLDS, so the
+    // fresh client first baselines on the anchor (v1) with an ordinary
+    // update…
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json")
+        .content_of("0.1.10", "manifest_0.1.10.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report).0, "0.1.10");
+    // …then v2 (5 approvers, co-signed by a v1 member) arrives with a
     // manifest signed to v2's quorum.
     let host = Host::new()
-        .manifest(&V_0_1_9, "manifest_0.1.13_two_sigs.json")
+        .manifest(&Version::new(0, 1, 10), "manifest_0.1.13_two_sigs.json")
         .roster("roster_v2_five.json")
         .content_of("0.1.13", "manifest_0.1.13_two_sigs.json");
     let (report, _) = run(&dir, host, &k1()).await;
     assert_eq!(applied(&report), ("0.1.13", false, false, 2, 13));
+    let trust = store::load_trust(&dir).unwrap();
     assert_eq!(
-        store::load_trust(&dir)
-            .roster
-            .as_ref()
-            .and_then(|r| r["seq"].as_u64()),
+        trust.roster.as_ref().and_then(|r| r["seq"].as_u64()),
         Some(2),
         "v2 is now the held roster"
     );
+    assert!(log(&dir).contains("baseline now roster seq 2 (core "));
 
     // A later manifest with one signature no longer meets quorum — and is
     // refused even though its release signature is fine.
@@ -598,7 +882,24 @@ async fn a_legitimate_roster_replacement_persists_and_raises_the_quorum() {
         "{:?}",
         report.outcome
     );
+
+    // A FRESH client cannot start from v2, however legitimate: the first
+    // roster is the anchor, never a replacement (the host must serve the
+    // anchor to fresh installs — step bundles, U3).
+    let fresh = temp_dir("roster-v2-fresh");
+    seed_installed(&fresh, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_two_sigs.json")
+        .roster("roster_v2_five.json");
+    let (report, _) = run(&fresh, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail } if detail.contains("roster: first roster has seq 2, but this build pins seq 1")),
+        "{:?}",
+        report.outcome
+    );
+    assert!(store::load_trust(&fresh).unwrap().roster.is_none());
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&fresh);
 }
 
 #[tokio::test]
@@ -610,6 +911,7 @@ async fn a_bad_update_url_fails_without_touching_anything() {
         &dir,
         "http://mirror.example.org/updates",
         &k1(),
+        Some(&anchor()),
         &fetcher,
         &mut |_| {},
     )
@@ -655,6 +957,10 @@ fn release_key_precedence_and_wire_shapes_for_the_ui() {
         Some(pin.as_str()),
         "trimmed"
     );
+    // Pre-ceremony build: no roster anchor either — the channel is off
+    // until BOTH pins are set.
+    assert_eq!(pinned_roster_anchor(), None, "no ceremony → no anchor");
+    assert_eq!(PINNED_ROSTER_SEQ, 1, "roster v1 at the ceremony");
     assert_eq!(
         DEFAULT_UPDATE_BASE_URL,
         format!("{}/updates", crate::settings::DEFAULT_COORDINATOR)
