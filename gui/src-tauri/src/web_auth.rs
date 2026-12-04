@@ -128,7 +128,8 @@ fn random_32_hex() -> Option<String> {
 
 fn write_0600_json(path: &Path, json: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("could not create app data dir: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create app data dir: {e}"))?;
     }
     std::fs::write(path, json).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     #[cfg(unix)]
@@ -200,7 +201,9 @@ pub fn set_password(dir: &Path, password: Option<&str>) -> Result<(), String> {
         }
         Some(pw) => {
             if pw.chars().count() < PW_MIN_LEN {
-                return Err(format!("dashboard password must be at least {PW_MIN_LEN} characters"));
+                return Err(format!(
+                    "dashboard password must be at least {PW_MIN_LEN} characters"
+                ));
             }
             use argon2::{Algorithm, Argon2, Params, Version};
             let mut salt = [0u8; PW_SALT_LEN];
@@ -246,17 +249,20 @@ pub fn verify_password(dir: &Path, attempt: &str) -> bool {
     {
         return false;
     }
-    let (Some(salt), Some(expected)) = (
-        b64url_decode(&stored.salt),
-        b64url_decode(&stored.hash),
-    ) else {
+    let (Some(salt), Some(expected)) = (b64url_decode(&stored.salt), b64url_decode(&stored.hash))
+    else {
         return false;
     };
     if salt.len() < 8 || expected.len() != PW_HASH_LEN {
         return false;
     }
     use argon2::{Algorithm, Argon2, Params, Version};
-    let params = match Params::new(stored.m_cost, stored.t_cost, stored.p_cost, Some(PW_HASH_LEN)) {
+    let params = match Params::new(
+        stored.m_cost,
+        stored.t_cost,
+        stored.p_cost,
+        Some(PW_HASH_LEN),
+    ) {
         Ok(p) => p,
         Err(_) => return false,
     };
@@ -300,10 +306,7 @@ pub fn list_credentials(dir: &Path) -> Vec<StoredCredential> {
 
 pub fn store_credential(dir: &Path, cred: StoredCredential) -> Result<(), String> {
     let mut keys = list_credentials(dir);
-    if keys
-        .iter()
-        .any(|k| k.credential_id == cred.credential_id)
-    {
+    if keys.iter().any(|k| k.credential_id == cred.credential_id) {
         return Err("credential is already registered".to_string());
     }
     keys.push(cred);
@@ -425,13 +428,15 @@ fn cbor_at(input: &[u8], off: usize, depth: usize) -> Option<(Cbor<'_>, usize)> 
         // 28–30 are unassigned; 31 is indefinite length / break — refused.
         _ => return None,
     };
-    let head = off + 1 + match ai {
-        0..=23 => 0,
-        24 => 1,
-        25 => 2,
-        26 => 4,
-        _ => 8,
-    };
+    let head = off
+        + 1
+        + match ai {
+            0..=23 => 0,
+            24 => 1,
+            25 => 2,
+            26 => 4,
+            _ => 8,
+        };
     match major {
         0 => Some((Cbor::UInt(arg), head)),
         1 => Some((Cbor::NInt(arg), head)),
@@ -515,12 +520,8 @@ pub(crate) fn cose_p256_from_bytes(cose: &[u8]) -> Option<CoseP256> {
             (Cbor::UInt(1), Cbor::UInt(2)) => saw_kty_ec2 = true,
             (Cbor::UInt(3), Cbor::NInt(6)) => saw_alg_es256 = true, // -7
             (Cbor::NInt(0), Cbor::UInt(1)) => saw_crv_p256 = true,  // -1
-            (Cbor::NInt(1), Cbor::Bytes(bs)) => {
-                    x = Some(bs)
-                } // -2
-            (Cbor::NInt(2), Cbor::Bytes(bs)) => {
-                    y = Some(bs)
-                } // -3
+            (Cbor::NInt(1), Cbor::Bytes(bs)) => x = Some(bs),       // -2
+            (Cbor::NInt(2), Cbor::Bytes(bs)) => y = Some(bs),       // -3
             _ => {}
         }
     }
@@ -712,7 +713,11 @@ impl AuthStore {
         if table.len() >= CHALLENGE_CAP {
             // Hostile churn (a flood of validly-gated option requests):
             // evict the soonest-expiring entry to keep the table bounded.
-            if let Some(oldest) = table.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = table
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
                 table.remove(&oldest);
             }
         }
@@ -759,7 +764,11 @@ impl AuthStore {
         let mut table = self.handoff_codes.lock().ok()?;
         table.retain(|_, exp| *exp > now);
         if table.len() >= HANDOFF_CAP {
-            if let Some(oldest) = table.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = table
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
                 table.remove(&oldest);
             }
         }
@@ -1022,7 +1031,10 @@ mod tests {
         let one_byte = b64url_encode(&[0xAB]);
         assert_eq!(one_byte.len(), 2, "1 byte → 2 chars");
         assert_eq!(b64url_decode(&one_byte).as_deref(), Some(&[0xAB][..]));
-        assert!(b64url_decode("ab").is_none(), "non-canonical trailing bits refused");
+        assert!(
+            b64url_decode("ab").is_none(),
+            "non-canonical trailing bits refused"
+        );
     }
 
     // ---- minimal CBOR reader ----
@@ -1095,9 +1107,15 @@ mod tests {
         }
         // Canonical minimality is enforced (a shorter encoding exists).
         assert!(cbor_parse(&[0x18, 0x00]).is_none(), "0 in one-byte form");
-        assert!(cbor_parse(&[0x19, 0x00, 0xff]).is_none(), "255 in two-byte form");
+        assert!(
+            cbor_parse(&[0x19, 0x00, 0xff]).is_none(),
+            "255 in two-byte form"
+        );
         // Unassigned / indefinite / float / truncated forms are refused.
-        assert!(cbor_parse(&[0x5f, 0x43, b'a', b'b', b'c', 0xff]).is_none(), "indefinite bytes");
+        assert!(
+            cbor_parse(&[0x5f, 0x43, b'a', b'b', b'c', 0xff]).is_none(),
+            "indefinite bytes"
+        );
         assert!(cbor_parse(&[0x1c]).is_none(), "ai 28");
         assert!(cbor_parse(&[0xf9, 0x3c, 0x00]).is_none(), "half float");
         assert!(cbor_parse(&[0x19, 0x01]).is_none(), "truncated argument");
@@ -1114,9 +1132,9 @@ mod tests {
     #[test]
     fn cbor_reader_handles_nested_maps_and_byte_spans() {
         let inner = enc::map(vec![
-            (enc::uint(1), enc::uint(2)),   // kty: EC2
-            (enc::uint(3), enc::nint(-7)),  // alg: ES256
-            (enc::nint(-1), enc::uint(1)),  // crv: P-256
+            (enc::uint(1), enc::uint(2)),  // kty: EC2
+            (enc::uint(3), enc::nint(-7)), // alg: ES256
+            (enc::nint(-1), enc::uint(1)), // crv: P-256
             (enc::nint(-2), enc::bytes(&[0xaa; 32])),
             (enc::nint(-3), enc::bytes(&[0xbb; 32])),
         ]);
@@ -1127,11 +1145,19 @@ mod tests {
         ]);
         let (item, used) = cbor_parse(&outer).expect("outer parses");
         assert_eq!(used, outer.len());
-        let Cbor::Map(pairs) = item else { panic!("map") };
+        let Cbor::Map(pairs) = item else {
+            panic!("map")
+        };
         assert_eq!(pairs.len(), 3);
-        let fmt = pairs.iter().find(|(k, _)| k == &Cbor::Text("fmt")).expect("fmt");
+        let fmt = pairs
+            .iter()
+            .find(|(k, _)| k == &Cbor::Text("fmt"))
+            .expect("fmt");
         assert_eq!(fmt.1, Cbor::Text("none"));
-        let ad = pairs.iter().find(|(k, _)| k == &Cbor::Text("authData")).expect("authData");
+        let ad = pairs
+            .iter()
+            .find(|(k, _)| k == &Cbor::Text("authData"))
+            .expect("authData");
         assert_eq!(ad.1, Cbor::Bytes(&[1, 2, 3, 4]));
         // The COSE map parses standalone with an exact consumed count.
         let (cose, cused) = cbor_parse(&inner).expect("cose parses");
@@ -1168,7 +1194,10 @@ mod tests {
             (enc::nint(-2), enc::bytes(&[0x11; 32])),
             (enc::nint(-3), enc::bytes(&[0x22; 32])),
         ]);
-        assert!(cose_p256_from_bytes(&bad_alg).is_none(), "non-ES256 refused");
+        assert!(
+            cose_p256_from_bytes(&bad_alg).is_none(),
+            "non-ES256 refused"
+        );
         // Wrong curve (P-384 crv 2): refused.
         let bad_crv = enc::map(vec![
             (enc::uint(1), enc::uint(2)),
@@ -1221,7 +1250,11 @@ mod tests {
         assert!(auth_data_user_present(&auth));
         let (extracted_id, extracted_cose) = extract_attested(&auth).expect("extracts");
         assert_eq!(extracted_id, cred_id);
-        assert_eq!(extracted_cose, cose.as_slice(), "extensions excluded via consumed length");
+        assert_eq!(
+            extracted_cose,
+            cose.as_slice(),
+            "extensions excluded via consumed length"
+        );
         assert!(cose_p256_from_bytes(extracted_cose).is_some());
 
         // No UP flag → detected.
@@ -1254,18 +1287,31 @@ mod tests {
     fn password_set_remove_merge_semantics_and_0600() {
         let dir = tmp_dir("pw");
         assert!(!password_present(&dir), "absent file → no password");
-        assert!(!verify_password(&dir, "anything"), "no password configured refuses all");
+        assert!(
+            !verify_password(&dir, "anything"),
+            "no password configured refuses all"
+        );
 
         set_password(&dir, Some("  test-dashboard-pw  ")).expect("set");
         assert!(password_present(&dir));
-        assert!(verify_password(&dir, "test-dashboard-pw"), "trimmed on store");
-        assert!(!verify_password(&dir, "test-dashboard-pw "), "attempt is NOT trimmed");
+        assert!(
+            verify_password(&dir, "test-dashboard-pw"),
+            "trimmed on store"
+        );
+        assert!(
+            !verify_password(&dir, "test-dashboard-pw "),
+            "attempt is NOT trimmed"
+        );
         assert!(!verify_password(&dir, "wrong"));
         let meta = std::fs::metadata(auth_path(&dir)).expect("meta");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "auth file is 0600");
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "auth file is 0600"
+            );
         }
         // Replacing the password works and invalidates the old one.
         set_password(&dir, Some("second-pw")).expect("replace");
@@ -1293,7 +1339,10 @@ mod tests {
     fn set_password_rejects_short() {
         let dir = tmp_dir("pw-short");
         assert!(set_password(&dir, Some("a")).is_err(), "1 char refused");
-        assert!(set_password(&dir, Some("1234567")).is_err(), "7 chars refused");
+        assert!(
+            set_password(&dir, Some("1234567")).is_err(),
+            "7 chars refused"
+        );
         assert!(!auth_path(&dir).exists(), "no auth file written");
         assert!(!password_present(&dir));
         // The boundary passes: exactly PW_MIN_LEN characters.
@@ -1310,7 +1359,10 @@ mod tests {
         // Whitespace does not sneak a short secret past the check (the
         // value is trimmed before the length test), while a whitespace-only
         // input stays a REMOVAL — never a set, never a rejection.
-        assert!(set_password(&dir, Some("  short  ")).is_err(), "trimmed-below-min refused");
+        assert!(
+            set_password(&dir, Some("  short  ")).is_err(),
+            "trimmed-below-min refused"
+        );
         set_password(&dir, Some("12345678")).expect("previous password still in place");
         set_password(&dir, Some("   ")).expect("whitespace-only remains a removal");
         assert!(!auth_path(&dir).exists());
@@ -1332,7 +1384,8 @@ mod tests {
         // settings.json (written by the normal path) carries nothing.
         let s = crate::settings::GuiSettings::defaults_from_env();
         crate::settings::write(&dir, &s).expect("write settings");
-        let settings_raw = std::fs::read_to_string(crate::settings::settings_path(&dir)).expect("read");
+        let settings_raw =
+            std::fs::read_to_string(crate::settings::settings_path(&dir)).expect("read");
         assert!(!settings_raw.contains("test-dashboard-pw"));
         assert!(!settings_raw.contains("argon2id"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1343,8 +1396,14 @@ mod tests {
         let dir = tmp_dir("pw-corrupt");
         set_password(&dir, Some("test-dashboard-pw")).expect("set");
         std::fs::write(auth_path(&dir), "{not json").expect("corrupt");
-        assert!(!password_present(&dir), "corrupt file reports no usable password");
-        assert!(!verify_password(&dir, "test-dashboard-pw"), "corrupt file refuses verify");
+        assert!(
+            !password_present(&dir),
+            "corrupt file reports no usable password"
+        );
+        assert!(
+            !verify_password(&dir, "test-dashboard-pw"),
+            "corrupt file refuses verify"
+        );
         // But the middleware's gate stays ACTIVE (fail-closed) so bootstrap
         // access is not silently restored by the corruption.
         assert!(auth_gate_active(&dir));
@@ -1359,7 +1418,10 @@ mod tests {
         let dir = tmp_dir("gate");
         assert!(!auth_gate_active(&dir));
         set_password(&dir, Some("gate-pw-01")).expect("set");
-        assert!(auth_gate_active(&dir), "password file alone activates the gate");
+        assert!(
+            auth_gate_active(&dir),
+            "password file alone activates the gate"
+        );
         set_password(&dir, Some("")).expect("clear");
         assert!(!auth_gate_active(&dir));
         let cose = cose_p256_fixture(1, 2);
@@ -1402,7 +1464,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(keys_path(&dir)).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(keys_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "keys file is 0600");
         }
         // Duplicate id refused.
@@ -1427,25 +1493,45 @@ mod tests {
         assert_eq!(wait_ms(5), 16000);
         assert_eq!(wait_ms(6), 32000);
         assert_eq!(wait_ms(9), 256000);
-        assert_eq!(wait_ms(10), PW_GATE_MAX_MS, "512 s caps at the 5 min ceiling");
+        assert_eq!(
+            wait_ms(10),
+            PW_GATE_MAX_MS,
+            "512 s caps at the 5 min ceiling"
+        );
         assert_eq!(wait_ms(99), PW_GATE_MAX_MS);
 
         let store = AuthStore::new();
         let t0 = 10_000_000u64;
         assert_eq!(store.pw_wait("10.0.0.1", t0), None, "clean source");
         store.pw_record_failure("10.0.0.1", t0);
-        assert_eq!(store.pw_wait("10.0.0.1", t0), Some(1000), "1 s after first failure");
+        assert_eq!(
+            store.pw_wait("10.0.0.1", t0),
+            Some(1000),
+            "1 s after first failure"
+        );
         assert_eq!(store.pw_wait("10.0.0.1", t0 + 999), Some(1));
         assert_eq!(store.pw_wait("10.0.0.1", t0 + 1000), None, "wait elapsed");
         store.pw_record_failure("10.0.0.1", t0 + 1000);
-        assert_eq!(store.pw_wait("10.0.0.1", t0 + 1000), Some(2000), "growth after 2nd");
+        assert_eq!(
+            store.pw_wait("10.0.0.1", t0 + 1000),
+            Some(2000),
+            "growth after 2nd"
+        );
         // Sources are isolated.
-        assert_eq!(store.pw_wait("10.0.0.2", t0), None, "other source unaffected");
+        assert_eq!(
+            store.pw_wait("10.0.0.2", t0),
+            None,
+            "other source unaffected"
+        );
         // Success clears the record entirely.
         store.pw_record_success("10.0.0.1");
         assert_eq!(store.pw_wait("10.0.0.1", t0 + 1000), None);
         store.pw_record_failure("10.0.0.1", t0 + 1000);
-        assert_eq!(store.pw_wait("10.0.0.1", t0 + 1000), Some(1000), "fresh 1-failure record");
+        assert_eq!(
+            store.pw_wait("10.0.0.1", t0 + 1000),
+            Some(1000),
+            "fresh 1-failure record"
+        );
     }
 
     #[test]
@@ -1479,7 +1565,10 @@ mod tests {
         // refuses, and an unknown code never consumes.
         assert!(store.consume_handoff_code(&a, now), "live code consumes");
         assert!(!store.consume_handoff_code(&a, now), "REPLAY refused");
-        assert!(!store.consume_handoff_code("deadbeef", now), "unknown refused");
+        assert!(
+            !store.consume_handoff_code("deadbeef", now),
+            "unknown refused"
+        );
         // 60 s TTL: one ms early passes, at the boundary it is dead (the
         // expired attempt consumes the entry anyway — dead is dead).
         let c = store.mint_handoff_code(now).expect("mint3");
@@ -1503,11 +1592,24 @@ mod tests {
         let store = AuthStore::new();
         let now = 1_000_000u64;
         let c = store.mint_challenge(now).expect("mint");
-        assert_eq!(b64url_decode(&c).expect("b64url").len(), 32, "32 random bytes");
-        assert!(!store.consume_challenge("garbage", now), "malformed refused");
-        assert!(!store.consume_challenge(&b64url_encode(&[0u8; 32]), now), "unknown refused");
+        assert_eq!(
+            b64url_decode(&c).expect("b64url").len(),
+            32,
+            "32 random bytes"
+        );
+        assert!(
+            !store.consume_challenge("garbage", now),
+            "malformed refused"
+        );
+        assert!(
+            !store.consume_challenge(&b64url_encode(&[0u8; 32]), now),
+            "unknown refused"
+        );
         assert!(store.consume_challenge(&c, now + 1000), "valid within TTL");
-        assert!(!store.consume_challenge(&c, now + 1000), "REPLAY refused — consumed");
+        assert!(
+            !store.consume_challenge(&c, now + 1000),
+            "REPLAY refused — consumed"
+        );
         // Expiry: a fresh challenge refuses at the TTL boundary. (An
         // expired attempt consumes the entry too — it is dead either way.)
         let c2 = store.mint_challenge(now).expect("mint2");
@@ -1516,7 +1618,10 @@ mod tests {
             "one ms early passes"
         );
         let c3 = store.mint_challenge(now).expect("mint3");
-        assert!(!store.consume_challenge(&c3, now + CHALLENGE_TTL_MS), "expired refuses");
+        assert!(
+            !store.consume_challenge(&c3, now + CHALLENGE_TTL_MS),
+            "expired refuses"
+        );
         // The table is pruned: minting past expiry drops stale entries.
         for _ in 0..(CHALLENGE_CAP + 5) {
             let _ = store.mint_challenge(now + CHALLENGE_TTL_MS + 10_000);
@@ -1537,13 +1642,22 @@ mod tests {
             !store.session_valid(&tok, now + store.session_ttl_ms + 1),
             "dead one ms past TTL"
         );
-        assert!(exp > (now / 1000) as i64, "expiry is a sane unix-second value");
+        assert!(
+            exp > (now / 1000) as i64,
+            "expiry is a sane unix-second value"
+        );
         // Revoke kills a live session.
         let (tok2, _) = store.mint_session(now).expect("mint2");
-        assert!(store.revoke_session(&tok2), "revoke returns true for live session");
+        assert!(
+            store.revoke_session(&tok2),
+            "revoke returns true for live session"
+        );
         assert!(!store.session_valid(&tok2, now), "revoked refuses");
         assert!(!store.revoke_session(&tok2), "double revoke is false");
-        assert!(!store.revoke_session("not-a-session"), "unknown revoke is false");
+        assert!(
+            !store.revoke_session("not-a-session"),
+            "unknown revoke is false"
+        );
         // revoke_all drops everything.
         let (a, _) = store.mint_session(now).expect("a");
         let (b, _) = store.mint_session(now).expect("b");
@@ -1556,7 +1670,9 @@ mod tests {
         // The env reader is consulted once per AuthStore; hold the lock so
         // parallel tests don't race the process-global env.
         static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1576,15 +1692,24 @@ mod tests {
 
         std::env::set_var(SESSION_TTL_ENV, "1");
         let s = AuthStore::new();
-        assert_eq!(s.session_ttl_ms, MIN_SESSION_TTL_MS, "clamped up to the 1 min floor");
+        assert_eq!(
+            s.session_ttl_ms, MIN_SESSION_TTL_MS,
+            "clamped up to the 1 min floor"
+        );
 
         std::env::set_var(SESSION_TTL_ENV, "99999999");
         let s = AuthStore::new();
-        assert_eq!(s.session_ttl_ms, MAX_SESSION_TTL_MS, "clamped down to the 24 h cap");
+        assert_eq!(
+            s.session_ttl_ms, MAX_SESSION_TTL_MS,
+            "clamped down to the 24 h cap"
+        );
 
         std::env::set_var(SESSION_TTL_ENV, "junk");
         let s = AuthStore::new();
-        assert_eq!(s.session_ttl_ms, DEFAULT_SESSION_TTL_MS, "junk env falls back");
+        assert_eq!(
+            s.session_ttl_ms, DEFAULT_SESSION_TTL_MS,
+            "junk env falls back"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1598,19 +1723,37 @@ mod tests {
         assert!(exp1 > (now / 1000) as i64);
         assert!(store.registration_valid(&tok1, now), "valid within window");
         assert!(store.registration_valid(&tok1, now + REGISTRATION_WINDOW_MS - 1));
-        assert!(!store.registration_valid(&tok1, now + REGISTRATION_WINDOW_MS), "expired");
-        assert!(!store.registration_valid(&format!("{tok1}x"), now), "wrong token");
+        assert!(
+            !store.registration_valid(&tok1, now + REGISTRATION_WINDOW_MS),
+            "expired"
+        );
+        assert!(
+            !store.registration_valid(&format!("{tok1}x"), now),
+            "wrong token"
+        );
 
         // Minting again REPLACES the window — the old token is dead.
         let (tok2, _) = store.open_registration_window(now + 1000).expect("reopen");
         assert_ne!(tok1, tok2);
-        assert!(!store.registration_valid(&tok1, now + 1000), "old token dead");
+        assert!(
+            !store.registration_valid(&tok1, now + 1000),
+            "old token dead"
+        );
         assert!(store.registration_valid(&tok2, now + 1000));
 
         // Consume is single-use and expiry-checked.
-        assert!(store.consume_registration(&tok2, now + 1000), "consume succeeds");
-        assert!(!store.registration_valid(&tok2, now + 1000), "consumed = gone");
-        assert!(!store.consume_registration(&tok2, now + 1000), "double consume refused");
+        assert!(
+            store.consume_registration(&tok2, now + 1000),
+            "consume succeeds"
+        );
+        assert!(
+            !store.registration_valid(&tok2, now + 1000),
+            "consumed = gone"
+        );
+        assert!(
+            !store.consume_registration(&tok2, now + 1000),
+            "double consume refused"
+        );
 
         // A token that expires BETWEEN the validity check and the consume
         // is refused at the consume (expiry re-checked under the lock).
@@ -1622,15 +1765,29 @@ mod tests {
 
     #[test]
     fn rp_id_derivation_rules() {
-        assert_eq!(rp_id_from_host("localhost:8420").as_deref(), Some("localhost"));
-        assert_eq!(rp_id_from_host("127.0.0.1:8420"), None, "raw IP host refused");
-        assert_eq!(rp_id_from_host("BOX.example.test").as_deref(), Some("box.example.test"));
+        assert_eq!(
+            rp_id_from_host("localhost:8420").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            rp_id_from_host("127.0.0.1:8420"),
+            None,
+            "raw IP host refused"
+        );
+        assert_eq!(
+            rp_id_from_host("BOX.example.test").as_deref(),
+            Some("box.example.test")
+        );
         assert_eq!(
             rp_id_from_host("box.example.test").as_deref(),
             Some("box.example.test"),
             "bare hostname (tailscale serve shape)"
         );
-        assert_eq!(rp_id_from_host("[::1]:8420"), None, "bracketed IPv6 refused");
+        assert_eq!(
+            rp_id_from_host("[::1]:8420"),
+            None,
+            "bracketed IPv6 refused"
+        );
         assert_eq!(rp_id_from_host(""), None);
         assert_eq!(rp_id_from_host("   "), None);
     }
@@ -1641,10 +1798,12 @@ mod tests {
     fn es256_verify_accepts_own_signature_rejects_others() {
         // Fixed scalars (valid: 1 and 2 are < the curve order) keep the
         // test deterministic — no RNG anywhere in the fixture chain.
-        let sk = p256::ecdsa::SigningKey::from_bytes(p256::FieldBytes::from_slice(&fixed_scalar(1)))
-            .expect("valid scalar");
-        let other = p256::ecdsa::SigningKey::from_bytes(p256::FieldBytes::from_slice(&fixed_scalar(2)))
-            .expect("valid scalar");
+        let sk =
+            p256::ecdsa::SigningKey::from_bytes(p256::FieldBytes::from_slice(&fixed_scalar(1)))
+                .expect("valid scalar");
+        let other =
+            p256::ecdsa::SigningKey::from_bytes(p256::FieldBytes::from_slice(&fixed_scalar(2)))
+                .expect("valid scalar");
         // Build the COSE from the REAL key coordinates (uncompressed SEC1
         // point: 0x04 ‖ X[32] ‖ Y[32]).
         let point = sk.verifying_key().to_encoded_point(false);
@@ -1662,11 +1821,17 @@ mod tests {
         let good: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(&sk, message);
         let bad: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(&other, message);
         assert!(es256_verify(&vk, message, good.to_der().as_bytes()));
-        assert!(!es256_verify(&vk, message, bad.to_der().as_bytes()), "wrong key fails");
+        assert!(
+            !es256_verify(&vk, message, bad.to_der().as_bytes()),
+            "wrong key fails"
+        );
         assert!(
             !es256_verify(&vk, b"other message", good.to_der().as_bytes()),
             "wrong message fails"
         );
-        assert!(!es256_verify(&vk, message, b"not der"), "garbage signature fails");
+        assert!(
+            !es256_verify(&vk, message, b"not der"),
+            "garbage signature fails"
+        );
     }
 }

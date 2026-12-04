@@ -64,11 +64,13 @@ use lh_contributor_client::config::{
     credentials_file_for, load_credentials_for, save_credentials, Config, LlmConfig, StagingConfig,
 };
 use lh_contributor_client::stats::SlotActivity;
-use lh_contributor_client::{register_request, register_request_with_llm, RunOptions, Runner, StatsHandle};
+use lh_contributor_client::{
+    register_request, register_request_with_llm, RunOptions, Runner, StatsHandle,
+};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tokio::sync::watch;
 use tauri::{AppHandle, Manager};
+use tokio::sync::watch;
 
 use crate::operator_bridge::{self, BridgeProbe};
 use crate::settings::{self, FieldError, GuiSettings, LlmMode};
@@ -290,14 +292,13 @@ impl AppState {
 
     fn credentials(&self) -> Option<Credentials> {
         let url = self.settings_snapshot().coordinator_url;
-        load_credentials_for(&self.data_dir, &url)
-            .ok()
-            .flatten()
+        load_credentials_for(&self.data_dir, &url).ok().flatten()
     }
 
     fn api_client(&self) -> Result<ApiClient, String> {
         let url = self.settings_snapshot().coordinator_url;
-        ApiClient::new(&url, Duration::from_secs(10)).map_err(|e| format!("bad coordinator URL: {e}"))
+        ApiClient::new(&url, Duration::from_secs(10))
+            .map_err(|e| format!("bad coordinator URL: {e}"))
     }
 
     /// The run-loop-facing capability set: only the enabled chunk types,
@@ -356,7 +357,10 @@ impl AppState {
             }
         }
         if removed.is_empty() {
-            return Ok("no local credentials file to remove — this client was never registered here".to_string());
+            return Ok(
+                "no local credentials file to remove — this client was never registered here"
+                    .to_string(),
+            );
         }
         Ok(format!(
             "identity removed locally (deleted {}) — the coordinator has no revoke endpoint, so this client simply stops acting: any open leases lapse and requeue for other volunteers.",
@@ -517,7 +521,13 @@ impl AppState {
                             lane.progress
                         };
                         let suffix = prog
-                            .map(|(d, t)| if t > 0 { format!(" ({d} / {t} bytes)") } else { String::new() })
+                            .map(|(d, t)| {
+                                if t > 0 {
+                                    format!(" ({d} / {t} bytes)")
+                                } else {
+                                    String::new()
+                                }
+                            })
                             .unwrap_or_default();
                         return Err(format!(
                             "the bundled model is still downloading{suffix} — Start again once the model row under Settings ▸ Local Model shows Ready"
@@ -594,7 +604,10 @@ impl AppState {
                             lane.binary_version = Some(version.clone());
                             lane.binary_backend = Some(resolved.backend);
                             lane.binary_tag = Some(resolved.tag.clone());
-                            eprintln!("acquired llama-server {} ({}): {version}", resolved.tag, resolved.backend);
+                            eprintln!(
+                                "acquired llama-server {} ({}): {version}",
+                                resolved.tag, resolved.backend
+                            );
                             bin = sidecar::resolve_binary(&lm.llama_server_bin, &self.data_dir);
                         }
                         Err(e) => {
@@ -660,7 +673,11 @@ impl AppState {
                             base,
                             health_budget.as_secs(),
                             e,
-                            if tail.is_empty() { String::new() } else { format!(" — last llama-server.log lines:\n{tail}") }
+                            if tail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" — last llama-server.log lines:\n{tail}")
+                            }
                         );
                         self.set_lane(LaneStatus::Unhealthy, Some(detail.clone()));
                         Err(detail)
@@ -713,10 +730,18 @@ impl AppState {
                 Some(LlmConfig {
                     base_url: base.clone(),
                     api_key: settings::read_llm_key(&self.data_dir),
-                    model: if name.is_empty() { "unknown".to_string() } else { name.clone() },
+                    model: if name.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        name.clone()
+                    },
                     timeout_secs: LLM_TIMEOUT_SECS,
                     capability: LlmCapability {
-                        model_family: if name.is_empty() { "unknown".to_string() } else { name },
+                        model_family: if name.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            name
+                        },
                         quant: None,
                         ctx_tokens: lm.ctx_tokens,
                         endpoint_kind: sidecar::custom_endpoint_kind(&base),
@@ -739,7 +764,9 @@ impl AppState {
                 };
             }
         }
-        let bucket = std::env::var("LH_R2_BUCKET").ok().filter(|v| !v.trim().is_empty());
+        let bucket = std::env::var("LH_R2_BUCKET")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let ak = std::env::var("LH_R2_ACCESS_KEY_ID")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -779,8 +806,10 @@ impl AppState {
         }
         if std::env::var("LH_UPLOAD_PRESIGN_TEMPLATE")
             .ok()
-            .is_some_and(|t| !t.trim().is_empty() && t.contains("{key}")
-                || (!t.trim().is_empty() && !t.contains("{key}")))
+            .is_some_and(|t| {
+                !t.trim().is_empty() && t.contains("{key}")
+                    || (!t.trim().is_empty() && !t.contains("{key}"))
+            })
         {
             // A malformed template is a config error; say presign so the
             // user sees where the runner will choke.
@@ -789,7 +818,8 @@ impl AppState {
         let r2_ok = std::env::var("LH_R2_BUCKET").is_ok()
             && std::env::var("LH_R2_ACCESS_KEY_ID").is_ok()
             && std::env::var("LH_R2_SECRET_ACCESS_KEY").is_ok()
-            && (std::env::var("LH_R2_ENDPOINT").is_ok() || std::env::var("LH_R2_ACCOUNT_ID").is_ok());
+            && (std::env::var("LH_R2_ENDPOINT").is_ok()
+                || std::env::var("LH_R2_ACCOUNT_ID").is_ok());
         if r2_ok {
             "staging: Cloudflare R2"
         } else {
@@ -906,7 +936,10 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     // mode is enabled but the lane isn't healthy. Mode None returns Ok(None)
     // touching no sidecar path → Config.llm stays None → byte-identical
     // pre-change behavior.
-    let llm_cfg = match st.ensure_llm_ready(Duration::from_secs(SIDECAR_START_HEALTH_SECS)).await {
+    let llm_cfg = match st
+        .ensure_llm_ready(Duration::from_secs(SIDECAR_START_HEALTH_SECS))
+        .await
+    {
         Ok(v) => v,
         Err(e) => return Err(fail(e)),
     };
@@ -916,13 +949,16 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     };
     let capabilities = st.capabilities_vec();
     let (stop_tx, stop_rx) = watch::channel(false);
-    let runner = match Runner::new(cfg, RunOptions {
-        once: false,
-        concurrency: None, // settings.concurrency is already inside Config
-        capabilities,
-        dry_run,
-        shutdown_rx: Some(stop_rx),
-    }) {
+    let runner = match Runner::new(
+        cfg,
+        RunOptions {
+            once: false,
+            concurrency: None, // settings.concurrency is already inside Config
+            capabilities,
+            dry_run,
+            shutdown_rx: Some(stop_rx),
+        },
+    ) {
         Ok(r) => r,
         Err(e) => return Err(fail(format!("{e:#}"))),
     };
@@ -976,7 +1012,11 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
         }
         st.runtime_prev_uptime.store(0, Ordering::Relaxed);
         match result {
-            Ok(()) => st.set_phase(if was_user_stop { Phase::Paused } else { Phase::Idle }),
+            Ok(()) => st.set_phase(if was_user_stop {
+                Phase::Paused
+            } else {
+                Phase::Idle
+            }),
             Err(e) => {
                 *guard(&st.last_error) = Some(format!("{e:#}"));
                 st.set_phase(Phase::Error);
@@ -1024,9 +1064,15 @@ pub fn web_run_pause(st: &Arc<AppState>, action: RunAction) -> Result<RunPauseOu
         RunAction::Pause => match st.phase() {
             Phase::Running => {
                 st.pause_user()?;
-                Ok(RunPauseOut { ok: true, action: "pause", phase: st.phase().as_str() })
+                Ok(RunPauseOut {
+                    ok: true,
+                    action: "pause",
+                    phase: st.phase().as_str(),
+                })
             }
-            Phase::Stopping => Err("already stopping — waiting for in-flight leases to settle".to_string()),
+            Phase::Stopping => {
+                Err("already stopping — waiting for in-flight leases to settle".to_string())
+            }
             _ => Err("contributor loop is not running".to_string()),
         },
         RunAction::Start => {
@@ -1037,7 +1083,9 @@ pub fn web_run_pause(st: &Arc<AppState>, action: RunAction) -> Result<RunPauseOu
                 }
                 Phase::Starting => return Err("startup already in progress".to_string()),
                 Phase::Stopping => {
-                    return Err("already stopping — waiting for in-flight leases to settle".to_string())
+                    return Err(
+                        "already stopping — waiting for in-flight leases to settle".to_string()
+                    )
                 }
             }
             // Same spawn-shape as the tray Resume arm (failure feedback is
@@ -1046,7 +1094,11 @@ pub fn web_run_pause(st: &Arc<AppState>, action: RunAction) -> Result<RunPauseOu
             tauri::async_runtime::spawn(async move {
                 let _ = begin_run(&st2).await;
             });
-            Ok(RunPauseOut { ok: true, action: "start", phase: Phase::Starting.as_str() })
+            Ok(RunPauseOut {
+                ok: true,
+                action: "start",
+                phase: Phase::Starting.as_str(),
+            })
         }
     }
 }
@@ -1078,7 +1130,13 @@ pub fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let (dash_label, dash_enabled) = crate::web_dashboard::tray_item(app);
-    let dash = MenuItem::with_id(app, "webdash", dash_label.as_str(), dash_enabled, None::<&str>)?;
+    let dash = MenuItem::with_id(
+        app,
+        "webdash",
+        dash_label.as_str(),
+        dash_enabled,
+        None::<&str>,
+    )?;
     let pause = MenuItem::with_id(app, "pause", pause_label, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -1266,15 +1324,11 @@ fn start_model_download(st: &Arc<AppState>, spec: &'static sidecar::ModelSpec) {
     }
     let st2 = st.clone();
     tauri::async_runtime::spawn(async move {
-        let result = sidecar::download_model(
-            &st2.data_dir,
-            spec,
-            |p| {
-                let mut lane = guard(&st2.lane);
-                lane.status = LaneStatus::Downloading;
-                lane.progress = Some((p.done, p.total));
-            },
-        )
+        let result = sidecar::download_model(&st2.data_dir, spec, |p| {
+            let mut lane = guard(&st2.lane);
+            lane.status = LaneStatus::Downloading;
+            lane.progress = Some((p.done, p.total));
+        })
         .await;
         st2.download_active.store(false, Ordering::Relaxed);
         match result {
@@ -1451,8 +1505,7 @@ async fn enrich_leases(st: &AppState) {
     for id in wanted {
         match api.fetch_contract(&id).await {
             Ok(contract) => {
-                guard(&st.lease_targets)
-                    .insert(id.clone(), contract.core.target_key);
+                guard(&st.lease_targets).insert(id.clone(), contract.core.target_key);
             }
             Err(_) => {
                 *guard(&st.lease_attempts).entry(id).or_insert(0) += 1;
@@ -1754,7 +1807,6 @@ pub struct LocalModelIn {
     pub ctx_tokens: Option<u32>,
 }
 
-
 #[derive(Deserialize)]
 pub struct SettingsInput {
     pub coordinator_url: Option<String>,
@@ -1892,12 +1944,18 @@ fn merge_settings(current: &GuiSettings, input: &SettingsInput) -> GuiSettings {
 fn slot_out(i: usize, act: &SlotActivity, targets: &HashMap<String, String>) -> SlotOut {
     let (activity, chunk_id, chunk_type) = match act {
         SlotActivity::Polling => ("polling", None, None),
-        SlotActivity::Verifying { chunk_id, chunk_type } => (
+        SlotActivity::Verifying {
+            chunk_id,
+            chunk_type,
+        } => (
             "verifying",
             Some(chunk_id.clone()),
             Some(chunk_type.as_str().to_string()),
         ),
-        SlotActivity::Executing { chunk_id, chunk_type } => (
+        SlotActivity::Executing {
+            chunk_id,
+            chunk_type,
+        } => (
             "executing",
             Some(chunk_id.clone()),
             Some(chunk_type.as_str().to_string()),
@@ -2097,12 +2155,6 @@ pub async fn start_contributor(app: AppHandle) -> Result<(), String> {
     begin_run(app.state::<Arc<AppState>>().inner()).await
 }
 
-
-
-
-
-
-
 #[tauri::command]
 pub fn pause_contributor(app: AppHandle) -> Result<(), String> {
     app.state::<Arc<AppState>>().pause_user()
@@ -2153,12 +2205,9 @@ pub async fn register_client(app: AppHandle) -> Result<String, String> {
             // Only a concurrent settings save can clear the gate mid-register;
             // fall back to the persisted shape build_llm_config defines so the
             // declaration still matches what Start would build.
-            None => st
-                .build_llm_config()
-                .map(|c| c.capability)
-                .ok_or_else(|| {
-                    "the Local Model mode changed mid-register — press Register again".to_string()
-                })?,
+            None => st.build_llm_config().map(|c| c.capability).ok_or_else(|| {
+                "the Local Model mode changed mid-register — press Register again".to_string()
+            })?,
         };
         api.register(&register_request_with_llm(Some(&cap)))
             .await
@@ -2319,9 +2368,7 @@ pub async fn check_local_model(
     // nothing here persists, stores, or logs the draft values.
     if let Some(ep) = endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if mode != LlmMode::Custom {
-            return Err(
-                "an endpoint override only applies to Custom endpoint mode".to_string(),
-            );
+            return Err("an endpoint override only applies to Custom endpoint mode".to_string());
         }
         if !ep.starts_with("http://") && !ep.starts_with("https://") {
             return Err("endpoint must start with http:// or https://".to_string());
@@ -2412,7 +2459,10 @@ pub async fn check_binary_update(app: AppHandle) -> Result<BinaryUpdateOut, Stri
         .as_ref()
         .map(|s| s.tag.clone())
         .unwrap_or_else(|| spec.tag.to_string());
-    let update_available = match (sidecar::build_number(&latest.tag), sidecar::build_number(&current_tag)) {
+    let update_available = match (
+        sidecar::build_number(&latest.tag),
+        sidecar::build_number(&current_tag),
+    ) {
         (Some(a), Some(b)) => a > b,
         // Non-conforming tags are never auto-compared — stay honest.
         _ => false,
@@ -2532,7 +2582,11 @@ pub fn remove_installed_binary(app: AppHandle) -> Result<String, String> {
 fn apply_autostart(app: &AppHandle, enable: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
     let manager = app.autolaunch();
-    let r = if enable { manager.enable() } else { manager.disable() };
+    let r = if enable {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
     r.map_err(|e| {
         format!(
             "could not {} launch-at-login for this user: {e}",
@@ -2547,10 +2601,7 @@ pub fn get_settings_view(app: AppHandle) -> SettingsView {
 }
 
 #[tauri::command]
-pub fn save_settings(
-    app: AppHandle,
-    input: SettingsInput,
-) -> Result<SettingsView, FieldError> {
+pub fn save_settings(app: AppHandle, input: SettingsInput) -> Result<SettingsView, FieldError> {
     let st = app.state::<Arc<AppState>>();
     let prev = st.settings_snapshot();
     let s = {
@@ -2600,14 +2651,20 @@ pub fn save_settings(
             // First enable: the card's "first enable downloads" step —
             // start the bundled model download immediately so the Settings
             // model row can progress without waiting for Start.
-            start_model_download(&st, sidecar::model_for_id(&now_lm.model_id).unwrap_or(&DEFAULT_MODEL));
+            start_model_download(
+                &st,
+                sidecar::model_for_id(&now_lm.model_id).unwrap_or(&DEFAULT_MODEL),
+            );
         } else if now_auto && prev_lm.model_id != now_lm.model_id {
             // Bundled-model SWITCH (t_10daf382 "Can I AI?" opt-in 9B choice):
             // the new model is an explicit human pick, so kicking its
             // sha256-pinned download here is honoring that choice — the old
             // model's file + record stay on disk (per-model state), and the
             // reap above guarantees the sidecar restarts against the new one.
-            start_model_download(&st, sidecar::model_for_id(&now_lm.model_id).unwrap_or(&DEFAULT_MODEL));
+            start_model_download(
+                &st,
+                sidecar::model_for_id(&now_lm.model_id).unwrap_or(&DEFAULT_MODEL),
+            );
         } else if now_auto {
             let now_spec = sidecar::model_for_id(&now_lm.model_id).unwrap_or(&DEFAULT_MODEL);
             st.set_lane(
@@ -2662,7 +2719,8 @@ async fn fetch_community(url: &str) -> Result<CommunityStats, String> {
         return Err(format!("HTTP {}", resp.status()));
     }
     let body = resp.text().await.map_err(|e| e.to_string())?;
-    serde_json::from_str::<CommunityStats>(&body).map_err(|e| format!("bad /public/stats.json: {e}"))
+    serde_json::from_str::<CommunityStats>(&body)
+        .map_err(|e| format!("bad /public/stats.json: {e}"))
 }
 
 /// Community totals for the dashboard line. The 60 s cache lives here (the
@@ -2713,11 +2771,11 @@ pub fn quit_app(app: AppHandle) {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
-	use crate::settings::{Capabilities, ScheduleCfg};
-	use lh_contributor_client::api::ChunkType;
-	use std::fs;
-	use std::io::{BufRead, BufReader, Read, Write};
+    use super::*;
+    use crate::settings::{Capabilities, ScheduleCfg};
+    use lh_contributor_client::api::ChunkType;
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
@@ -2756,7 +2814,10 @@ mod tests {
         prune_lease_attempts(&st);
 
         let n = st.lease_attempts.lock().unwrap().len();
-        assert!(n <= LEASE_ATTEMPTS_MAX_ENTRIES, "map must be capped, got {n}");
+        assert!(
+            n <= LEASE_ATTEMPTS_MAX_ENTRIES,
+            "map must be capped, got {n}"
+        );
         assert_eq!(n, LEASE_ATTEMPTS_MAX_ENTRIES);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3008,7 +3069,10 @@ mod tests {
         assert!(merged.validate().is_ok());
         assert_eq!(merged.local_model.model_id, sidecar::LARGE_MODEL.id);
         assert_eq!(merged.local_model.mode, LlmMode::Auto);
-        assert!(merged.capabilities.classify, "auto ⇒ classify (unchanged invariant)");
+        assert!(
+            merged.capabilities.classify,
+            "auto ⇒ classify (unchanged invariant)"
+        );
         // Junk and empty ids can never survive into Auto mode's sidecar path.
         let junk = merge_settings(&base, &input_for("totally-not-a-model"));
         assert_eq!(junk.local_model.model_id, sidecar::DEFAULT_MODEL.id);
@@ -3039,11 +3103,11 @@ mod tests {
                 dry_run: None,
                 capabilities: None,
                 schedule: None,
-                    llm_api_key: None,
-                    web_dashboard_password: None,
-                    web_dashboard_enabled: None,
-                    web_dashboard_port: None,
-                    web_dashboard_host: None,
+                llm_api_key: None,
+                web_dashboard_password: None,
+                web_dashboard_enabled: None,
+                web_dashboard_port: None,
+                web_dashboard_host: None,
                 autostart: None,
             },
         );
@@ -3083,9 +3147,15 @@ mod tests {
             web_dashboard_port: None,
             web_dashboard_host: None,
         };
-        assert!(merge_settings(&base, &input(None)).autostart, "absent keeps true");
+        assert!(
+            merge_settings(&base, &input(None)).autostart,
+            "absent keeps true"
+        );
         assert!(!merge_settings(&base, &input(Some(false))).autostart);
-        let off_base = GuiSettings { autostart: false, ..base.clone() };
+        let off_base = GuiSettings {
+            autostart: false,
+            ..base.clone()
+        };
         assert!(merge_settings(&off_base, &input(Some(true))).autostart);
     }
 
@@ -3111,22 +3181,21 @@ mod tests {
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
         };
-        let input =
-            |enabled: Option<bool>, port: Option<u16>, host: Option<&str>| SettingsInput {
-                coordinator_url: None,
-                public_key_hex: None,
-                concurrency: None,
-                dry_run: None,
-                capabilities: None,
-                schedule: None,
-                local_model: None,
-                autostart: None,
-                llm_api_key: None,
-                web_dashboard_password: None,
-                web_dashboard_enabled: enabled,
-                web_dashboard_port: port,
-                web_dashboard_host: host.map(|h| h.to_string()),
-            };
+        let input = |enabled: Option<bool>, port: Option<u16>, host: Option<&str>| SettingsInput {
+            coordinator_url: None,
+            public_key_hex: None,
+            concurrency: None,
+            dry_run: None,
+            capabilities: None,
+            schedule: None,
+            local_model: None,
+            autostart: None,
+            llm_api_key: None,
+            web_dashboard_password: None,
+            web_dashboard_enabled: enabled,
+            web_dashboard_port: port,
+            web_dashboard_host: host.map(|h| h.to_string()),
+        };
 
         // Absent fields keep the persisted config exactly.
         let untouched = merge_settings(&base, &input(None, None, None));
@@ -3138,7 +3207,10 @@ mod tests {
         assert_eq!(untouched.web_dashboard_host, "");
 
         // Present fields replace; the host trims like coordinator_url.
-        let set = merge_settings(&base, &input(Some(true), Some(8421), Some("  box.example.test  ")));
+        let set = merge_settings(
+            &base,
+            &input(Some(true), Some(8421), Some("  box.example.test  ")),
+        );
         assert!(set.validate().is_ok());
         assert!(set.web_dashboard_enabled);
         assert_eq!(set.web_dashboard_port, 8421);
@@ -3210,13 +3282,18 @@ mod tests {
                 }
                 let body_text = String::from_utf8_lossy(&body).to_string();
                 let (status, reason, resp_body) = if request_line.starts_with("GET /health") {
-                    (200u16, "OK", r#"{"ok":true,"time":1731700000000}"#.to_string())
+                    (
+                        200u16,
+                        "OK",
+                        r#"{"ok":true,"time":1731700000000}"#.to_string(),
+                    )
                 } else if request_line.starts_with("POST /v1/register") {
                     rh.fetch_add(1, Ordering::Relaxed);
                     (
                         200,
                         "OK",
-                        r#"{"client_id":"test-warrior-0001","auth_token":"test-token-0001"}"#.to_string(),
+                        r#"{"client_id":"test-warrior-0001","auth_token":"test-token-0001"}"#
+                            .to_string(),
                     )
                 } else if request_line.starts_with("POST /v1/lease") {
                     lh.fetch_add(1, Ordering::Relaxed);
@@ -3288,9 +3365,16 @@ mod tests {
             while lease_hits() < 3 && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            assert!(lease_hits() >= 3, "three slots should each lease-poll, got {}", lease_hits());
+            assert!(
+                lease_hits() >= 3,
+                "three slots should each lease-poll, got {}",
+                lease_hits()
+            );
             assert_eq!(register_hits(), 1, "auto-register exactly once");
-            assert!(st.creds_path().exists(), "register persists credentials (per-host file)");
+            assert!(
+                st.creds_path().exists(),
+                "register persists credentials (per-host file)"
+            );
             let body = fake.last_lease_body.lock().expect("body").clone();
             assert!(
                 body.contains(r#""capabilities":["ingest","search"]"#),
@@ -3327,7 +3411,10 @@ mod tests {
             // 3. Resume restarts polling and reuses the saved identity.
             begin_run(&st).await.expect("resume");
             tokio::time::sleep(Duration::from_millis(2500)).await;
-            assert!(lease_hits() > hits_at_pause, "resume must restart lease polling");
+            assert!(
+                lease_hits() > hits_at_pause,
+                "resume must restart lease polling"
+            );
             assert_eq!(
                 register_hits(),
                 1,
@@ -3369,9 +3456,13 @@ mod tests {
             "pause the contributor loop before unregistering"
         );
         st.set_phase(Phase::Idle);
-        assert!(st.unregister_identity().expect("nothing registered yet").contains("never registered"));
+        assert!(st
+            .unregister_identity()
+            .expect("nothing registered yet")
+            .contains("never registered"));
         std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(st.creds_path(), r#"{"client_id":"c","auth_token":"t"}"#).expect("seed creds");
+        std::fs::write(st.creds_path(), r#"{"client_id":"c","auth_token":"t"}"#)
+            .expect("seed creds");
         let msg = st.unregister_identity().expect("unregister");
         assert!(msg.contains("identity removed locally"));
         assert!(!st.creds_path().exists());
@@ -3423,7 +3514,10 @@ mod tests {
         // chain (env → pin; that resolution is covered under its env lock
         // by settings.rs's resolved_public_key test).
         let cleared = merge_settings(&base, &input(Some("")));
-        assert_eq!(cleared.public_key_hex, "", "empty string clears the override");
+        assert_eq!(
+            cleared.public_key_hex, "",
+            "empty string clears the override"
+        );
         assert!(cleared.validate().is_ok());
         // Some(<64 hex>): replaces.
         assert_eq!(
@@ -3452,20 +3546,31 @@ mod tests {
             GuiSettings::defaults_from_env(),
             None,
         ));
-        assert!(default_st.settings_snapshot().coordinator_url == crate::settings::DEFAULT_COORDINATOR);
+        assert!(
+            default_st.settings_snapshot().coordinator_url == crate::settings::DEFAULT_COORDINATOR
+        );
         assert_eq!(
-            default_st.credentials().as_ref().map(|c| c.client_id.as_str()),
+            default_st
+                .credentials()
+                .as_ref()
+                .map(|c| c.client_id.as_str()),
             Some("legacy-c"),
             "legacy file adopted for the default coordinator"
         );
-        assert!(default_st.legacy_creds_path().exists(), "adoption must not delete legacy data");
+        assert!(
+            default_st.legacy_creds_path().exists(),
+            "adoption must not delete legacy data"
+        );
 
         // A different coordinator: NOTHING loads for it — no replay of the
         // old tracker's token, and the legacy file stays untouched.
         let mut other_settings = GuiSettings::defaults_from_env();
         other_settings.coordinator_url = "https://other-tracker.test".to_string();
         let other_st = Arc::new(AppState::new(dir.clone(), other_settings, None));
-        assert!(other_st.credentials().is_none(), "foreign host must not adopt the legacy identity");
+        assert!(
+            other_st.credentials().is_none(),
+            "foreign host must not adopt the legacy identity"
+        );
         assert!(dir.join("credentials.json").exists());
 
         // Registering on the new host would write ITS per-host file; both
@@ -3478,7 +3583,10 @@ mod tests {
         let msg = other_st.unregister_identity().expect("unregister");
         assert!(msg.contains("identity removed locally"));
         assert!(!other_st.creds_path().exists());
-        assert!(!other_st.legacy_creds_path().exists(), "unregister remains the legacy deleter");
+        assert!(
+            !other_st.legacy_creds_path().exists(),
+            "unregister remains the legacy deleter"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3514,7 +3622,10 @@ mod tests {
         assert_eq!(st.pause_reason.load(Ordering::Relaxed), PAUSE_SCHEDULE);
         st.set_phase(Phase::Idle);
         st.pause_reason.store(0, Ordering::Relaxed);
-        assert!(st.pause_user().is_err(), "pause only acts on a running loop");
+        assert!(
+            st.pause_user().is_err(),
+            "pause only acts on a running loop"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -92,7 +92,8 @@ pub const LARGE_MODEL: ModelSpec = ModelSpec {
     license: "MIT",
     repo: "ornith-ai/Ornith-1.5-9B-GGUF",
     file: "ornith-1.5-9b-q4_k_m.gguf",
-    url: "https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF/resolve/main/ornith-1.5-9b-q4_k_m.gguf",
+    url:
+        "https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF/resolve/main/ornith-1.5-9b-q4_k_m.gguf",
     bytes_hint: 5_780_090_816,
     sha256: "7ae5846389f612735899b85f8586b70059f0260d21248883d39fe755f878dcf5",
 };
@@ -186,7 +187,8 @@ fn save_state(data_dir: &Path, state: &DownloadState) {
 /// it (a stray/corrupt file of the same name is re-downloaded, not trusted).
 pub fn model_is_ready(data_dir: &Path, spec: &ModelSpec) -> bool {
     let path = model_path(data_dir, spec);
-    path.is_file() && load_state(data_dir, spec).is_some_and(|s| s.finished && s.model_id == spec.id)
+    path.is_file()
+        && load_state(data_dir, spec).is_some_and(|s| s.finished && s.model_id == spec.id)
 }
 
 pub fn on_disk_bytes(data_dir: &Path, spec: &ModelSpec) -> u64 {
@@ -557,21 +559,34 @@ pub fn spawn_sidecar(
         .create(true)
         .open(&log_path)
         .map_err(|e| format!("could not open {}: {e}", log_path.display()))?;
-    let log2 = log
-        .try_clone()
-        .map_err(|e| format!("log handle: {e}"))?;
+    let log2 = log.try_clone().map_err(|e| format!("log handle: {e}"))?;
     Command::new(&bin)
         .args(launch_args(cfg, &model, endpoint_port(cfg)))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log2))
         .spawn()
-        .map_err(|e| format!("could not start {} {:#?}: {e}", bin.display(), launch_args(cfg, &model, endpoint_port(cfg))))
+        .map_err(|e| {
+            format!(
+                "could not start {} {:#?}: {e}",
+                bin.display(),
+                launch_args(cfg, &model, endpoint_port(cfg))
+            )
+        })
 }
 
 fn last_log_lines(log_path: &Path, max: usize) -> String {
-    let Ok(text) = fs::read_to_string(log_path) else { return String::new() };
-    text.lines().rev().take(max).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+    let Ok(text) = fs::read_to_string(log_path) else {
+        return String::new();
+    };
+    text.lines()
+        .rev()
+        .take(max)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Last lines of `{data_dir}/llama-server.log` for surfacing sidecar
@@ -647,7 +662,11 @@ pub async fn download_model(
     }
     // A stale `.part` (size disagrees with the recorded progress) restarts.
     let disk_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let mut done = if disk_len == state.done_bytes && disk_len > 0 { state.done_bytes } else { 0 };
+    let mut done = if disk_len == state.done_bytes && disk_len > 0 {
+        state.done_bytes
+    } else {
+        0
+    };
     if done == 0 {
         let _ = fs::remove_file(&part);
     }
@@ -677,7 +696,10 @@ pub async fn download_model(
         let _ = fs::remove_file(&part);
     }
     let total = if resumable {
-        done.saturating_add(resp.content_length().unwrap_or(spec.bytes_hint.saturating_sub(done)))
+        done.saturating_add(
+            resp.content_length()
+                .unwrap_or(spec.bytes_hint.saturating_sub(done)),
+        )
     } else {
         resp.content_length().unwrap_or(spec.bytes_hint)
     };
@@ -718,7 +740,8 @@ pub async fn download_model(
         .await
         .map_err(|e| format!("download stream error: {e}"))?
     {
-        file.write_all(&chunk).map_err(|e| format!("write error: {e}"))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("write error: {e}"))?;
         hasher.update(&chunk);
         done += chunk.len() as u64;
         since_persist += chunk.len() as u64;
@@ -752,8 +775,7 @@ pub async fn download_model(
             spec.file, spec.sha256
         ));
     }
-    fs::rename(&part, &final_path)
-        .map_err(|e| format!("could not move model into place: {e}"))?;
+    fs::rename(&part, &final_path).map_err(|e| format!("could not move model into place: {e}"))?;
     let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(done);
     state.done_bytes = size;
     state.total_bytes = size;
@@ -920,10 +942,18 @@ fn unsupported_matrix_error() -> String {
 pub fn select_pin_spec(backend: BinBackend) -> Result<&'static BinAssetSpec, String> {
     let vulkan = backend == BinBackend::Vulkan;
     if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-        return Ok(if vulkan { &PIN_LINUX_VULKAN } else { &PIN_LINUX_CPU });
+        return Ok(if vulkan {
+            &PIN_LINUX_VULKAN
+        } else {
+            &PIN_LINUX_CPU
+        });
     }
     if cfg!(windows) && cfg!(target_arch = "x86_64") {
-        return Ok(if vulkan { &PIN_WIN_VULKAN } else { &PIN_WIN_CPU });
+        return Ok(if vulkan {
+            &PIN_WIN_VULKAN
+        } else {
+            &PIN_WIN_CPU
+        });
     }
     if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
         return Ok(&PIN_MACOS_ARM64);
@@ -937,9 +967,17 @@ pub fn select_pin_spec(backend: BinBackend) -> Result<&'static BinAssetSpec, Str
 pub fn host_asset_name(tag: &str, backend: BinBackend) -> Result<String, String> {
     let vulkan = backend == BinBackend::Vulkan;
     let suffix: &str = if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-        if vulkan { "bin-ubuntu-vulkan-x64.tar.gz" } else { "bin-ubuntu-x64.tar.gz" }
+        if vulkan {
+            "bin-ubuntu-vulkan-x64.tar.gz"
+        } else {
+            "bin-ubuntu-x64.tar.gz"
+        }
     } else if cfg!(windows) && cfg!(target_arch = "x86_64") {
-        if vulkan { "bin-win-vulkan-x64.zip" } else { "bin-win-cpu-x64.zip" }
+        if vulkan {
+            "bin-win-vulkan-x64.zip"
+        } else {
+            "bin-win-cpu-x64.zip"
+        }
     } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
         "bin-macos-arm64.tar.gz"
     } else {
@@ -1017,11 +1055,13 @@ struct ReleaseAsset {
 
 fn api_digest_hex(digest: Option<&str>, asset: &str) -> Result<String, String> {
     let raw = digest.ok_or_else(|| {
-        format!("GitHub API carries no sha256 digest for {asset} — refusing to install it unverified")
+        format!(
+            "GitHub API carries no sha256 digest for {asset} — refusing to install it unverified"
+        )
     })?;
-    let hex = raw.strip_prefix("sha256:").ok_or_else(|| {
-        format!("unexpected digest form {raw:?} for {asset} — refusing")
-    })?;
+    let hex = raw
+        .strip_prefix("sha256:")
+        .ok_or_else(|| format!("unexpected digest form {raw:?} for {asset} — refusing"))?;
     if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("malformed sha256 digest for {asset} — refusing"));
     }
@@ -1054,9 +1094,14 @@ async fn api_get_json<T: serde::de::DeserializeOwned>(
         .map_err(|e| format!("could not reach {url}: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("GitHub API said {status} for {url} — try again later (rate limits are anonymous here)"));
+        return Err(format!(
+            "GitHub API said {status} for {url} — try again later (rate limits are anonymous here)"
+        ));
     }
-    let body = resp.text().await.map_err(|e| format!("reading {url}: {e}"))?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("reading {url}: {e}"))?;
     serde_json::from_str::<T>(&body).map_err(|e| {
         format!("GitHub API returned JSON this app cannot parse ({e}) — the llama.cpp release layout may have changed")
     })
@@ -1071,7 +1116,10 @@ async fn fetch_pointer_text(
     let want = api_digest_hex(asset.digest.as_deref(), &asset.name)?;
     let url = ok_download_url(&asset.browser_download_url)?;
     if asset.size > 4096 {
-        return Err(format!("pointer asset {url} claims {} bytes — far beyond the 7-byte build-tag file expected", asset.size));
+        return Err(format!(
+            "pointer asset {url} claims {} bytes — far beyond the 7-byte build-tag file expected",
+            asset.size
+        ));
     }
     let resp = client
         .get(&url)
@@ -1081,9 +1129,15 @@ async fn fetch_pointer_text(
     if !resp.status().is_success() {
         return Err(format!("HTTP {} fetching {url}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("reading {url}: {e}"))?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("reading {url}: {e}"))?;
     if bytes.len() > 4096 {
-        return Err(format!("{url} streamed {}/4 KiB allowed — refusing", bytes.len()));
+        return Err(format!(
+            "{url} streamed {}/4 KiB allowed — refusing",
+            bytes.len()
+        ));
     }
     let got = format!("{:x}", Sha256::digest(&bytes));
     if !got.eq_ignore_ascii_case(&want) {
@@ -1098,9 +1152,9 @@ async fn fetch_pointer_text(
 /// Parse the pointer file content: a strict llama.cpp build tag (`b` + digits).
 fn parse_pointer_tag(text: &str) -> Result<String, String> {
     let t = text.trim();
-    build_number(t)
-        .map(|_| t.to_string())
-        .ok_or_else(|| format!("nightly-tag.txt holds {t:?} — not a llama.cpp build tag; refusing to guess"))
+    build_number(t).map(|_| t.to_string()).ok_or_else(|| {
+        format!("nightly-tag.txt holds {t:?} — not a llama.cpp build tag; refusing to guess")
+    })
 }
 
 /// Resolve the newest llama.cpp binary release this app would install:
@@ -1136,14 +1190,19 @@ pub async fn resolve_latest_binary(
         )
     })?;
     let nightly_tag = parse_pointer_tag(&fetch_pointer_text(&client, pointer).await?)?;
-    let nightly: ReleaseInfo = api_get_json(&client, &format!("{base}/releases/tags/{nightly_tag}")).await?;
+    let nightly: ReleaseInfo =
+        api_get_json(&client, &format!("{base}/releases/tags/{nightly_tag}")).await?;
     let expected = host_asset_name(&nightly.tag_name, backend)?;
-    let asset = nightly.assets.iter().find(|a| a.name == expected).ok_or_else(|| {
-        format!(
+    let asset = nightly
+        .assets
+        .iter()
+        .find(|a| a.name == expected)
+        .ok_or_else(|| {
+            format!(
             "nightly release {} has no {expected:?} asset — refusing to fuzzy-match asset names",
             nightly.tag_name
         )
-    })?;
+        })?;
     resolved_from_asset(asset, &nightly.tag_name, backend)
 }
 
@@ -1286,8 +1345,12 @@ fn extract_archive(part: &Path, staging: &Path, asset: &str) -> Result<(), Strin
                 .map_err(|e| format!("zip index {i}: {e}"))?;
             // Windows zips are flat; flatten anyway (and enclosed_name()
             // refuses traversal entries).
-            let Some(rel) = entry.enclosed_name() else { continue };
-            let Some(leaf) = rel.file_name().map(|s| s.to_string_lossy().to_string()) else { continue };
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(leaf) = rel.file_name().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
             if entry.is_dir() || !should_extract_leaf(&leaf, main_name) {
                 continue;
             }
@@ -1297,14 +1360,16 @@ fn extract_archive(part: &Path, staging: &Path, asset: &str) -> Result<(), Strin
                 continue;
             }
             let dest = staging.join(&leaf);
-            let mut out = fs::File::create(&dest)
-                .map_err(|e| format!("creating {}: {e}", dest.display()))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("extracting {leaf}: {e}"))?;
+            let mut out =
+                fs::File::create(&dest).map_err(|e| format!("creating {}: {e}", dest.display()))?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("extracting {leaf}: {e}"))?;
             written += 1;
         }
         if written == 0 {
-            return Err(format!("zip {} holds nothing the matrix asked for", part.display()));
+            return Err(format!(
+                "zip {} holds nothing the matrix asked for",
+                part.display()
+            ));
         }
         Ok(())
     } else {
@@ -1347,14 +1412,17 @@ fn remove_if_present(path: &Path) {
 /// Binary-last ordering guarantees a partial failure can never leave a new
 /// binary paired with old libraries — the trust record (the caller) decides
 /// whether bin/ is trusted after seeing this result.
-fn promote_all(_staging: &Path, candidates: &[PathBuf], bin: &Path, main_name: &str) -> Result<PathBuf, String> {
+fn promote_all(
+    _staging: &Path,
+    candidates: &[PathBuf],
+    bin: &Path,
+    main_name: &str,
+) -> Result<PathBuf, String> {
     // Libs first, binary last: a partial failure must never pair a new
     // binary with old libraries.
     let mut ordered: Vec<&PathBuf> = candidates.iter().collect();
     ordered.sort_by_key(|p| {
-        p.file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            == Some(main_name.to_string())
+        p.file_name().map(|s| s.to_string_lossy().to_string()) == Some(main_name.to_string())
     });
 
     // Phase 1: back up every existing target to a .bak before any rename.
@@ -1395,8 +1463,10 @@ fn promote_all(_staging: &Path, candidates: &[PathBuf], bin: &Path, main_name: &
             if is_symlink {
                 // Symlinks can't be atomically replaced via rename; remove the
                 // old one first, then link. On failure, rollback restores from .bak.
-                let target = fs::read_link(src).map_err(|e| format!("read_link {}: {e}", src.display()))?;
-                let Some(target_leaf) = target.file_name().map(|s| s.to_string_lossy().to_string()) else {
+                let target =
+                    fs::read_link(src).map_err(|e| format!("read_link {}: {e}", src.display()))?;
+                let Some(target_leaf) = target.file_name().map(|s| s.to_string_lossy().to_string())
+                else {
                     continue;
                 };
                 remove_if_present(dest);
@@ -1456,7 +1526,8 @@ fn rollback_promotions(
     promoted: &[PathBuf],
     plans: &[(PathBuf, Option<PathBuf>)],
 ) -> Result<(), String> {
-    let bak_by_dest: std::collections::HashMap<PathBuf, Option<PathBuf>> = plans.iter().cloned().collect();
+    let bak_by_dest: std::collections::HashMap<PathBuf, Option<PathBuf>> =
+        plans.iter().cloned().collect();
     for dest in promoted.iter().rev() {
         let _ = fs::remove_file(dest);
         if let Some(Some(bak)) = bak_by_dest.get(dest) {
@@ -1526,9 +1597,9 @@ pub async fn download_binary(
     // old finished record (and the untouched old files it vouches for)
     // must be restored — a failed *update* never untrusts a working binary.
     let prior = load_bin_state(data_dir);
-    let prior_finished_for_different_asset = prior.as_ref().is_some_and(|p| {
-        p.finished && (p.tag != resolved.tag || p.asset != resolved.asset)
-    });
+    let prior_finished_for_different_asset = prior
+        .as_ref()
+        .is_some_and(|p| p.finished && (p.tag != resolved.tag || p.asset != resolved.asset));
     let resume_valid = state.tag == resolved.tag
         && state.asset == resolved.asset
         && !state.sha256.is_empty()
@@ -1568,7 +1639,8 @@ pub async fn download_binary(
     // at all — re-verify from disk and go straight to extraction. (This is
     // also what a digest-mismatch retry after a partial fetch avoids:
     // `done` was reset then, so this branch only hits complete parts.)
-    let part_complete = done > 0 && state.total_bytes > 0 && done == state.total_bytes && disk_len == done;
+    let part_complete =
+        done > 0 && state.total_bytes > 0 && done == state.total_bytes && disk_len == done;
 
     if !part_complete {
         let client = reqwest::Client::builder()
@@ -1588,8 +1660,16 @@ pub async fn download_binary(
         let resumable = status.as_u16() == 206 && done > 0;
         if !(status.is_success() || resumable) {
             state.error = Some(format!("HTTP {status} from {}", resolved.url));
-            save_bin_failure(data_dir, &state, prior.as_ref(), prior_finished_for_different_asset);
-            return Err(format!("download failed: HTTP {status} from {}", resolved.url));
+            save_bin_failure(
+                data_dir,
+                &state,
+                prior.as_ref(),
+                prior_finished_for_different_asset,
+            );
+            return Err(format!(
+                "download failed: HTTP {status} from {}",
+                resolved.url
+            ));
         }
         if !resumable {
             done = 0;
@@ -1640,7 +1720,8 @@ pub async fn download_binary(
             .await
             .map_err(|e| format!("download stream error: {e}"))?
         {
-            file.write_all(&chunk).map_err(|e| format!("write error: {e}"))?;
+            file.write_all(&chunk)
+                .map_err(|e| format!("write error: {e}"))?;
             hasher.update(&chunk);
             done += chunk.len() as u64;
             since_persist += chunk.len() as u64;
@@ -1666,7 +1747,12 @@ pub async fn download_binary(
             state.done_bytes = 0;
             state.finished = false;
             state.error = Some(format!("sha256 mismatch (got {got})"));
-            save_bin_failure(data_dir, &state, prior.as_ref(), prior_finished_for_different_asset);
+            save_bin_failure(
+                data_dir,
+                &state,
+                prior.as_ref(),
+                prior_finished_for_different_asset,
+            );
             return Err(format!(
                 "sha256 mismatch for llama.cpp asset {}: expected {}, got {got} — archive discarded",
                 resolved.asset, resolved.sha256
@@ -1684,7 +1770,12 @@ pub async fn download_binary(
             state.done_bytes = 0;
             state.finished = false;
             state.error = Some(format!("sha256 mismatch (got {got})"));
-            save_bin_failure(data_dir, &state, prior.as_ref(), prior_finished_for_different_asset);
+            save_bin_failure(
+                data_dir,
+                &state,
+                prior.as_ref(),
+                prior_finished_for_different_asset,
+            );
             return Err(format!(
                 "sha256 mismatch for llama.cpp asset {}: expected {}, got {got} — archive discarded",
                 resolved.asset, resolved.sha256
@@ -1703,8 +1794,16 @@ pub async fn download_binary(
         let candidates = collect_promotables(&staging, main_name)?;
         let staged_main = candidates
             .iter()
-            .find(|p| p.file_name().map(|s| s.to_string_lossy().to_string()) == Some(main_name.to_string()))
-            .ok_or_else(|| format!("archive layout changed: {main_name} is missing from {}", resolved.asset))?;
+            .find(|p| {
+                p.file_name().map(|s| s.to_string_lossy().to_string())
+                    == Some(main_name.to_string())
+            })
+            .ok_or_else(|| {
+                format!(
+                    "archive layout changed: {main_name} is missing from {}",
+                    resolved.asset
+                )
+            })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1740,7 +1839,12 @@ pub async fn download_binary(
             let _ = fs::remove_file(&part);
             state.error = Some(e.clone());
             state.needs_reinstall = true;
-            save_bin_failure(data_dir, &state, prior.as_ref(), prior_finished_for_different_asset);
+            save_bin_failure(
+                data_dir,
+                &state,
+                prior.as_ref(),
+                prior_finished_for_different_asset,
+            );
             Err(e)
         }
     }
@@ -1778,10 +1882,22 @@ mod tests {
 
     #[test]
     fn endpoint_helpers() {
-        assert_eq!(ensure_v1("http://127.0.0.1:8081/"), "http://127.0.0.1:8081/v1");
-        assert_eq!(ensure_v1("http://127.0.0.1:8081"), "http://127.0.0.1:8081/v1");
-        assert_eq!(ensure_v1("http://127.0.0.1:8081/v1"), "http://127.0.0.1:8081/v1");
-        assert_eq!(ensure_v1("http://192.168.1.5:1234/foo"), "http://192.168.1.5:1234/foo");
+        assert_eq!(
+            ensure_v1("http://127.0.0.1:8081/"),
+            "http://127.0.0.1:8081/v1"
+        );
+        assert_eq!(
+            ensure_v1("http://127.0.0.1:8081"),
+            "http://127.0.0.1:8081/v1"
+        );
+        assert_eq!(
+            ensure_v1("http://127.0.0.1:8081/v1"),
+            "http://127.0.0.1:8081/v1"
+        );
+        assert_eq!(
+            ensure_v1("http://192.168.1.5:1234/foo"),
+            "http://192.168.1.5:1234/foo"
+        );
         let mut c = cfg_base();
         assert_eq!(resolved_endpoint(&c), "http://127.0.0.1:8081/v1");
         assert_eq!(endpoint_port(&c), 8081);
@@ -1824,7 +1940,9 @@ mod tests {
         c.cap = ResourceCap::CpuThird;
         assert_eq!(cap_threads(c.cap, cores), Some((cores / 3).max(1)));
         let args = launch_args(&c, Path::new("/models/x.gguf"), 8081);
-        assert!(args.windows(2).any(|w| w == ["--threads", &((cores / 3).max(1)).to_string()]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--threads", &((cores / 3).max(1)).to_string()]));
         assert!(args.windows(2).any(|w| w == ["--n-gpu-layers", "0"]));
         assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
         assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
@@ -1842,8 +1960,14 @@ mod tests {
         c.cap = ResourceCap::Gpu;
         assert_eq!(cap_threads(c.cap, cores), None);
         let args3 = launch_args(&c, Path::new("/m"), 8081);
-        assert!(args3.windows(2).any(|w| w == ["--n-gpu-layers", "999"]), "GPU mode offloads all layers");
-        assert!(!args3.windows(2).any(|w| w[0] == "--threads"), "GPU mode leaves threading to llama-server");
+        assert!(
+            args3.windows(2).any(|w| w == ["--n-gpu-layers", "999"]),
+            "GPU mode offloads all layers"
+        );
+        assert!(
+            !args3.windows(2).any(|w| w[0] == "--threads"),
+            "GPU mode leaves threading to llama-server"
+        );
     }
 
     /// Tiny single-request HTTP stand-in (like the contributor FakeCoord):
@@ -1856,7 +1980,11 @@ mod tests {
                 let Ok(mut stream) = stream else { continue };
                 let mut buf = [0u8; 1024];
                 let n = stream.read(&mut buf).unwrap_or(0);
-                let first_line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 let (status, body) = if first_line.starts_with("GET /health") {
                     (health_status, r#"{"ok":true}"#.to_string())
                 } else if first_line.starts_with("GET /v1/models") {
@@ -1878,9 +2006,13 @@ mod tests {
     #[tokio::test]
     async fn probe_prefers_health_then_falls_back_to_models() {
         let base = spawn_probe_server(200, 404);
-        probe_endpoint(&base, None).await.expect("health 200 is healthy");
+        probe_endpoint(&base, None)
+            .await
+            .expect("health 200 is healthy");
         let base2 = spawn_probe_server(404, 200);
-        probe_endpoint(&base2, None).await.expect("models 200 fallback is healthy");
+        probe_endpoint(&base2, None)
+            .await
+            .expect("models 200 fallback is healthy");
         let base3 = spawn_probe_server(503, 503);
         let err = probe_endpoint(&base3, None).await.unwrap_err();
         assert!(err.contains("unreachable"), "{err}");
@@ -1929,13 +2061,19 @@ mod tests {
     fn stop_child_kills_and_reaps() {
         // `sleep 30` stands in for a sidecar process: SIGTERM path (sleep
         // dies on TERM) must reap it without reaching SIGKILL escalation.
-        let child = Command::new("sleep").arg("30").spawn().expect("spawn stand-in");
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn stand-in");
         let pid = child.id();
         stop_child(child);
         // The pid must be gone (reaped or reused by the OS — kill -0 on the
         // same pid with the child already reaped can't hit OUR sleep).
         let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
-        assert!(!alive, "sidecar pid {pid} survived stop_child — orphan leak");
+        assert!(
+            !alive,
+            "sidecar pid {pid} survived stop_child — orphan leak"
+        );
     }
 
     #[test]
@@ -1996,7 +2134,10 @@ mod tests {
             model_is_ready(&dir, &DEFAULT_MODEL),
             "the default model's record survives a 9B download untouched"
         );
-        assert!(!model_is_ready(&dir, &LARGE_MODEL), "no 9B file on disk yet");
+        assert!(
+            !model_is_ready(&dir, &LARGE_MODEL),
+            "no 9B file on disk yet"
+        );
         fs::write(model_path(&dir, &LARGE_MODEL), b"nine-b-gguf").unwrap();
         assert!(model_is_ready(&dir, &LARGE_MODEL));
         // Deleting one model's file+record leaves the other model intact.
@@ -2046,25 +2187,38 @@ mod tests {
             vec![DEFAULT_MODEL.id, LARGE_MODEL.id],
             "index 0 stays the default 2B-class file; the 9B is opt-in"
         );
-        assert_eq!(model_for_id(LARGE_MODEL.id).map(|m| m.file), Some(LARGE_MODEL.file));
+        assert_eq!(
+            model_for_id(LARGE_MODEL.id).map(|m| m.file),
+            Some(LARGE_MODEL.file)
+        );
         assert_eq!(
             model_for_id("  ornith-1.5-9b-q4_k_m  ").map(|m| m.id),
             Some(LARGE_MODEL.id),
             "paste noise tolerated at the seam (settings.rs canonicalizes separately)"
         );
         assert_eq!(model_for_id(""), None);
-        assert_eq!(model_for_id("not-a-model"), None, "unknown ids never resolve — settings.rs normalizes them to the pinned default");
+        assert_eq!(
+            model_for_id("not-a-model"),
+            None,
+            "unknown ids never resolve — settings.rs normalizes them to the pinned default"
+        );
 
         let c = model_caption(&LARGE_MODEL);
         assert!(c.contains("Ornith-1.5-9B"));
         assert!(c.contains("Q4_K_M"));
-        assert!(c.contains("5.8 GB"), "the ~6 GB Q4 size the card promises to show");
+        assert!(
+            c.contains("5.8 GB"),
+            "the ~6 GB Q4 size the card promises to show"
+        );
         assert!(c.contains("MIT"));
         // Pin facts as pulled from the HF blob API 2026-11-17 (exact byte
         // size + lfs sha256 + file name) — a silently changed upstream file
         // must not slip in unverified.
         assert_eq!(LARGE_MODEL.bytes_hint, 5_780_090_816);
-        assert_eq!(LARGE_MODEL.sha256, "7ae5846389f612735899b85f8586b70059f0260d21248883d39fe755f878dcf5");
+        assert_eq!(
+            LARGE_MODEL.sha256,
+            "7ae5846389f612735899b85f8586b70059f0260d21248883d39fe755f878dcf5"
+        );
         assert_eq!(LARGE_MODEL.file, "ornith-1.5-9b-q4_k_m.gguf");
     }
 
@@ -2119,8 +2273,7 @@ mod tests {
 
     impl Drop for FixtureServer {
         fn drop(&mut self) {
-            self.stop
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
@@ -2178,20 +2331,28 @@ mod tests {
                 }
                 let mut parts = head.lines().next().unwrap_or("").split_whitespace();
                 let method = parts.next().unwrap_or("GET").to_string();
-                let path = parts.next().unwrap_or("/").trim_start_matches('/').to_string();
+                let path = parts
+                    .next()
+                    .unwrap_or("/")
+                    .trim_start_matches('/')
+                    .to_string();
                 let guard = match files_for_thread.lock() {
                     Ok(g) => g,
                     Err(_) => break,
                 };
                 let Some((_, data)) = guard.iter().find(|(name, _)| *name == path) else {
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
                     continue;
                 };
                 let mut start = 0usize;
                 for line in head.lines().skip(1) {
                     let l = line.trim();
-                    if let Some(v) = l.strip_prefix("Range:").or_else(|| l.strip_prefix("range:")) {
+                    if let Some(v) = l
+                        .strip_prefix("Range:")
+                        .or_else(|| l.strip_prefix("range:"))
+                    {
                         if let Some(n) = v
                             .trim()
                             .trim_start_matches("bytes=")
@@ -2267,9 +2428,15 @@ mod tests {
         let path = result.expect("download ok");
         assert_eq!(path, model_path(&data_dir, &spec));
         assert_eq!(fs::read(&path).unwrap(), fixture);
-        assert!(last_done >= fixture.len() as u64 - 1, "progress callbacks advanced");
+        assert!(
+            last_done >= fixture.len() as u64 - 1,
+            "progress callbacks advanced"
+        );
         assert!(model_is_ready(&data_dir, &spec));
-        assert!(!part_path(&data_dir, &spec).exists(), ".part is renamed away");
+        assert!(
+            !part_path(&data_dir, &spec).exists(),
+            ".part is renamed away"
+        );
         let state = load_state(&data_dir, &spec).expect("state");
         assert!(state.finished);
         assert_eq!(state.total_bytes, fixture.len() as u64);
@@ -2321,12 +2488,18 @@ mod tests {
         let _ = fs::remove_dir_all(&data_dir);
         let fixture = fixture_bytes(262_144);
         let server = start_fixture_server(vec![("fixture.gguf", fixture.clone())]);
-        let spec = test_spec(&format!("http://127.0.0.1:{}/fixture.gguf", server.port), &"0".repeat(64));
+        let spec = test_spec(
+            &format!("http://127.0.0.1:{}/fixture.gguf", server.port),
+            &"0".repeat(64),
+        );
         let err = download_model(&data_dir, &spec, |_| {}).await.unwrap_err();
         drop(server);
 
         assert!(err.contains("sha256 mismatch"), "{err}");
-        assert!(!part_path(&data_dir, &spec).exists(), "bad file must be discarded");
+        assert!(
+            !part_path(&data_dir, &spec).exists(),
+            "bad file must be discarded"
+        );
         assert!(!model_is_ready(&data_dir, &spec));
         let state = load_state(&data_dir, &spec).expect("state");
         assert!(state.error.is_some());
@@ -2338,7 +2511,11 @@ mod tests {
         let c = cfg_base();
         assert_eq!(c.mode, LlmMode::None, "opt-in by construction");
         let args = launch_args(&c, Path::new("/m.gguf"), 8081);
-        let ctx = args.windows(2).find(|w| w[0] == "--ctx-size").expect("ctx-size")[1].clone();
+        let ctx = args
+            .windows(2)
+            .find(|w| w[0] == "--ctx-size")
+            .expect("ctx-size")[1]
+            .clone();
         assert_eq!(ctx, "4096", "default ctx is deliberately small");
     }
 
@@ -2441,7 +2618,10 @@ main()
 
         stop_child(child);
         let orphan = unsafe { libc::kill(pid as i32, 0) == 0 };
-        assert!(!orphan, "stub sidecar pid {pid} survived stop_child — orphan leak");
+        assert!(
+            !orphan,
+            "stub sidecar pid {pid} survived stop_child — orphan leak"
+        );
 
         let log = log_tail(&data_dir, 80);
         let args: Vec<String> = log.lines().map(|l| l.trim().to_string()).collect();
@@ -2455,7 +2635,11 @@ main()
         let port_s = port.to_string();
         let threads_s = ((cores / 3).max(1)).to_string();
         assert_eq!(flag_value("--port").as_deref(), Some(port_s.as_str()));
-        assert_eq!(flag_value("--parallel").as_deref(), Some("1"), "single slot");
+        assert_eq!(
+            flag_value("--parallel").as_deref(),
+            Some("1"),
+            "single slot"
+        );
         assert_eq!(flag_value("--ctx-size").as_deref(), Some("4096"));
         assert_eq!(
             flag_value("--n-gpu-layers").as_deref(),
@@ -2467,7 +2651,10 @@ main()
             Some(threads_s.as_str()),
             "CPU ≤⅓ cores maps to llama-server --threads"
         );
-        assert!(flag_value("--model").is_some(), "model path flag reached the child");
+        assert!(
+            flag_value("--model").is_some(),
+            "model path flag reached the child"
+        );
         assert!(log.contains("listening"), "stub reached its serve loop");
         assert!(log.contains("SIGTERM"), "graceful SIGTERM handshake logged");
 
@@ -2507,7 +2694,10 @@ main()
             b.append_data(&mut h, format!("{top}/{name}"), std::io::empty())
                 .expect("tar fixture symlink append");
         }
-        b.into_inner().expect("tar fixture into_inner").finish().expect("tar fixture gzip finish")
+        b.into_inner()
+            .expect("tar fixture into_inner")
+            .finish()
+            .expect("tar fixture gzip finish")
     }
 
     fn zip_fixture(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
@@ -2533,7 +2723,13 @@ main()
         host_asset_name(tag, BinBackend::Cpu).ok()
     }
 
-    fn fixture_resolved(port: u16, tag: &str, asset: &str, data: &[u8], backend: &'static str) -> ResolvedBinary {
+    fn fixture_resolved(
+        port: u16,
+        tag: &str,
+        asset: &str,
+        data: &[u8],
+        backend: &'static str,
+    ) -> ResolvedBinary {
         ResolvedBinary {
             tag: tag.to_string(),
             asset: asset.to_string(),
@@ -2547,13 +2743,24 @@ main()
     #[test]
     fn binary_pin_table_and_asset_matrix_are_deterministic() {
         assert_eq!(BIN_PIN_TAG, "b12359");
-        for spec in [&PIN_LINUX_CPU, &PIN_LINUX_VULKAN, &PIN_WIN_CPU, &PIN_WIN_VULKAN, &PIN_MACOS_ARM64] {
+        for spec in [
+            &PIN_LINUX_CPU,
+            &PIN_LINUX_VULKAN,
+            &PIN_WIN_CPU,
+            &PIN_WIN_VULKAN,
+            &PIN_MACOS_ARM64,
+        ] {
             assert!(spec.asset.starts_with(&format!("llama-{}-bin-", spec.tag)));
-            assert!(spec.url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
+            assert!(spec
+                .url
+                .starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
             assert_eq!(spec.sha256.len(), 64);
             assert!(
-                spec.sha256.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-                "{} digest must be lowercase hex", spec.asset
+                spec.sha256
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{} digest must be lowercase hex",
+                spec.asset
             );
             assert!(spec.bytes_hint > 1_000_000);
         }
@@ -2561,40 +2768,74 @@ main()
         assert_eq!(build_number("v1.0.0"), None);
         assert_eq!(build_number("b12359rc"), None);
         assert_eq!(build_number("b"), None);
-        assert_eq!(main_name_for_archive("llama-b1-bin-win-cpu-x64.zip"), "llama-server.exe");
-        assert_eq!(main_name_for_archive("llama-b1-bin-ubuntu-x64.tar.gz"), "llama-server");
+        assert_eq!(
+            main_name_for_archive("llama-b1-bin-win-cpu-x64.zip"),
+            "llama-server.exe"
+        );
+        assert_eq!(
+            main_name_for_archive("llama-b1-bin-ubuntu-x64.tar.gz"),
+            "llama-server"
+        );
         // Extract filter: the server + its companion libs, nothing else.
         assert!(should_extract_leaf("libggml-cpu-zen4.so", "llama-server"));
         assert!(should_extract_leaf("libbase.so.1", "llama-server"));
         assert!(should_extract_leaf("libbase.1.0.0.dylib", "llama-server"));
         assert!(should_extract_leaf("ggml.dll", "llama-server.exe"));
-        assert!(should_extract_leaf("llama-server-impl.dll", "llama-server.exe"));
+        assert!(should_extract_leaf(
+            "llama-server-impl.dll",
+            "llama-server.exe"
+        ));
         assert!(!should_extract_leaf("llama-cli.exe", "llama-server.exe"));
         assert!(!should_extract_leaf("ggml-base.lib", "llama-server.exe"));
         assert!(!should_extract_leaf("LICENSE", "llama-server"));
         // Host-side matrix selection.
         if host_on_matrix() {
-            let cpu = host_asset_name("b99999", BinBackend::Cpu).expect("matrix host has a cpu asset");
+            let cpu =
+                host_asset_name("b99999", BinBackend::Cpu).expect("matrix host has a cpu asset");
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
                 assert_eq!(cpu, "llama-b99999-bin-ubuntu-x64.tar.gz");
-                assert_eq!(host_asset_name("b99999", BinBackend::Vulkan).unwrap(), "llama-b99999-bin-ubuntu-vulkan-x64.tar.gz");
-                assert_eq!(select_pin_spec(BinBackend::Cpu).unwrap().asset, PIN_LINUX_CPU.asset);
-                assert_eq!(select_pin_spec(BinBackend::Vulkan).unwrap().asset, PIN_LINUX_VULKAN.asset);
+                assert_eq!(
+                    host_asset_name("b99999", BinBackend::Vulkan).unwrap(),
+                    "llama-b99999-bin-ubuntu-vulkan-x64.tar.gz"
+                );
+                assert_eq!(
+                    select_pin_spec(BinBackend::Cpu).unwrap().asset,
+                    PIN_LINUX_CPU.asset
+                );
+                assert_eq!(
+                    select_pin_spec(BinBackend::Vulkan).unwrap().asset,
+                    PIN_LINUX_VULKAN.asset
+                );
             }
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             {
                 assert_eq!(cpu, "llama-b99999-bin-win-cpu-x64.zip");
-                assert_eq!(host_asset_name("b99999", BinBackend::Vulkan).unwrap(), "llama-b99999-bin-win-vulkan-x64.zip");
-                assert_eq!(select_pin_spec(BinBackend::Cpu).unwrap().asset, PIN_WIN_CPU.asset);
-                assert_eq!(select_pin_spec(BinBackend::Vulkan).unwrap().asset, PIN_WIN_VULKAN.asset);
+                assert_eq!(
+                    host_asset_name("b99999", BinBackend::Vulkan).unwrap(),
+                    "llama-b99999-bin-win-vulkan-x64.zip"
+                );
+                assert_eq!(
+                    select_pin_spec(BinBackend::Cpu).unwrap().asset,
+                    PIN_WIN_CPU.asset
+                );
+                assert_eq!(
+                    select_pin_spec(BinBackend::Vulkan).unwrap().asset,
+                    PIN_WIN_VULKAN.asset
+                );
             }
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
                 assert_eq!(cpu, "llama-b99999-bin-macos-arm64.tar.gz");
                 // macOS has ONE asset; the Vulkan request maps onto it too.
-                assert_eq!(host_asset_name("b99999", BinBackend::Vulkan).unwrap(), "llama-b99999-bin-macos-arm64.tar.gz");
-                assert_eq!(select_pin_spec(BinBackend::Vulkan).unwrap().asset, PIN_MACOS_ARM64.asset);
+                assert_eq!(
+                    host_asset_name("b99999", BinBackend::Vulkan).unwrap(),
+                    "llama-b99999-bin-macos-arm64.tar.gz"
+                );
+                assert_eq!(
+                    select_pin_spec(BinBackend::Vulkan).unwrap().asset,
+                    PIN_MACOS_ARM64.asset
+                );
             }
         }
     }
@@ -2635,13 +2876,24 @@ main()
         let exe = main_exe_path(&data_dir);
         assert_eq!(fs::read(&exe).unwrap(), version_stub("99999"));
         use std::os::unix::fs::PermissionsExt;
-        assert!(fs::metadata(&exe).unwrap().permissions().mode() & 0o111 != 0, "installed binary is executable");
+        assert!(
+            fs::metadata(&exe).unwrap().permissions().mode() & 0o111 != 0,
+            "installed binary is executable"
+        );
         assert_eq!(fs::read(bin.join("libbase.so.1.0.0")).unwrap(), b"BASE-100");
         // Archive symlinks survive promotion, re-based onto bin/ names.
         let link = fs::symlink_metadata(bin.join("libbase.so.1")).expect("symlink promoted");
         assert!(link.file_type().is_symlink());
-        assert_eq!(fs::read_link(bin.join("libbase.so.1")).unwrap().to_string_lossy(), "libbase.so");
-        assert_eq!(fs::read_to_string(bin.join("libbase.so.1")).unwrap(), "BASE");
+        assert_eq!(
+            fs::read_link(bin.join("libbase.so.1"))
+                .unwrap()
+                .to_string_lossy(),
+            "libbase.so"
+        );
+        assert_eq!(
+            fs::read_to_string(bin.join("libbase.so.1")).unwrap(),
+            "BASE"
+        );
         // Non-matrix members of the archive stayed out entirely.
         assert!(!bin.join("llama-cli").exists());
         assert!(!bin.join("LICENSE").exists());
@@ -2687,18 +2939,30 @@ main()
             return;
         };
         let data_dir = fresh_bin_dir("lhc-bin-badhash");
-        let tar = tar_gz_fixture("llama-b99998", &[("llama-server", &version_stub("99998"), 0o755)], &[]);
+        let tar = tar_gz_fixture(
+            "llama-b99998",
+            &[("llama-server", &version_stub("99998"), 0o755)],
+            &[],
+        );
         let server = start_fixture_server(vec![(asset.as_str(), tar.clone())]);
         let mut resolved = fixture_resolved(server.port, "b99998", &asset, &tar, "cpu");
         // The pin lies → the verification must be what catches it.
         resolved.sha256 = "0".repeat(64);
-        let err = download_binary(&data_dir, &resolved, |_| {}).await.unwrap_err();
+        let err = download_binary(&data_dir, &resolved, |_| {})
+            .await
+            .unwrap_err();
         drop(server);
         assert!(err.contains("sha256 mismatch"), "{err}");
         let bin = data_dir.join("bin");
-        assert!(!bin.join("llama-server").exists(), "nothing unchecked may reach bin/");
+        assert!(
+            !bin.join("llama-server").exists(),
+            "nothing unchecked may reach bin/"
+        );
         assert_eq!(trusted_binary(&data_dir), None);
-        assert!(!bin.join(format!("{asset}.part")).exists(), "the bad archive is discarded");
+        assert!(
+            !bin.join(format!("{asset}.part")).exists(),
+            "the bad archive is discarded"
+        );
         let state = load_bin_state(&data_dir).expect("failure state persisted");
         assert!(!state.finished);
         assert!(state.error.is_some());
@@ -2735,16 +2999,33 @@ main()
         assert_eq!(trusted_binary(&data_dir), Some(old_exe.clone()));
 
         // The NEW asset extracts but fails its --version self-check.
-        let tar = tar_gz_fixture("llama-b99997", &[("llama-server", &selfcheck_fail_stub(), 0o755)], &[]);
+        let tar = tar_gz_fixture(
+            "llama-b99997",
+            &[("llama-server", &selfcheck_fail_stub(), 0o755)],
+            &[],
+        );
         let server = start_fixture_server(vec![(asset.as_str(), tar.clone())]);
         let resolved = fixture_resolved(server.port, "b99997", &asset, &tar, "cpu");
-        let err = download_binary(&data_dir, &resolved, |_| {}).await.unwrap_err();
+        let err = download_binary(&data_dir, &resolved, |_| {})
+            .await
+            .unwrap_err();
         drop(server);
         assert!(err.contains("self-check"), "{err}");
-        assert_eq!(fs::read(&old_exe).unwrap(), b"ORIGINAL-BINARY", "old binary bytes untouched");
+        assert_eq!(
+            fs::read(&old_exe).unwrap(),
+            b"ORIGINAL-BINARY",
+            "old binary bytes untouched"
+        );
         let state = load_bin_state(&data_dir).unwrap();
-        assert!(state.finished && state.tag == "b55555", "failed update must restore the old trust record, got {state:?}");
-        assert_eq!(trusted_binary(&data_dir), Some(old_exe.clone()), "old install stays trusted");
+        assert!(
+            state.finished && state.tag == "b55555",
+            "failed update must restore the old trust record, got {state:?}"
+        );
+        assert_eq!(
+            trusted_binary(&data_dir),
+            Some(old_exe.clone()),
+            "old install stays trusted"
+        );
         assert!(!bin.join(format!("{asset}.part")).exists());
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -2769,14 +3050,19 @@ main()
         ]);
         let server = start_fixture_server(vec![(asset, zip.clone())]);
         let resolved = fixture_resolved(server.port, "b99996", asset, &zip, "cpu");
-        let version = download_binary(&data_dir, &resolved, |_| {}).await.expect("zip shape install");
+        let version = download_binary(&data_dir, &resolved, |_| {})
+            .await
+            .expect("zip shape install");
         drop(server);
         assert!(version.contains("build 99996"), "{version}");
         let bin = data_dir.join("bin");
         assert_eq!(fs::read(bin.join("llama-server.exe")).unwrap(), exe_stub);
         assert_eq!(fs::read(bin.join("ggml-base.dll")).unwrap(), b"DLL1");
         assert!(bin.join("llama-server-impl.dll").exists());
-        assert!(bin.join("libomp.dll").exists(), "the whole zip's DLLs ship together");
+        assert!(
+            bin.join("libomp.dll").exists(),
+            "the whole zip's DLLs ship together"
+        );
         assert!(!bin.join("llama-cli.exe").exists());
         assert!(!bin.join("ggml-base.lib").exists());
         assert!(!bin.join("LICENSE-LLVM").exists());
@@ -2793,7 +3079,11 @@ main()
             return;
         }
         let nightly_bytes = b"b99999\n".to_vec();
-        let tar = tar_gz_fixture("llama-b99999", &[("llama-server", &version_stub("99999"), 0o755)], &[]);
+        let tar = tar_gz_fixture(
+            "llama-b99999",
+            &[("llama-server", &version_stub("99999"), 0o755)],
+            &[],
+        );
         let data_dir = fresh_bin_dir("lhc-bin-resolve");
         let server = start_fixture_server(vec![]);
         let base = server.base_url();
@@ -2829,14 +3119,19 @@ main()
             .await
             .expect("v1-style latest resolves through the pointer");
         assert_eq!(resolved.tag, "b99999");
-        assert_eq!(resolved.asset, host_fixture_asset("b99999").expect("matrix host"));
+        assert_eq!(
+            resolved.asset,
+            host_fixture_asset("b99999").expect("matrix host")
+        );
         assert_eq!(resolved.sha256, fixture_sha(&tar));
         assert_eq!(resolved.bytes_hint, tar.len() as u64);
         // An API-resolved resolution installs with the same gate (digest +
         // self-check) as a pinned one — this is the update path's trust shape.
         let asset = resolved.asset.clone();
         server.add_file(&asset, tar.clone());
-        let version = download_binary(&data_dir, &resolved, |_| {}).await.expect("API-resolved install");
+        let version = download_binary(&data_dir, &resolved, |_| {})
+            .await
+            .expect("API-resolved install");
         assert!(version.contains("build 99999"), "{version}");
         assert_eq!(trusted_binary(&data_dir), Some(main_exe_path(&data_dir)));
         drop(server);
@@ -2861,7 +3156,9 @@ main()
                 "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/v9/totally-renamed.tar.gz",
             }]}).to_string().into_bytes(),
         )]);
-        let e = resolve_latest_binary(&format!("{}/api", s.base_url()), BinBackend::Cpu).await.unwrap_err();
+        let e = resolve_latest_binary(&format!("{}/api", s.base_url()), BinBackend::Cpu)
+            .await
+            .unwrap_err();
         assert!(e.contains("refusing to guess"), "{e}");
         drop(s);
 
@@ -2877,10 +3174,14 @@ main()
                 "size": bad_pointer.len(),
                 "digest": format!("sha256:{}", fixture_sha(&bad_pointer)),
                 "browser_download_url": format!("{base}/{NIGHTLY_POINTER_FILE}"),
-            }]}).to_string().into_bytes(),
+            }]})
+            .to_string()
+            .into_bytes(),
         );
         s.add_file(NIGHTLY_POINTER_FILE, bad_pointer.clone());
-        let e = resolve_latest_binary(&format!("{base}/api"), BinBackend::Cpu).await.unwrap_err();
+        let e = resolve_latest_binary(&format!("{base}/api"), BinBackend::Cpu)
+            .await
+            .unwrap_err();
         assert!(e.contains("not a llama.cpp build tag"), "{e}");
         drop(s);
 
@@ -2895,7 +3196,9 @@ main()
                 "size": pointer.len(),
                 "digest": format!("sha256:{}", fixture_sha(&pointer)),
                 "browser_download_url": format!("{base}/{NIGHTLY_POINTER_FILE}"),
-            }]}).to_string().into_bytes(),
+            }]})
+            .to_string()
+            .into_bytes(),
         );
         s.add_file(NIGHTLY_POINTER_FILE, pointer.clone());
         s.add_file(
@@ -2905,9 +3208,13 @@ main()
                 "size": 9,
                 "digest": format!("sha256:{}", "d".repeat(64)),
                 "browser_download_url": format!("{base}/renamed-thing.tar.gz"),
-            }]}).to_string().into_bytes(),
+            }]})
+            .to_string()
+            .into_bytes(),
         );
-        let e = resolve_latest_binary(&format!("{base}/api"), BinBackend::Cpu).await.unwrap_err();
+        let e = resolve_latest_binary(&format!("{base}/api"), BinBackend::Cpu)
+            .await
+            .unwrap_err();
         assert!(e.contains("refusing to fuzzy-match"), "{e}");
         drop(s);
 
@@ -2920,7 +3227,9 @@ main()
                 "browser_download_url": format!("https://github.com/ggml-org/llama.cpp/releases/download/b99993/{expected}"),
             }]}).to_string().into_bytes(),
         )]);
-        let e = resolve_latest_binary(&format!("{}/api", s.base_url()), BinBackend::Cpu).await.unwrap_err();
+        let e = resolve_latest_binary(&format!("{}/api", s.base_url()), BinBackend::Cpu)
+            .await
+            .unwrap_err();
         assert!(e.contains("no sha256 digest"), "{e}");
         drop(s);
 
@@ -2932,9 +3241,13 @@ main()
                 "size": 4242,
                 "digest": format!("sha256:{}", "1".repeat(64)),
                 "browser_download_url": "http://evil.example.invalid/x.tar.gz",
-            }]}).to_string().into_bytes(),
+            }]})
+            .to_string()
+            .into_bytes(),
         )]);
-        let e = resolve_latest_binary(&format!("{}/api", s.base_url()), BinBackend::Cpu).await.unwrap_err();
+        let e = resolve_latest_binary(&format!("{}/api", s.base_url()), BinBackend::Cpu)
+            .await
+            .unwrap_err();
         assert!(e.contains("refusing non-HTTPS"), "{e}");
         drop(s);
     }
@@ -2947,7 +3260,11 @@ main()
             return;
         };
         let data_dir = fresh_bin_dir("lhc-bin-offline");
-        let tar = tar_gz_fixture("llama-b99992", &[("llama-server", &version_stub("99992"), 0o755)], &[]);
+        let tar = tar_gz_fixture(
+            "llama-b99992",
+            &[("llama-server", &version_stub("99992"), 0o755)],
+            &[],
+        );
         let bin = data_dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join(format!("{asset}.part")), &tar).unwrap();
@@ -2969,10 +3286,15 @@ main()
         // URL deliberately points at a CLOSED port: reaching it would fail
         // the test, proving the disk re-verification path needs no network.
         let resolved = fixture_resolved(1, "b99992", &asset, &tar, "cpu");
-        let version = download_binary(&data_dir, &resolved, |_| {}).await.expect("disk-only re-verification");
+        let version = download_binary(&data_dir, &resolved, |_| {})
+            .await
+            .expect("disk-only re-verification");
         assert!(version.contains("build 99992"), "{version}");
         assert_eq!(trusted_binary(&data_dir), Some(main_exe_path(&data_dir)));
-        assert!(!bin.join(format!("{asset}.part")).exists(), "part consumed on success");
+        assert!(
+            !bin.join(format!("{asset}.part")).exists(),
+            "part consumed on success"
+        );
         let _ = fs::remove_dir_all(&data_dir);
     }
 
@@ -2987,7 +3309,10 @@ main()
         // A big filler entry makes the compressed archive worth resuming.
         let stub = version_stub("99991");
         let filler = vec![0xABu8; 1_500_000];
-        let entries: [(&str, &[u8], u32); 2] = [("llama-server", &stub, 0o755), ("libfill.so", &filler, 0o644)];
+        let entries: [(&str, &[u8], u32); 2] = [
+            ("llama-server", &stub, 0o755),
+            ("libfill.so", &filler, 0o644),
+        ];
         let tar = tar_gz_fixture("llama-b99991", &entries, &[]);
         let half = tar.len() / 2;
         let bin = data_dir.join("bin");
@@ -3010,11 +3335,16 @@ main()
         );
         let server = start_fixture_server(vec![(asset.as_str(), tar.clone())]);
         let resolved = fixture_resolved(server.port, "b99991", &asset, &tar, "cpu");
-        let version = download_binary(&data_dir, &resolved, |_| {}).await.expect("resumed install verifies");
+        let version = download_binary(&data_dir, &resolved, |_| {})
+            .await
+            .expect("resumed install verifies");
         drop(server);
         assert!(version.contains("build 99991"), "{version}");
         assert_eq!(trusted_binary(&data_dir), Some(main_exe_path(&data_dir)));
-        assert_eq!(fs::read(data_dir.join("bin/libfill.so")).unwrap().len(), 1_500_000);
+        assert_eq!(
+            fs::read(data_dir.join("bin/libfill.so")).unwrap().len(),
+            1_500_000
+        );
         assert!(!bin.join(format!("{asset}.part")).exists());
         let state = load_bin_state(&data_dir).unwrap();
         assert!(state.finished && state.done_bytes == state.total_bytes);
@@ -3035,31 +3365,56 @@ main()
         // The live resolution chain must STILL point at the pinned tag with
         // the pinned digest — if upstream moved, this test fails on purpose
         // and the pin table must be re-verified before trusting the chain.
-        let live = resolve_latest_binary(GGML_RELEASES_API, BinBackend::Cpu).await.expect("resolve latest");
-        assert_eq!(live.tag, BIN_PIN_TAG, "upstream latest no longer matches the pin — re-verify BIN_PIN");
-        assert_eq!(live.sha256, spec.sha256, "pin digest vs live API digest drift");
+        let live = resolve_latest_binary(GGML_RELEASES_API, BinBackend::Cpu)
+            .await
+            .expect("resolve latest");
+        assert_eq!(
+            live.tag, BIN_PIN_TAG,
+            "upstream latest no longer matches the pin — re-verify BIN_PIN"
+        );
+        assert_eq!(
+            live.sha256, spec.sha256,
+            "pin digest vs live API digest drift"
+        );
         assert_eq!(live.asset, spec.asset);
         assert_eq!(live.bytes_hint, spec.bytes_hint);
 
-        let version = download_binary(&data_dir, &ResolvedBinary::from_pin(spec), |p| println!("live fetch {}/{}", p.done, p.total))
-            .await
-            .expect("live fetch + install");
-        assert!(version.contains(&format!("build {}", build_number(BIN_PIN_TAG).unwrap())), "{version}");
+        let version = download_binary(&data_dir, &ResolvedBinary::from_pin(spec), |p| {
+            println!("live fetch {}/{}", p.done, p.total)
+        })
+        .await
+        .expect("live fetch + install");
+        assert!(
+            version.contains(&format!("build {}", build_number(BIN_PIN_TAG).unwrap())),
+            "{version}"
+        );
         let exe = main_exe_path(&data_dir);
         assert_eq!(capture_version(&exe).as_deref(), Some(version.as_str()));
 
         // The flat bin/ layout must genuinely load its companions: a run
         // against a nonexistent model must REACH model loading before
         // failing — a broken library layout dies at dlopen instead.
-        let out = Command::new(&exe).args(["-m", "/nonexistent.gguf"]).output().expect("spawn stubbed model path");
-        let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(&exe)
+            .args(["-m", "/nonexistent.gguf"])
+            .output()
+            .expect("spawn stubbed model path");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(
-            combined.contains("llama_model_load") || combined.contains("load_model") || combined.contains("model_loader"),
+            combined.contains("llama_model_load")
+                || combined.contains("load_model")
+                || combined.contains("model_loader"),
             "binary never reached model loading — extracted layout is broken:\n{combined}"
         );
 
         let freed = delete_binary(&data_dir);
-        assert!(freed > 1_000_000, "live install should have put MBs on disk");
+        assert!(
+            freed > 1_000_000,
+            "live install should have put MBs on disk"
+        );
         assert!(!data_dir.join("bin").exists());
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -3070,22 +3425,45 @@ main()
     #[ignore]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_binary_pins_match_upstream_release_digests() {
-        let client = reqwest::Client::builder().user_agent(ACQUISITION_UA).build().expect("client");
+        let client = reqwest::Client::builder()
+            .user_agent(ACQUISITION_UA)
+            .build()
+            .expect("client");
         let release: ReleaseInfo = api_get_json(
             &client,
             &format!("{GGML_RELEASES_API}/releases/tags/{BIN_PIN_TAG}"),
         )
         .await
         .expect("pinned release still on GitHub");
-        for pinned in [&PIN_LINUX_CPU, &PIN_LINUX_VULKAN, &PIN_WIN_CPU, &PIN_WIN_VULKAN, &PIN_MACOS_ARM64] {
+        for pinned in [
+            &PIN_LINUX_CPU,
+            &PIN_LINUX_VULKAN,
+            &PIN_WIN_CPU,
+            &PIN_WIN_VULKAN,
+            &PIN_MACOS_ARM64,
+        ] {
             let asset = release
                 .assets
                 .iter()
                 .find(|a| a.name == pinned.asset)
-                .unwrap_or_else(|| panic!("{} is no longer an asset of release {BIN_PIN_TAG} — re-pin required", pinned.asset));
-            let hex = api_digest_hex(asset.digest.as_deref(), pinned.asset).expect("digest present");
-            assert_eq!(hex, pinned.sha256, "{} digest drift — re-pin required", pinned.asset);
-            assert_eq!(asset.size, pinned.bytes_hint, "{} size drift — re-pin required", pinned.asset);
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} is no longer an asset of release {BIN_PIN_TAG} — re-pin required",
+                        pinned.asset
+                    )
+                });
+            let hex =
+                api_digest_hex(asset.digest.as_deref(), pinned.asset).expect("digest present");
+            assert_eq!(
+                hex, pinned.sha256,
+                "{} digest drift — re-pin required",
+                pinned.asset
+            );
+            assert_eq!(
+                asset.size, pinned.bytes_hint,
+                "{} size drift — re-pin required",
+                pinned.asset
+            );
         }
     }
 
@@ -3108,10 +3486,7 @@ main()
         fs::write(staging.join("llama-server"), b"NEW-BINARY").unwrap();
         fs::write(staging.join("libbase.so"), b"NEW-LIB").unwrap();
 
-        let candidates = vec![
-            staging.join("libbase.so"),
-            staging.join("llama-server"),
-        ];
+        let candidates = vec![staging.join("libbase.so"), staging.join("llama-server")];
         let main = promote_all(&staging, &candidates, &bin, "llama-server").unwrap();
 
         assert_eq!(main, bin.join("llama-server"));
@@ -3146,12 +3521,8 @@ main()
         fs::remove_file(bin.join("llama-server")).unwrap();
         fs::create_dir_all(bin.join("llama-server")).unwrap();
 
-        let candidates = vec![
-            staging.join("libbase.so"),
-            staging.join("llama-server"),
-        ];
-        let err = promote_all(&staging, &candidates, &bin, "llama-server")
-            .unwrap_err();
+        let candidates = vec![staging.join("libbase.so"), staging.join("llama-server")];
+        let err = promote_all(&staging, &candidates, &bin, "llama-server").unwrap_err();
 
         // Rollback restored the old lib from .bak.
         assert_eq!(
@@ -3164,7 +3535,10 @@ main()
         // No .bak leftovers.
         assert!(!bin.join("libbase.so.bak").exists(), ".bak cleaned up");
         assert!(!bin.join("llama-server.bak").exists(), ".bak cleaned up");
-        assert!(err.contains("moving llama-server into place"), "unexpected error: {err}");
+        assert!(
+            err.contains("moving llama-server into place"),
+            "unexpected error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3187,9 +3561,7 @@ main()
                 total_bytes: 10,
                 done_bytes: 10,
                 finished: false,
-                error: Some(
-                    "mid-promotion failure: moving llama-server into place".to_string(),
-                ),
+                error: Some("mid-promotion failure: moving llama-server into place".to_string()),
                 version: None,
                 needs_reinstall: true,
             },
@@ -3200,10 +3572,7 @@ main()
             ..Default::default()
         };
         let err = spawn_sidecar(&cfg, &data_dir, &DEFAULT_MODEL).unwrap_err();
-        assert!(
-            err.contains("needs-reinstall"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("needs-reinstall"), "unexpected error: {err}");
         assert!(
             err.contains("Re-run Local Model acquisition"),
             "unexpected error: {err}"

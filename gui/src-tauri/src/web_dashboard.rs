@@ -396,8 +396,14 @@ async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     h.entry(header::CACHE_CONTROL)
         .or_insert_with(|| HeaderValue::from_static("no-store"));
     resp
@@ -485,7 +491,11 @@ async fn token_gate(State(dash): State<Arc<DashboardState>>, req: Request, next:
         // token stays a hard 401.
         _ if unlock_route => AuthKind::Anonymous,
         _ => {
-            return (StatusCode::UNAUTHORIZED, "missing or invalid dashboard token").into_response();
+            return (
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid dashboard token",
+            )
+                .into_response();
         }
     };
     // The ceremony surface is reachable with either class; DATA routes
@@ -497,7 +507,9 @@ async fn token_gate(State(dash): State<Arc<DashboardState>>, req: Request, next:
     // the stripped ("/auth/…") forms — the route set is disjoint either
     // way and anything else is a data route.
     let is_auth_route = path.starts_with("/api/auth/") || path.starts_with("/auth/");
-    if !is_auth_route && kind == AuthKind::Bootstrap && web_auth::auth_gate_active(dash.st.data_dir())
+    if !is_auth_route
+        && kind == AuthKind::Bootstrap
+        && web_auth::auth_gate_active(dash.st.data_dir())
     {
         return (StatusCode::UNAUTHORIZED, "locked — unlock required").into_response();
     }
@@ -637,11 +649,13 @@ fn browser_post_rejection(headers: &HeaderMap, port: u16, host: &str) -> Option<
         .trim()
         .to_ascii_lowercase();
     if ct != "application/json" {
-        return Some((
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "application/json body required",
-        )
-            .into_response());
+        return Some(
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "application/json body required",
+            )
+                .into_response(),
+        );
     }
     None
 }
@@ -769,7 +783,11 @@ async fn api_operator_handoff(
 // ---------------------------------------------------------------------------
 
 fn auth_error(status: StatusCode, message: &'static str) -> Response {
-    (status, Json(serde_json::json!({ "ok": false, "error": message }))).into_response()
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": message })),
+    )
+        .into_response()
 }
 
 fn auth_ok(extra: serde_json::Value) -> Response {
@@ -798,10 +816,7 @@ struct PasswordIn {
     password: Option<String>,
 }
 
-async fn api_auth_options(
-    State(dash): State<Arc<DashboardState>>,
-    headers: HeaderMap,
-) -> Response {
+async fn api_auth_options(State(dash): State<Arc<DashboardState>>, headers: HeaderMap) -> Response {
     if let Some(rejection) = browser_post_rejection(&headers, dash.port, &dash.host) {
         return rejection;
     }
@@ -833,7 +848,10 @@ async fn api_auth_options(
 /// same-machine client can forge the header, but a same-machine client
 /// can also read the token file, so nothing new is lost.
 fn limiter_source(peer: &SocketAddr, headers: &HeaderMap, configured_host: &str) -> String {
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let via_serve = !configured_host.trim().is_empty()
         && host.eq_ignore_ascii_case(configured_host.trim())
         && peer.ip().is_loopback();
@@ -1014,8 +1032,8 @@ async fn api_auth_lock(
         return rejection;
     }
     let _ = body; // empty JSON object on the wire; nothing to parse
-    // Lock is ABOUT the caller's session: only a session token can revoke
-    // itself. A bootstrap token holds no session → uniform refusal.
+                  // Lock is ABOUT the caller's session: only a session token can revoke
+                  // itself. A bootstrap token holds no session → uniform refusal.
     let provided = provided_token(&headers, uri.query());
     match provided.filter(|t| dash.auth.revoke_session(t)) {
         Some(_) => auth_ok(serde_json::json!({})),
@@ -1050,7 +1068,10 @@ async fn api_auth_register_options(
         return auth_error(StatusCode::BAD_REQUEST, "registration token required");
     };
     if !dash.auth.registration_valid(&parsed.token, now) {
-        return auth_error(StatusCode::BAD_REQUEST, "registration window invalid or expired");
+        return auth_error(
+            StatusCode::BAD_REQUEST,
+            "registration window invalid or expired",
+        );
     }
     let host = headers
         .get(header::HOST)
@@ -1272,7 +1293,11 @@ fn open_tag_has_src(lowercased_open_tag: &[u8]) -> bool {
     let mut from = 0;
     while let Some(rel) = find_bytes(&lowercased_open_tag[from..], b"src=") {
         let at = from + rel;
-        let prev = if at == 0 { b'<' } else { lowercased_open_tag[at - 1] };
+        let prev = if at == 0 {
+            b'<'
+        } else {
+            lowercased_open_tag[at - 1]
+        };
         if prev.is_ascii_whitespace() {
             return true;
         }
@@ -1455,11 +1480,7 @@ impl DashboardState {
     /// only fills a missing one) (WD-F5).
     fn serve_html_or_asset(&self, asset: AssetFile, force_csp: bool, path: &str) -> Response {
         let is_html = asset.mime.contains("text/html");
-        let mut resp = (
-            [(header::CONTENT_TYPE, asset.mime.as_str())],
-            asset.body,
-        )
-            .into_response();
+        let mut resp = ([(header::CONTENT_TYPE, asset.mime.as_str())], asset.body).into_response();
         if is_html || force_csp {
             if let Ok(value) = HeaderValue::from_str(&self.html_csp()) {
                 resp.headers_mut()
@@ -1577,7 +1598,10 @@ pub fn list_webauthn_keys(app: tauri::AppHandle) -> Vec<WebAuthnKeyOut> {
 /// Remove a key WITHOUT the key present — the lost-Yubikey escape hatch.
 /// Any auth-config weakening revokes live dashboard sessions.
 #[tauri::command]
-pub fn remove_webauthn_key(app: tauri::AppHandle, credential_id: String) -> Result<Vec<WebAuthnKeyOut>, String> {
+pub fn remove_webauthn_key(
+    app: tauri::AppHandle,
+    credential_id: String,
+) -> Result<Vec<WebAuthnKeyOut>, String> {
     let st = app.state::<Arc<contributor::AppState>>();
     if !web_auth::remove_credential(st.data_dir(), &credential_id)? {
         return Err("no such security key".to_string());
@@ -1729,7 +1753,10 @@ mod tests {
             Self(listener)
         }
         fn url(&self) -> String {
-            format!("http://127.0.0.1:{}", self.0.local_addr().expect("addr").port())
+            format!(
+                "http://127.0.0.1:{}",
+                self.0.local_addr().expect("addr").port()
+            )
         }
     }
 
@@ -1779,7 +1806,12 @@ mod tests {
 
             // Missing token → 401 on every /api route.
             for path in ["/api/status", "/api/settings-view", "/api/community-stats"] {
-                let r = srv.client.get(format!("{}{path}", srv.base)).send().await.expect("get");
+                let r = srv
+                    .client
+                    .get(format!("{}{path}", srv.base))
+                    .send()
+                    .await
+                    .expect("get");
                 assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path} without token");
             }
             // Wrong token → 401.
@@ -1883,7 +1915,11 @@ mod tests {
                 .send()
                 .await
                 .expect("get");
-            assert_eq!(r.status(), StatusCode::MISDIRECTED_REQUEST, "evil host on SPA");
+            assert_eq!(
+                r.status(),
+                StatusCode::MISDIRECTED_REQUEST,
+                "evil host on SPA"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         });
@@ -1903,8 +1939,7 @@ mod tests {
             let origin = loopback_origin(srv.port);
 
             // No Origin → 403 (browsers always send it on POST).
-            let r = browser_post(&srv, None, "application/json", r#"{"action":"start"}"#)
-                .await;
+            let r = browser_post(&srv, None, "application/json", r#"{"action":"start"}"#).await;
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "missing origin");
 
             // Evil origin → 403.
@@ -1918,18 +1953,15 @@ mod tests {
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "evil origin");
 
             // Non-JSON content type → 415.
-            let r = browser_post(
-                &srv,
-                Some(origin.as_str()),
-                "text/plain",
-                "action=start",
-            )
-            .await;
-            assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "non-JSON body");
+            let r = browser_post(&srv, Some(origin.as_str()), "text/plain", "action=start").await;
+            assert_eq!(
+                r.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "non-JSON body"
+            );
 
             // Bad JSON → 400; unknown action → 400.
-            let r = browser_post(&srv, Some(origin.as_str()), "application/json", "{nope")
-                .await;
+            let r = browser_post(&srv, Some(origin.as_str()), "application/json", "{nope").await;
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "bad JSON");
             let r = browser_post(
                 &srv,
@@ -1967,7 +1999,10 @@ mod tests {
             let srv = spawn_server(st, vec![], "").await;
             let origin = loopback_origin(srv.port);
 
-            let oversized = format!("{{\"action\":\"start\",\"pad\":\"{}\"}}", "x".repeat(80 * 1024));
+            let oversized = format!(
+                "{{\"action\":\"start\",\"pad\":\"{}\"}}",
+                "x".repeat(80 * 1024)
+            );
             let r = browser_post(&srv, Some(origin.as_str()), "application/json", &oversized).await;
             assert_eq!(
                 r.status(),
@@ -1977,7 +2012,11 @@ mod tests {
 
             // Control: a small body passes the cap and hits the handler.
             let r = browser_post(&srv, Some(origin.as_str()), "application/json", r#"{nope"#).await;
-            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "small bodies still parse");
+            assert_eq!(
+                r.status(),
+                StatusCode::BAD_REQUEST,
+                "small bodies still parse"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         });
@@ -2113,9 +2152,11 @@ mod tests {
 
             let direct = serde_json::to_string(&contributor::settings_view(&st)).expect("direct");
             // Parity: the HTTP payload is byte-identical to the command's.
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&body).expect("http json"),
-                       serde_json::from_str::<serde_json::Value>(&direct).expect("direct json"),
-                       "HTTP settings-view must equal the get_settings_view payload");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).expect("http json"),
+                serde_json::from_str::<serde_json::Value>(&direct).expect("direct json"),
+                "HTTP settings-view must equal the get_settings_view payload"
+            );
 
             // Scrub: presence flag is true, key bytes are nowhere.
             let v: serde_json::Value = serde_json::from_str(&body).expect("parse");
@@ -2162,8 +2203,12 @@ mod tests {
                 Some(WEB_DASHBOARD_CSP),
                 "CSP on the HTML shell"
             );
-            assert!(r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-                .expect("ct").starts_with("text/html"));
+            assert!(r
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .expect("ct")
+                .starts_with("text/html"));
 
             // Known asset path → exact bytes, no CSP needed on non-HTML.
             let r = srv
@@ -2247,7 +2292,10 @@ mod tests {
         // LOCK-FIRST: a method configured → the RAW URL is the bookmark
         // (the bootstrap token rotates every start, so the query form was
         // never bookmarkable anyway; the key/password is the gate).
-        assert_eq!(dashboard_url(8420, "", "ab".repeat(32).as_str(), true), "http://127.0.0.1:8420/");
+        assert_eq!(
+            dashboard_url(8420, "", "ab".repeat(32).as_str(), true),
+            "http://127.0.0.1:8420/"
+        );
         assert_eq!(
             dashboard_url(8420, "box.example.test", "cd".repeat(32).as_str(), true),
             "https://box.example.test/"
@@ -2280,11 +2328,17 @@ mod tests {
             WEB_DASHBOARD_CSP.contains("script-src 'self'"),
             "script-src is the anchor the CUA-1 hash injection appends to"
         );
-        assert!(WEB_DASHBOARD_CSP.contains("connect-src 'self'"), "same-origin fetch stays allowed");
+        assert!(
+            WEB_DASHBOARD_CSP.contains("connect-src 'self'"),
+            "same-origin fetch stays allowed"
+        );
         assert!(WEB_DASHBOARD_CSP.contains("default-src 'self'"));
         // WD-F5: framing denied, base hijack denied, form targets pinned,
         // plugin content denied.
-        assert!(WEB_DASHBOARD_CSP.contains("frame-ancestors 'none'"), "clickjacking denied");
+        assert!(
+            WEB_DASHBOARD_CSP.contains("frame-ancestors 'none'"),
+            "clickjacking denied"
+        );
         assert!(WEB_DASHBOARD_CSP.contains("base-uri 'self'"));
         assert!(WEB_DASHBOARD_CSP.contains("form-action 'self'"));
         assert!(WEB_DASHBOARD_CSP.contains("object-src 'none'"));
@@ -2304,7 +2358,10 @@ mod tests {
             ));
             let srv = spawn_server(st, vec![("index.html", "<html>shell</html>")], "").await;
 
-            let header_is = |r: &reqwest::Response, name: &'static str, want: &'static str, what: &'static str| {
+            let header_is = |r: &reqwest::Response,
+                             name: &'static str,
+                             want: &'static str,
+                             what: &'static str| {
                 assert_eq!(
                     r.headers().get(name).and_then(|v| v.to_str().ok()),
                     Some(want),
@@ -2321,16 +2378,46 @@ mod tests {
                 .await
                 .expect("get");
             assert_eq!(r.status(), StatusCode::OK);
-            header_is(&r, "cache-control", "no-store", "API bodies never persist in a cache (WD-F5)");
-            header_is(&r, "x-frame-options", "DENY", "framing denied on API responses (WD-F5)");
-            header_is(&r, "x-content-type-options", "nosniff", "MIME sniffing denied (WD-F5)");
-            header_is(&r, "referrer-policy", "no-referrer", "no Referer echo (WD-F5)");
+            header_is(
+                &r,
+                "cache-control",
+                "no-store",
+                "API bodies never persist in a cache (WD-F5)",
+            );
+            header_is(
+                &r,
+                "x-frame-options",
+                "DENY",
+                "framing denied on API responses (WD-F5)",
+            );
+            header_is(
+                &r,
+                "x-content-type-options",
+                "nosniff",
+                "MIME sniffing denied (WD-F5)",
+            );
+            header_is(
+                &r,
+                "referrer-policy",
+                "no-referrer",
+                "no Referer echo (WD-F5)",
+            );
 
             // The SPA shell carries the same set (plus its CSP).
             let r = srv.client.get(srv.base.clone()).send().await.expect("get");
             assert_eq!(r.status(), StatusCode::OK);
-            header_is(&r, "cache-control", "no-store", "HTML shell is no-store too");
-            header_is(&r, "x-frame-options", "DENY", "framing denied on the shell (WD-F5)");
+            header_is(
+                &r,
+                "cache-control",
+                "no-store",
+                "HTML shell is no-store too",
+            );
+            header_is(
+                &r,
+                "x-frame-options",
+                "DENY",
+                "framing denied on the shell (WD-F5)",
+            );
             assert_eq!(
                 r.headers()
                     .get(header::CONTENT_SECURITY_POLICY)
@@ -2349,7 +2436,12 @@ mod tests {
                 .await
                 .expect("get");
             assert_eq!(r.status(), StatusCode::MISDIRECTED_REQUEST);
-            header_is(&r, "x-frame-options", "DENY", "421 refusals carry the headers too (WD-F5)");
+            header_is(
+                &r,
+                "x-frame-options",
+                "DENY",
+                "421 refusals carry the headers too (WD-F5)",
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         });
@@ -2385,16 +2477,40 @@ mod tests {
         assert!(!origin_allowed("http://localhost:9999", 8420, ""));
 
         // Configured host passes over both schemes, port or not.
-        assert!(origin_allowed("https://box.example.test", 8420, "box.example.test"));
-        assert!(origin_allowed("http://box.example.test", 8420, "box.example.test"));
-        assert!(origin_allowed("https://box.example.test:8443", 8420, "box.example.test"));
+        assert!(origin_allowed(
+            "https://box.example.test",
+            8420,
+            "box.example.test"
+        ));
+        assert!(origin_allowed(
+            "http://box.example.test",
+            8420,
+            "box.example.test"
+        ));
+        assert!(origin_allowed(
+            "https://box.example.test:8443",
+            8420,
+            "box.example.test"
+        ));
 
         // A foreign hostname never passes, port or not.
-        assert!(!origin_allowed("https://evil.example.test:8443", 8420, "box.example.test"));
-        assert!(!origin_allowed("https://box.example.test.evil.test", 8420, "box.example.test"));
+        assert!(!origin_allowed(
+            "https://evil.example.test:8443",
+            8420,
+            "box.example.test"
+        ));
+        assert!(!origin_allowed(
+            "https://box.example.test.evil.test",
+            8420,
+            "box.example.test"
+        ));
 
         // Malformed origins fail closed.
-        assert!(!origin_allowed("ftp://box.example.test", 8420, "box.example.test"));
+        assert!(!origin_allowed(
+            "ftp://box.example.test",
+            8420,
+            "box.example.test"
+        ));
         assert!(!origin_allowed("garbage", 8420, "box.example.test"));
         assert!(!origin_allowed("", 8420, "box.example.test"));
     }
@@ -2408,12 +2524,24 @@ mod tests {
 
         // The configured host matches bare (443 serve) and with a port.
         assert!(host_allowed("box.example.test", 8420, "box.example.test"));
-        assert!(host_allowed("box.example.test:8443", 8420, "box.example.test"));
-        assert!(host_allowed("BOX.example.test:8443", 8420, "box.example.test"));
+        assert!(host_allowed(
+            "box.example.test:8443",
+            8420,
+            "box.example.test"
+        ));
+        assert!(host_allowed(
+            "BOX.example.test:8443",
+            8420,
+            "box.example.test"
+        ));
 
         // Foreign hosts and trailing-garbage ports fail.
         assert!(!host_allowed("evil.example.test", 8420, "box.example.test"));
-        assert!(!host_allowed("box.example.test:notaport", 8420, "box.example.test"));
+        assert!(!host_allowed(
+            "box.example.test:notaport",
+            8420,
+            "box.example.test"
+        ));
         assert!(!host_allowed("", 8420, "box.example.test"));
     }
 
@@ -2479,12 +2607,11 @@ mod tests {
             // hash assertion below still covers precisely what the browser
             // executes.
             let served = r.text().await.expect("body");
-            let marked_shell = shell.replacen(
-                "<head>",
-                &format!("<head>{SHELL_MARKER}"),
-                1,
+            let marked_shell = shell.replacen("<head>", &format!("<head>{SHELL_MARKER}"), 1);
+            assert_eq!(
+                served, marked_shell,
+                "shell served with exactly the marker injected"
             );
-            assert_eq!(served, marked_shell, "shell served with exactly the marker injected");
             let expected = format!("'sha256-{}'", sha256_b64(FIXTURE_BOOTSTRAP.as_bytes()));
             assert!(
                 csp.contains(&expected),
@@ -2504,7 +2631,10 @@ mod tests {
                 "form-action 'self'",
                 "object-src 'none'",
             ] {
-                assert!(csp.contains(directive), "directive kept: {directive} in {csp}");
+                assert!(
+                    csp.contains(directive),
+                    "directive kept: {directive} in {csp}"
+                );
             }
 
             // The unknown-route SPA fallback serves the same shell with the
@@ -2530,7 +2660,10 @@ mod tests {
             // Non-HTML routes keep today's behavior: NO CSP header at all,
             // exact bytes.
             for (path, want_body) in [
-                ("/_app/immutable/entry/start.probe.js", "export const x = 1;"),
+                (
+                    "/_app/immutable/entry/start.probe.js",
+                    "export const x = 1;",
+                ),
                 ("/_app/immutable/assets/app.probe.css", "body{margin:0}"),
             ] {
                 let r = srv
@@ -2955,8 +3088,8 @@ mod tests {
             // Unlock: real ES256 assertion against the stored COSE key.
             let challenge = mint_challenge_via_route(&srv).await;
             let origin = localhost_origin(srv.port);
-            let resp = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1)
-                .await;
+            let resp =
+                attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1).await;
             assert_eq!(resp.status(), StatusCode::OK, "unlock accepted");
             let out: serde_json::Value = resp.json().await.expect("unlock json");
             assert_eq!(out["ok"], true);
@@ -3001,17 +3134,24 @@ mod tests {
 
             // Wrong KEY: same challenge, signed by a different keypair.
             let challenge = mint_challenge_via_route(&srv).await;
-            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 2).await;
+            let r =
+                attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 2).await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong key fails");
 
             // Wrong CHALLENGE: well-formed but never minted.
             let challenge = web_auth::b64url_encode(&[0u8; 32]);
-            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1).await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "unknown challenge fails");
+            let r =
+                attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1).await;
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "unknown challenge fails"
+            );
 
             // Wrong rpId: authenticator hashed "evil.test", key registered for localhost.
             let challenge = mint_challenge_via_route(&srv).await;
-            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "evil.test", 1).await;
+            let r =
+                attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "evil.test", 1).await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "rpId mismatch fails");
 
             // Wrong ORIGIN inside clientDataJSON (the Origin HEADER is a
@@ -3029,7 +3169,11 @@ mod tests {
                 1,
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "origin mismatch fails");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "origin mismatch fails"
+            );
             // A forged ORIGIN HEADER itself dies even earlier, at the
             // browser gate (403), before any ceremony parsing.
             let challenge = mint_challenge_via_route(&srv).await;
@@ -3043,7 +3187,11 @@ mod tests {
                 1,
             )
             .await;
-            assert_eq!(r.status(), StatusCode::FORBIDDEN, "forged origin header 403");
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "forged origin header 403"
+            );
 
             // Unknown credential id.
             let challenge = mint_challenge_via_route(&srv).await;
@@ -3057,7 +3205,11 @@ mod tests {
                 1,
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "unknown credential fails");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "unknown credential fails"
+            );
             // …with the SAME uniform error body (no enumeration oracle).
             let body = r.json::<serde_json::Value>().await.expect("body");
             assert_eq!(body["error"], "invalid credentials");
@@ -3082,12 +3234,12 @@ mod tests {
             // First verify wins…
             let challenge = mint_challenge_via_route(&srv).await;
             let origin = localhost_origin(srv.port);
-            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1)
-                .await;
+            let r =
+                attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1).await;
             assert_eq!(r.status(), StatusCode::OK, "first verify passes");
             // …the replayed challenge is dead even for a perfect signature.
-            let r = attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1)
-                .await;
+            let r =
+                attempt_unlock(&srv, &cred_id, &challenge, &origin, &origin, "localhost", 1).await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "replay refused");
 
             let _ = std::fs::remove_dir_all(&dir);
@@ -3117,8 +3269,15 @@ mod tests {
             // Gate BEFORE verify: a correct password within the growing
             // delay window is STILL refused (429), with a Retry-After.
             let r = post_password(&srv, "test-dashboard-pw").await;
-            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "gated before verify");
-            assert!(r.headers().get(header::RETRY_AFTER).is_some(), "Retry-After present");
+            assert_eq!(
+                r.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "gated before verify"
+            );
+            assert!(
+                r.headers().get(header::RETRY_AFTER).is_some(),
+                "Retry-After present"
+            );
 
             // A second wrong guess is gated too (no fresh Argon2 work).
             let r = post_password(&srv, "wrong-again").await;
@@ -3214,28 +3373,80 @@ mod tests {
             let loop_origin = format!("http://127.0.0.1:{}", srv.port);
 
             // alice fails once → HER bucket records a 1 s gate.
-            let r = post_as(Some("alice@example.com".to_string()), serve_host.clone(), serve_origin.clone(), "wrong-guess".to_string()).await;
+            let r = post_as(
+                Some("alice@example.com".to_string()),
+                serve_host.clone(),
+                serve_origin.clone(),
+                "wrong-guess".to_string(),
+            )
+            .await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "alice wrong password");
             // alice's correct attempt sits inside her own gate…
-            let r = post_as(Some("alice@example.com".to_string()), serve_host.clone(), serve_origin.clone(), "test-dashboard-pw".to_string()).await;
-            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "alice gated by her own failure");
+            let r = post_as(
+                Some("alice@example.com".to_string()),
+                serve_host.clone(),
+                serve_origin.clone(),
+                "test-dashboard-pw".to_string(),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "alice gated by her own failure"
+            );
             // …while bob is a DIFFERENT bucket: alice's failures never
             // locked him out (pre-WD-F4, one shared 127.0.0.1 bucket meant
             // any tailnet client could lock the operator out entirely).
-            let r = post_as(Some("bob@example.com".to_string()), serve_host.clone(), serve_origin.clone(), "test-dashboard-pw".to_string()).await;
-            assert_eq!(r.status(), StatusCode::OK, "bob unlocks despite alice's failures");
+            let r = post_as(
+                Some("bob@example.com".to_string()),
+                serve_host.clone(),
+                serve_origin.clone(),
+                "test-dashboard-pw".to_string(),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "bob unlocks despite alice's failures"
+            );
             // A serve client with NO identity header lands in its own
             // "ts:anon" bucket and still unlocks.
-            let r = post_as(None, serve_host.clone(), serve_origin.clone(), "test-dashboard-pw".to_string()).await;
-            assert_eq!(r.status(), StatusCode::OK, "header-less serve client has its own bucket");
+            let r = post_as(
+                None,
+                serve_host.clone(),
+                serve_origin.clone(),
+                "test-dashboard-pw".to_string(),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "header-less serve client has its own bucket"
+            );
 
             // OFF-serve (loopback Host) the header is ignored: carol's
             // failure lands on the shared 127.0.0.1 bucket…
-            let r = post_as(Some("carol@example.com".to_string()), loop_host.clone(), loop_origin.clone(), "wrong-guess".to_string()).await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "loopback client wrong password");
+            let r = post_as(
+                Some("carol@example.com".to_string()),
+                loop_host.clone(),
+                loop_origin.clone(),
+                "wrong-guess".to_string(),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "loopback client wrong password"
+            );
             // …and dave's forged identity does NOT give him a fresh
             // bucket — the socket address still gates him.
-            let r = post_as(Some("dave@example.com".to_string()), loop_host.clone(), loop_origin.clone(), "test-dashboard-pw".to_string()).await;
+            let r = post_as(
+                Some("dave@example.com".to_string()),
+                loop_host.clone(),
+                loop_origin.clone(),
+                "test-dashboard-pw".to_string(),
+            )
+            .await;
             assert_eq!(
                 r.status(),
                 StatusCode::TOO_MANY_REQUESTS,
@@ -3276,12 +3487,20 @@ mod tests {
 
             // Neither method enabled → WD-1 back-compat, verbatim.
             let r = get_status_as(&srv, Some(&srv.token), None).await;
-            assert_eq!(r.status(), StatusCode::OK, "bootstrap back-compat (no methods)");
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "bootstrap back-compat (no methods)"
+            );
 
             // Password lands → bootstrap loses data routes…
             web_auth::set_password(&dir, Some("test-dashboard-pw")).expect("set pw");
             let r = get_status_as(&srv, Some(&srv.token), None).await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "bootstrap locked (method on)");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "bootstrap locked (method on)"
+            );
             // …keeps the ceremony surface…
             let host = format!("127.0.0.1:{}", srv.port);
             let r = post_json(
@@ -3293,14 +3512,21 @@ mod tests {
                 "{}".to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::OK, "ceremony reachable while locked");
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "ceremony reachable while locked"
+            );
             let v: serde_json::Value = r.json().await.expect("json");
             assert_eq!(v["password_enabled"], true);
             assert_eq!(v["webauthn_enabled"], false);
             assert!(v["challenge"].is_null(), "no challenge minted for keys-off");
             // …and registration requires an unlocked context, not just the
             // bootstrap token.
-            let (tok, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let (tok, _) = srv
+                .auth
+                .open_registration_window(web_auth::now_ms())
+                .expect("window");
             let r = post_json(
                 &srv,
                 "/api/auth/register/options",
@@ -3310,7 +3536,11 @@ mod tests {
                 serde_json::json!({ "token": tok }).to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "locked bootstrap cannot register");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "locked bootstrap cannot register"
+            );
 
             // A session (minted on the store — the unlock ceremonies prove
             // the mint path above) grants everything.
@@ -3362,15 +3592,25 @@ mod tests {
             assert_eq!(r.status(), StatusCode::OK, "raw shell serves");
             let body = r.text().await.expect("body");
             let marker_at = format!("<head>{}", SHELL_MARKER);
-            assert!(body.contains(&marker_at), "marker injected after <head>: {body}");
+            assert!(
+                body.contains(&marker_at),
+                "marker injected after <head>: {body}"
+            );
             assert!(body.contains("app shell"), "shell intact");
             assert!(body.contains("__kit"), "inline script intact");
             // No data leaks in the shell: it is static markup only — none
             // of the JSON payloads' field names may ride along.
-            for leaked in ["dry_run", "chunks_verified", "password_enabled", "coordinator_ok", "token"] {
+            for leaked in [
+                "dry_run",
+                "chunks_verified",
+                "password_enabled",
+                "coordinator_ok",
+                "token",
+            ] {
                 assert!(!body.contains(leaked), "no {leaked} in the public shell");
             }
-            let want_csp = html_csp_with_inline_hashes(shell.as_bytes()).expect("inline script CSP");
+            let want_csp =
+                html_csp_with_inline_hashes(shell.as_bytes()).expect("inline script CSP");
 
             // 2. Tokenless DATA routes stay locked (with a method on).
             let r = get_status_as(&srv, None, None).await;
@@ -3381,23 +3621,42 @@ mod tests {
                 .send()
                 .await
                 .expect("get");
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "raw settings-view 401");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "raw settings-view 401"
+            );
             let r = srv
                 .client
                 .get(format!("{}/api/community-stats", srv.base))
                 .send()
                 .await
                 .expect("get");
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "raw community-stats 401");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "raw community-stats 401"
+            );
 
             // 3. Tokenless options → the lock screen's flags (no key mint
             //    here? BOTH methods on → a challenge IS minted).
-            let r = post_json(&srv, "/api/auth/options", &host, &origin, None, "{}".to_string()).await;
+            let r = post_json(
+                &srv,
+                "/api/auth/options",
+                &host,
+                &origin,
+                None,
+                "{}".to_string(),
+            )
+            .await;
             assert_eq!(r.status(), StatusCode::OK, "tokenless options reachable");
             let v: serde_json::Value = r.json().await.expect("options json");
             assert_eq!(v["password_enabled"], true);
             assert_eq!(v["webauthn_enabled"], true);
-            assert!(!v["challenge"].is_null(), "challenge minted for the key ceremony");
+            assert!(
+                !v["challenge"].is_null(),
+                "challenge minted for the key ceremony"
+            );
 
             // 4. A stale/rotated bootstrap bearer is anonymous here, not an
             //    error — yesterday's bookmark (token rotated at restart)
@@ -3412,7 +3671,11 @@ mod tests {
                 "{}".to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::OK, "stale bearer ≡ anonymous on ceremony");
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "stale bearer ≡ anonymous on ceremony"
+            );
 
             // 5. Tokenless WebAuthn round-trip against the fixture key:
             //    wrong key → uniform generic 401 …
@@ -3426,7 +3689,11 @@ mod tests {
                 unlock_body(&cred_id, &challenge, &origin, "localhost", 2),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong key fails tokenless");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "wrong key fails tokenless"
+            );
             let body: serde_json::Value = r.json().await.expect("body");
             assert_eq!(body["error"], "invalid credentials", "generic, no oracle");
             //    …right key → 200 + a session that reads everything.
@@ -3445,7 +3712,11 @@ mod tests {
             assert_eq!(out["ok"], true);
             let session = out["token"].as_str().expect("session token").to_string();
             let r = get_status_as(&srv, None, Some(&session)).await;
-            assert_eq!(r.status(), StatusCode::OK, "ceremony-minted session reads status");
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "ceremony-minted session reads status"
+            );
 
             // 6. Tokenless password unlock: wrong → generic 401 …
             let r = post_json(
@@ -3457,7 +3728,11 @@ mod tests {
                 serde_json::json!({ "password": "wrong-guess" }).to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "wrong password tokenless");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "wrong password tokenless"
+            );
             let body: serde_json::Value = r.json().await.expect("body");
             assert_eq!(body["error"], "invalid credentials");
             assert!(!body["error"].as_str().unwrap().contains("wrong-guess"));
@@ -3472,7 +3747,11 @@ mod tests {
                 serde_json::json!({ "password": "test-dashboard-pw" }).to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::OK, "right password unlocks tokenless");
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "right password unlocks tokenless"
+            );
             let body: serde_json::Value = r.json().await.expect("body");
             assert!(body["token"].as_str().is_some(), "session minted");
             let r = get_status_as(&srv, None, Some(body["token"].as_str().unwrap())).await;
@@ -3481,7 +3760,10 @@ mod tests {
             // 7. Anonymous still cannot register or lock (not unlock
             //    ceremony routes; registration additionally demands an
             //    unlocked context, and the password is already set).
-            let (tok, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let (tok, _) = srv
+                .auth
+                .open_registration_window(web_auth::now_ms())
+                .expect("window");
             let r = post_json(
                 &srv,
                 "/api/auth/register/options",
@@ -3491,9 +3773,25 @@ mod tests {
                 serde_json::json!({ "token": tok }).to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "anonymous cannot register");
-            let r = post_json(&srv, "/api/auth/lock", &host, &origin, None, "{}".to_string()).await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "anonymous cannot lock");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "anonymous cannot register"
+            );
+            let r = post_json(
+                &srv,
+                "/api/auth/lock",
+                &host,
+                &origin,
+                None,
+                "{}".to_string(),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "anonymous cannot lock"
+            );
             // A live session still can (the unchanged lock route).
             let (session2, _) = srv.auth.mint_session(web_auth::now_ms()).expect("session");
             let r = post_json(
@@ -3542,7 +3840,15 @@ mod tests {
                 dash_settings("http://127.0.0.1:1"),
                 None,
             ));
-            let srv = spawn_server(st, vec![("index.html", "<html><head></head><body>app shell</body></html>")], "").await;
+            let srv = spawn_server(
+                st,
+                vec![(
+                    "index.html",
+                    "<html><head></head><body>app shell</body></html>",
+                )],
+                "",
+            )
+            .await;
             let host = format!("localhost:{}", srv.port);
             let origin = localhost_origin(srv.port);
 
@@ -3554,8 +3860,20 @@ mod tests {
 
             // …the tokenless options probe answers honestly (methodless
             // shape, no challenge)…
-            let r = post_json(&srv, "/api/auth/options", &host, &origin, None, "{}".to_string()).await;
-            assert_eq!(r.status(), StatusCode::OK, "tokenless options reachable pre-method");
+            let r = post_json(
+                &srv,
+                "/api/auth/options",
+                &host,
+                &origin,
+                None,
+                "{}".to_string(),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "tokenless options reachable pre-method"
+            );
             let v: serde_json::Value = r.json().await.expect("options json");
             assert_eq!(v["password_enabled"], false);
             assert_eq!(v["webauthn_enabled"], false);
@@ -3564,7 +3882,11 @@ mod tests {
             // …and NOTHING else opens: status locked, both unlock routes
             // refuse (nothing configured to unlock with — uniform 401).
             let r = get_status_as(&srv, None, None).await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "no-method raw status stays locked");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "no-method raw status stays locked"
+            );
             let r = post_json(
                 &srv,
                 "/api/auth/password",
@@ -3574,7 +3896,11 @@ mod tests {
                 serde_json::json!({ "password": "whatever-pw" }).to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "password route refuses nothing-to-verify");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "password route refuses nothing-to-verify"
+            );
             let r = post_json(
                 &srv,
                 "/api/auth/webauthn/verify",
@@ -3585,12 +3911,20 @@ mod tests {
                     .to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "verify refuses with no credentials");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "verify refuses with no credentials"
+            );
 
             // The first-run ?t= flow is intact: a VALID bootstrap still
             // reads data routes while no method exists (WD-1 back-compat).
             let r = get_status_as(&srv, Some(&srv.token), None).await;
-            assert_eq!(r.status(), StatusCode::OK, "first-run ?t= retains full access");
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "first-run ?t= retains full access"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         });
@@ -3631,12 +3965,19 @@ mod tests {
                 serde_json::json!({ "token": junk, "id": "", "response": {} }).to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "junk token at complete");
+            assert_eq!(
+                r.status(),
+                StatusCode::BAD_REQUEST,
+                "junk token at complete"
+            );
 
             // Raw-IP Host: registration refuses with the localhost pointer
             // (browsers reject IP rpIds — minting unusable options would be
             // a confusing failure).
-            let (token, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let (token, _) = srv
+                .auth
+                .open_registration_window(web_auth::now_ms())
+                .expect("window");
             let ip_host = format!("127.0.0.1:{}", srv.port);
             let r = post_json(
                 &srv,
@@ -3669,13 +4010,20 @@ mod tests {
                 serde_json::json!({ "token": web_auth::b64url_encode(&[1u8; 32]) }).to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "locked bootstrap cannot re-register");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "locked bootstrap cannot re-register"
+            );
             let (session, _) = srv.auth.mint_session(web_auth::now_ms()).expect("session");
 
             // Re-complete with a FRESH window and the UNLOCKED session, same
             // credential id → conflict (already registered), not a silent
             // overwrite.
-            let (token2, _) = srv.auth.open_registration_window(web_auth::now_ms()).expect("window");
+            let (token2, _) = srv
+                .auth
+                .open_registration_window(web_auth::now_ms())
+                .expect("window");
             let resp = post_json(
                 &srv,
                 "/api/auth/register/options",
@@ -3688,11 +4036,15 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "fresh window still valid");
             let opts: serde_json::Value = resp.json().await.expect("json");
             // excludeCredentials carries the existing id.
-            assert_eq!(opts["excludeCredentials"][0]["id"], cred_id, "existing key excluded");
+            assert_eq!(
+                opts["excludeCredentials"][0]["id"], cred_id,
+                "existing key excluded"
+            );
             let challenge = opts["challenge"].as_str().expect("challenge").to_string();
             let key = sk(1);
             let cdata = client_data("webauthn.create", &challenge, &origin);
-            let attestation = attestation_object(&reg_auth_data("localhost", CRED_ID, &cose_for(&key)));
+            let attestation =
+                attestation_object(&reg_auth_data("localhost", CRED_ID, &cose_for(&key)));
             let body = serde_json::json!({
                 "token": token2,
                 "label": "dupe",
@@ -3712,7 +4064,11 @@ mod tests {
                 body.to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::CONFLICT, "duplicate credential refused");
+            assert_eq!(
+                r.status(),
+                StatusCode::CONFLICT,
+                "duplicate credential refused"
+            );
 
             // The window was NOT burned by the failed duplicate — retrying
             // with a DIFFERENT credential id succeeds (transient failure
@@ -3720,7 +4076,8 @@ mod tests {
             let other_id: &[u8] = &[0x3Cu8; 24];
             let challenge = mint_options_challenge(&srv, &host, &origin, &session, &token2).await;
             let cdata = client_data("webauthn.create", &challenge, &origin);
-            let attestation = attestation_object(&reg_auth_data("localhost", other_id, &cose_for(&key)));
+            let attestation =
+                attestation_object(&reg_auth_data("localhost", other_id, &cose_for(&key)));
             let body = serde_json::json!({
                 "token": token2,
                 "label": "two",
@@ -3819,7 +4176,11 @@ mod tests {
                 "{}".to_string(),
             )
             .await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "bootstrap has no session to lock");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "bootstrap has no session to lock"
+            );
 
             // Lock with the session itself → revoked; next read 401s.
             let r = srv
@@ -3890,13 +4251,19 @@ mod tests {
             assert_eq!(r.status(), StatusCode::OK);
             let body = r.text().await.expect("body");
             let v: serde_json::Value = serde_json::from_str(&body).expect("parse");
-            assert_eq!(v["web_dashboard_password_set"], true, "presence flag carried");
+            assert_eq!(
+                v["web_dashboard_password_set"], true,
+                "presence flag carried"
+            );
             let creds = v["webauthn_credentials"].as_array().expect("array");
             assert_eq!(creds.len(), 1);
             assert_eq!(creds[0]["label"], "Yubikey A", "label visible");
             assert_eq!(creds[0]["created_at"], 1_700_000_000);
             assert!(creds[0].get("credential_id").is_none(), "id never in view");
-            assert!(creds[0].get("pubkey_cose").is_none(), "pubkey never in view");
+            assert!(
+                creds[0].get("pubkey_cose").is_none(),
+                "pubkey never in view"
+            );
             // Scrub: neither the credential id, the COSE bytes, nor any
             // password material appear anywhere in the payload.
             assert!(!body.contains(&web_auth::b64url_encode(CRED_ID)));
@@ -4185,8 +4552,8 @@ mod tests {
             let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
             let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), Some(&session)).await;
             assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "console down → 502");
-            let v: serde_json::Value = serde_json::from_str(&r.text().await.expect("body"))
-                .expect("json");
+            let v: serde_json::Value =
+                serde_json::from_str(&r.text().await.expect("body")).expect("json");
             assert_eq!(v["ok"], false);
             assert_eq!(
                 v["error"], "operator app did not accept the handoff",
@@ -4202,10 +4569,18 @@ mod tests {
         tauri::async_runtime::block_on(async move {
             // No token → the middleware 401s before the route exists.
             let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), None).await;
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "no session, no handoff");
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "no session, no handoff"
+            );
             // Garbage token → same wall.
-            let r = handoff_post(&srv, Some(&loopback_origin(srv.port)), Some(&"ff".repeat(32)))
-                .await;
+            let r = handoff_post(
+                &srv,
+                Some(&loopback_origin(srv.port)),
+                Some(&"ff".repeat(32)),
+            )
+            .await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "invalid token");
 
             // Foreign Origin with a VALID session → 403 at the browser gate.
@@ -4278,4 +4653,3 @@ mod tests {
         });
     }
 }
-

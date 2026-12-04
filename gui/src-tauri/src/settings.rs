@@ -27,7 +27,8 @@ pub const DEFAULT_COORDINATOR: &str = "https://caw.landhunter.app";
 /// empty-Settings path. Resolution order lives in
 /// `GuiSettings::resolved_public_key`: stored Settings value →
 /// LH_PUBLIC_KEY_HEX env → this const.
-pub const PUBLIC_KEY_HEX_DEFAULT: &str = "387234c3c5f7c59526eb68fb7ccb74a11894bd00def0294c4d14c3584f93596d";
+pub const PUBLIC_KEY_HEX_DEFAULT: &str =
+    "387234c3c5f7c59526eb68fb7ccb74a11894bd00def0294c4d14c3584f93596d";
 
 /// Validation failure tied to a settings field. Serialized into the webview
 /// rejection so the dialog can render the message under the exact control
@@ -235,8 +236,6 @@ impl ResourceCap {
         }
     }
 }
-
-
 
 /// The persisted Local Model settings. The API key is deliberately NOT a
 /// field: it lives in its own 0600 `llm_api_key.json` (same protection
@@ -629,7 +628,10 @@ impl GuiSettings {
                     ));
                 }
                 if url::Url::parse(e).is_err() {
-                    return Err(FieldError::new("local_model", "endpoint is not a valid URL"));
+                    return Err(FieldError::new(
+                        "local_model",
+                        "endpoint is not a valid URL",
+                    ));
                 }
             }
         }
@@ -685,9 +687,9 @@ fn validate_llama_server_bin(path: &str) -> Result<(), FieldError> {
             Err(e) => return Err(err(&format!("cannot stat '{prefix:?}': {e}"))),
         };
         if meta.file_type().is_symlink() {
-            return Err(err(
-                &format!("path component '{prefix:?}' is a symlink and symlinks are not allowed"),
-            ));
+            return Err(err(&format!(
+                "path component '{prefix:?}' is a symlink and symlinks are not allowed"
+            )));
         }
         final_meta = Some(meta);
     }
@@ -743,7 +745,6 @@ pub fn load_or_create(dir: &Path) -> Result<GuiSettings, String> {
     Ok(s)
 }
 
-
 pub fn write(dir: &Path, s: &GuiSettings) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("could not create app data dir: {e}"))?;
     let path = settings_path(dir);
@@ -795,7 +796,8 @@ pub fn write_llm_key(dir: &Path, key: Option<&str>) -> Result<(), String> {
         Some(k) => {
             fs::create_dir_all(dir).map_err(|e| format!("could not create app data dir: {e}"))?;
             let json = serde_json::json!({ "api_key": k }).to_string();
-            fs::write(&path, json).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            fs::write(&path, json)
+                .map_err(|e| format!("could not write {}: {e}", path.display()))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -805,7 +807,6 @@ pub fn write_llm_key(dir: &Path, key: Option<&str>) -> Result<(), String> {
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Cross-session runtime total (runtime.json)
@@ -853,7 +854,13 @@ mod tests {
         let dir = std::env::temp_dir().join("lhc-gui-runtime-test");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(load_runtime(&dir).total_runtime_secs, 0);
-        write_runtime(&dir, &RuntimeState { total_runtime_secs: 123 }).expect("write");
+        write_runtime(
+            &dir,
+            &RuntimeState {
+                total_runtime_secs: 123,
+            },
+        )
+        .expect("write");
         assert_eq!(load_runtime(&dir).total_runtime_secs, 123);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -908,7 +915,12 @@ mod tests {
         // The run-loop-facing mapping survives the roundtrip too.
         assert_eq!(
             loaded.capabilities.enabled_list(),
-            vec![ChunkType::Ingest, ChunkType::StateWalk, ChunkType::Search, ChunkType::Classify]
+            vec![
+                ChunkType::Ingest,
+                ChunkType::StateWalk,
+                ChunkType::Search,
+                ChunkType::Classify
+            ]
         );
         assert_eq!(loaded.concurrency, 5);
         assert_eq!(loaded.local_model.mode, LlmMode::Custom);
@@ -968,8 +980,15 @@ mod tests {
             5,
             "legacy files keep offering all chunk types (no classify)"
         );
-        assert!(!s.capabilities.classify, "legacy files never opt into classify");
-        assert_eq!(s.local_model.mode, LlmMode::None, "legacy files never enable a model");
+        assert!(
+            !s.capabilities.classify,
+            "legacy files never opt into classify"
+        );
+        assert_eq!(
+            s.local_model.mode,
+            LlmMode::None,
+            "legacy files never enable a model"
+        );
         assert_eq!(s.local_model.ctx_tokens, default_ctx_tokens());
         assert!(!s.schedule.enabled, "legacy files stay 'always active'");
         // WD-1: legacy files (and fresh installs) get the dashboard OFF on
@@ -995,7 +1014,10 @@ mod tests {
         )
         .expect("seed");
         let s = load_or_create(&dir).expect("load");
-        assert!(!s.capabilities.classify, "normalize_local_model forces classify off");
+        assert!(
+            !s.capabilities.classify,
+            "normalize_local_model forces classify off"
+        );
         assert_eq!(s.capabilities.enabled_list().len(), 5);
         assert!(s.validate().is_ok());
         let _ = fs::remove_dir_all(&dir);
@@ -1023,12 +1045,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(read_llm_key(&dir), None, "absent file → None");
         write_llm_key(&dir, Some("  sk-super-secret  ")).expect("write key");
-        assert_eq!(read_llm_key(&dir).as_deref(), Some("sk-super-secret"), "trimmed on store");
+        assert_eq!(
+            read_llm_key(&dir).as_deref(),
+            Some("sk-super-secret"),
+            "trimmed on store"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(llm_key_path(&dir)).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "llm key file carries credentials-class permissions");
+            let mode = fs::metadata(llm_key_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "llm key file carries credentials-class permissions"
+            );
         }
         // The key must never sneak into settings.json.
         let s = GuiSettings::defaults_from_env();
@@ -1112,21 +1145,39 @@ mod tests {
             active_until: "17:00".to_string(),
         };
         assert!(!in_window_minutes(539, &day), "08:59 outside");
-        assert!(in_window_minutes(540, &day), "09:00 is the first active minute");
+        assert!(
+            in_window_minutes(540, &day),
+            "09:00 is the first active minute"
+        );
         assert!(in_window_minutes(1019, &day), "16:59 inside");
-        assert!(!in_window_minutes(1020, &day), "17:00 is the first inactive minute");
+        assert!(
+            !in_window_minutes(1020, &day),
+            "17:00 is the first inactive minute"
+        );
 
         let wrap = ScheduleCfg {
             enabled: true,
             active_from: "22:00".to_string(),
             active_until: "06:00".to_string(),
         };
-        assert!(in_window_minutes(1439, &wrap), "23:59 inside a wrap-around window");
-        assert!(in_window_minutes(180, &wrap), "03:00 inside a wrap-around window");
-        assert!(!in_window_minutes(720, &wrap), "12:00 outside a wrap-around window");
+        assert!(
+            in_window_minutes(1439, &wrap),
+            "23:59 inside a wrap-around window"
+        );
+        assert!(
+            in_window_minutes(180, &wrap),
+            "03:00 inside a wrap-around window"
+        );
+        assert!(
+            !in_window_minutes(720, &wrap),
+            "12:00 outside a wrap-around window"
+        );
 
         let off = ScheduleCfg::default();
-        assert!(in_window_minutes(3, &off), "disabled schedule = always active");
+        assert!(
+            in_window_minutes(3, &off),
+            "disabled schedule = always active"
+        );
         // Corrupt stored values degrade to always-active rather than trapping
         // the loop outside its own window.
         let corrupt = ScheduleCfg {
@@ -1222,7 +1273,10 @@ mod tests {
             ctx_tokens: 8192,
         };
         auto_loopback.capabilities.classify = true;
-        assert!(auto_loopback.validate().is_ok(), "loopback endpoint override allowed");
+        assert!(
+            auto_loopback.validate().is_ok(),
+            "loopback endpoint override allowed"
+        );
 
         // Context size out of bounds is refused.
         let mut bad_ctx = base.clone();
@@ -1257,7 +1311,10 @@ mod tests {
         )
         .unwrap();
         let loaded = load_or_create(&dir).expect("load");
-        assert_eq!(loaded.local_model.model_id, crate::sidecar::DEFAULT_MODEL.id);
+        assert_eq!(
+            loaded.local_model.model_id,
+            crate::sidecar::DEFAULT_MODEL.id
+        );
         assert!(loaded.capabilities.classify);
 
         // The opt-in 9B choice survives normalize + write + reload.
@@ -1267,7 +1324,10 @@ mod tests {
         assert_eq!(chosen.local_model.model_id, crate::sidecar::LARGE_MODEL.id);
         write(&dir, &chosen).expect("write");
         let reloaded = load_or_create(&dir).expect("reload");
-        assert_eq!(reloaded.local_model.model_id, crate::sidecar::LARGE_MODEL.id);
+        assert_eq!(
+            reloaded.local_model.model_id,
+            crate::sidecar::LARGE_MODEL.id
+        );
 
         // A legacy settings.json without the field at all gets the pinned
         // default (serde default → canonicalize), never an empty steer.
@@ -1313,7 +1373,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert!(validate_llama_server_bin(good.to_str().unwrap()).is_ok(), "valid override accepted");
+        assert!(
+            validate_llama_server_bin(good.to_str().unwrap()).is_ok(),
+            "valid override accepted"
+        );
 
         // Relative path rejected.
         let err = validate_llama_server_bin("bin/llama-server").unwrap_err();
@@ -1366,8 +1429,12 @@ mod tests {
             fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
             let link_dir = dir.join("linked-dir");
             std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
-            let err = validate_llama_server_bin(link_dir.join("llama-server").to_str().unwrap()).unwrap_err();
-            assert_eq!(err.field, "local_model", "symlinked path component is refused");
+            let err = validate_llama_server_bin(link_dir.join("llama-server").to_str().unwrap())
+                .unwrap_err();
+            assert_eq!(
+                err.field, "local_model",
+                "symlinked path component is refused"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -1388,8 +1455,7 @@ mod tests {
         .expect("seed");
         let s = load_or_create(&dir).expect("load");
         assert_eq!(
-            s.local_model.llama_server_bin,
-            "",
+            s.local_model.llama_server_bin, "",
             "invalid override is dropped to the default on load"
         );
         assert!(s.validate().is_ok(), "loaded settings validate clean");
@@ -1427,7 +1493,11 @@ mod tests {
         )
         .expect("seed");
         let s = load_or_create(&dir).expect("load");
-        assert_eq!(s.local_model.llama_server_bin, good.to_str().unwrap(), "valid override survives load");
+        assert_eq!(
+            s.local_model.llama_server_bin,
+            good.to_str().unwrap(),
+            "valid override survives load"
+        );
         assert!(s.validate().is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1468,7 +1538,10 @@ mod tests {
         // operator's real key at release prep) is exactly what Start
         // resolves to with zero user input.
         std::env::remove_var("LH_PUBLIC_KEY_HEX");
-        assert_eq!(settings_with_key("").resolved_public_key(), PUBLIC_KEY_HEX_DEFAULT);
+        assert_eq!(
+            settings_with_key("").resolved_public_key(),
+            PUBLIC_KEY_HEX_DEFAULT
+        );
         assert_eq!(
             settings_with_key("   ").resolved_public_key(),
             PUBLIC_KEY_HEX_DEFAULT,
@@ -1546,7 +1619,10 @@ mod tests {
 
         // A LAN address is not loopback either.
         assert_eq!(
-            with_url("http://192.168.1.20:8787").validate().unwrap_err().field,
+            with_url("http://192.168.1.20:8787")
+                .validate()
+                .unwrap_err()
+                .field,
             "coordinator_url"
         );
     }
@@ -1567,7 +1643,10 @@ mod tests {
         let s = load_or_create(&dir).expect("load");
         assert_eq!(s.coordinator_url, "https://example.test");
         assert_eq!(s.concurrency, 3);
-        assert!(s.validate().is_ok(), "loaded settings with unknown keys still validate");
+        assert!(
+            s.validate().is_ok(),
+            "loaded settings with unknown keys still validate"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

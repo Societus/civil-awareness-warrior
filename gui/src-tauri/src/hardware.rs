@@ -90,7 +90,10 @@ pub const INLINE_LINK_MARKER: &str = "{{link}}";
 /// probe must NEVER yield a confident suggestion).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuReading {
-    Detected { dedicated_bytes: u64, source: &'static str },
+    Detected {
+        dedicated_bytes: u64,
+        source: &'static str,
+    },
     Absent,
     Unknown,
 }
@@ -105,7 +108,9 @@ impl GpuReading {
     }
     pub fn dedicated(&self) -> Option<u64> {
         match self {
-            GpuReading::Detected { dedicated_bytes, .. } => Some(*dedicated_bytes),
+            GpuReading::Detected {
+                dedicated_bytes, ..
+            } => Some(*dedicated_bytes),
             _ => None,
         }
     }
@@ -315,7 +320,9 @@ pub fn parse_nvidia_mib_csv(csv: &str) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn macos_facts() -> ProbeFacts {
-    let ram = sysctl_read("hw.memsize").as_deref().and_then(parse_sysctl_u64);
+    let ram = sysctl_read("hw.memsize")
+        .as_deref()
+        .and_then(parse_sysctl_u64);
     let arm64 = sysctl_read("hw.optional.arm64")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
@@ -696,13 +703,23 @@ mod tests {
         assert_eq!(a.lines.len(), 2, "tier-1 line + the one Strata line");
         // 63 GiB + 12 GiB → tier 1 only (RAM short).
         assert_eq!(
-            tier_of(&facts("windows", false, Some(gib(64) - 1), detected(gib(12)))),
+            tier_of(&facts(
+                "windows",
+                false,
+                Some(gib(64) - 1),
+                detected(gib(12))
+            )),
             "tier1"
         );
         // 64 GiB + 11 GiB → tier 1 only (GPU short; 11 GiB still clears the
         // 10 GiB tier-1 bar on its own).
         assert_eq!(
-            tier_of(&facts("windows", false, Some(gib(64)), detected(gib(12) - 1))),
+            tier_of(&facts(
+                "windows",
+                false,
+                Some(gib(64)),
+                detected(gib(12) - 1)
+            )),
             "tier1"
         );
         // 64 GiB + 8 GiB → tier 1? No: 8 GiB fails the 10 bar too → small.
@@ -763,12 +780,17 @@ mod tests {
         assert_eq!(a.tier, "tier1");
         assert_eq!(a.lines.len(), 1);
         let line = &a.lines[0];
-        assert!(line.text.contains("9B-class model comfortably (proven config)"));
+        assert!(line
+            .text
+            .contains("9B-class model comfortably (proven config)"));
         // The 9B choice must be the actually-selectable one (sidecar pin caption).
         assert!(line.text.contains("Ornith-1.5-9B"));
         assert!(line.text.contains("5.8 GB"));
         assert!(line.text.ends_with("or point at an existing server."));
-        let link = line.link.as_ref().expect("tier-1 line carries the model source link");
+        let link = line
+            .link
+            .as_ref()
+            .expect("tier-1 line carries the model source link");
         assert_eq!(link.url, MODEL_SOURCE_URL);
         assert_eq!(link.label, MODEL_SOURCE_LABEL);
         assert!(!a.offer_custom_endpoint, "no upsell at tier 1");
@@ -787,13 +809,20 @@ mod tests {
             "This machine could host Strata as a general-purpose local AI server for this app and everything else — note it consumes 41–51GB of RAM while running."
         ));
         assert!(line.text.contains("Custom endpoint → local server"));
-        let link = line.link.as_ref().expect("filled URL yields the install-docs link");
+        let link = line
+            .link
+            .as_ref()
+            .expect("filled URL yields the install-docs link");
         assert_eq!(link.url, STRATA_DOCS_URL);
         assert_eq!(link.label, "install instructions");
         // Filled URL ⇒ the UI renders the anchor inline at the marker slot.
         assert!(line.text.contains(INLINE_LINK_MARKER));
         assert!(line.text.contains("If you're interested:"));
-        assert_eq!(a.lines.len(), 2, "one tier-1 line + one Strata line, nothing more");
+        assert_eq!(
+            a.lines.len(),
+            2,
+            "one tier-1 line + one Strata line, nothing more"
+        );
     }
 
     #[test]
@@ -802,8 +831,13 @@ mod tests {
         // purely as a display aid ("usable est.").
         let a = advice_for(&facts("windows", false, Some(gib(16)), detected(gib(10))));
         assert_eq!(a.tier, "tier1");
-        let est = a.usable_vram_estimate.expect("windows reports a usable estimate");
-        assert!(est < gib(10) && est > gib(10) - 2 * GIB, "reserve heuristic ≈0.5–1 GiB");
+        let est = a
+            .usable_vram_estimate
+            .expect("windows reports a usable estimate");
+        assert!(
+            est < gib(10) && est > gib(10) - 2 * GIB,
+            "reserve heuristic ≈0.5–1 GiB"
+        );
         // A below-tier card still shows raw + estimate.
         let b = advice_for(&facts("windows", false, Some(gib(16)), detected(gib(8))));
         assert_eq!(b.tier, "small_model");
@@ -842,19 +876,31 @@ mod tests {
         // Whatever the GPU probe concluded, it must be one of the three
         // honest states — and a Detected value must be a sane size.
         match &f.gpu {
-            GpuReading::Detected { dedicated_bytes, source } => {
-                assert!(*dedicated_bytes > 0 && *dedicated_bytes < gib(512), "{source}: implausible VRAM {dedicated_bytes}");
+            GpuReading::Detected {
+                dedicated_bytes,
+                source,
+            } => {
+                assert!(
+                    *dedicated_bytes > 0 && *dedicated_bytes < gib(512),
+                    "{source}: implausible VRAM {dedicated_bytes}"
+                );
             }
             GpuReading::Absent | GpuReading::Unknown => {}
         }
-        assert!(matches!(f.gpu.state_str(), "detected" | "absent" | "unknown"));
+        assert!(matches!(
+            f.gpu.state_str(),
+            "detected" | "absent" | "unknown"
+        ));
     }
 
     #[test]
     fn parse_memtotal_kb_handles_realistic_and_broken_input() {
         let text = "MemTotal:       32809544 kB\nMemFree:         1048576 kB\n";
         assert_eq!(parse_memtotal_kb(text), Some(32809544 * 1024));
-        assert_eq!(parse_memtotal_kb("MemAvailable: 1 kB\nMemTotal: 2048 kB\n"), Some(2048 * 1024));
+        assert_eq!(
+            parse_memtotal_kb("MemAvailable: 1 kB\nMemTotal: 2048 kB\n"),
+            Some(2048 * 1024)
+        );
         assert_eq!(parse_memtotal_kb("MemTotal:  junk kB\n"), None);
         assert_eq!(parse_memtotal_kb("no total line here"), None);
     }
@@ -874,7 +920,10 @@ mod tests {
     #[test]
     fn parse_sysctl_u64_accepts_bare_and_keyed_values() {
         assert_eq!(parse_sysctl_u64("68719476736\n"), Some(68_719_476_736));
-        assert_eq!(parse_sysctl_u64("hw.memsize: 25769803776"), Some(25_769_803_776));
+        assert_eq!(
+            parse_sysctl_u64("hw.memsize: 25769803776"),
+            Some(25_769_803_776)
+        );
         assert_eq!(parse_sysctl_u64("not-a-number"), None);
     }
 
@@ -885,9 +934,17 @@ mod tests {
         // card0 (8 GiB), card1 (16 GiB), card2 (no VRAM file → iGPU-like),
         // card0-DP-1 connector + renderD128 (never scanned).
         fs::create_dir_all(root.join("card0/device")).unwrap();
-        fs::write(root.join("card0/device/mem_info_vram_total"), "8589934592\n").unwrap();
+        fs::write(
+            root.join("card0/device/mem_info_vram_total"),
+            "8589934592\n",
+        )
+        .unwrap();
         fs::create_dir_all(root.join("card1/device")).unwrap();
-        fs::write(root.join("card1/device/mem_info_vram_total"), "17179869184\n").unwrap();
+        fs::write(
+            root.join("card1/device/mem_info_vram_total"),
+            "17179869184\n",
+        )
+        .unwrap();
         fs::create_dir_all(root.join("card2/device")).unwrap();
         fs::create_dir_all(root.join("card0-DP-1")).unwrap();
         fs::create_dir_all(root.join("renderD128")).unwrap();
@@ -918,7 +975,10 @@ mod tests {
         assert!(json.contains("\"tier\":\"tier1\""));
         assert!(json.contains(MODEL_SOURCE_URL));
         assert!(json.contains("\"gpu_state\":\"absent\""));
-        assert!(!json.contains("OPERATOR_FILL"), "placeholder constants never leak");
+        assert!(
+            !json.contains("OPERATOR_FILL"),
+            "placeholder constants never leak"
+        );
     }
 
     #[test]
