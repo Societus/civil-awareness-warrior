@@ -41,11 +41,11 @@ const contract = {
   type: 'examination',
   target_key: 'WI/55011',
   payload: {
-    parser_id: 'municode_extract_v1',
-    staged_blob_key: 'stage/ops/examination/WI/55011/blob.zst',
+    parser_id: 'demo_parser',
+    staged_blob_key: 'stage/test/exam/blob.zst',
     expected_measurements: [
-      { name: 'page_count', expected_type: 'number', tolerance: 0.5 },
-      { name: 'has_setbacks', expected_type: 'boolean' },
+      { name: 'row_count', expected_type: 'number' },
+      { name: 'flag_present', expected_type: 'boolean' },
     ],
     unicode: 'Königsberger Straße \u0007',
     ratio: 2.5,

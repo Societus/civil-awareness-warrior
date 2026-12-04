@@ -179,5 +179,4 @@ Dockerfile       rust:alpine → scratch, single static binary
 - Worker-relay blob upload ("direct via Worker") is not implemented — the
   coordinator exposes no upload endpoint yet; use direct R2 or presign
   templates. (Task spec: "presigned URL or direct via Worker".)
-- Repository is local-only; GitHub publication (`Societus/lh-contributor-client`)
-  awaits operator review per the public-content review convention.
+- Published as `Societus/lh-contributor-client` (public repo; commits are unsigned locally, release signatures are applied at the operator's key ceremony).

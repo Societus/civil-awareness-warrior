@@ -16,7 +16,7 @@
 
 Civil Awareness Warrior is a volunteer-run desktop app (Windows, macOS, Linux) for a public mapping effort across all 3,143 US counties. Your home machine does small, verifiable pieces of the work:
 
-- **Lease signed chunk contracts** from the coordinator (`cap.landhunter.app`). Each contract scopes exactly what you fetch, classify, or search — and is checked cryptographically before any of it runs.
+- **Lease signed chunk contracts** from the coordinator (`https://caw.landhunter.app`). Each contract scopes exactly what you fetch, classify, or search — and is checked cryptographically before any of it runs.
 - **Run declarative fetch/classify/search plans on your machine**, under concurrency limits, capability opt-ins, and an active-hours schedule you control.
 - **Stage results locally, upload through the coordinator's verified pipeline.** Fetched data is staged on your disk and never trusted until the operator verifies and publishes it.
 - **Grade classifications with an optional on-device LLM** served by llama-server on your own hardware — nothing is sent anywhere without opting in.
@@ -38,13 +38,12 @@ Installers live on the [GitHub Releases](https://github.com/Societus/civil-aware
 - **Linux** (x86_64): `.deb` (Debian/Ubuntu-family) or `.AppImage` (any modern distro).
 - **Linux** (aarch64): `.deb` (Debian/Ubuntu-family) — cross-compiled in CI.
 
-*First public release pending — watch this page.*
 
 ## Getting started
 
 1. Install from [Releases](https://github.com/Societus/civil-awareness-warrior/releases) (or [build from source](#building-from-source)).
 2. Launch the app. It's a tray app: the window is a status dashboard, closing it keeps the app running in the tray.
-3. Open Settings, enter the coordinator URL `https://cap.landhunter.app`, and register — you'll receive an access token, stored locally with `0600` permissions.
+3. Open Settings, enter the coordinator URL `https://caw.landhunter.app`, and register — you'll receive an access token, stored locally with `0600` permissions.
 4. Pick an LLM mode: **None** to run fetch-only with no model, **Auto-configure** to download a pinned local model, or point at your own OpenAI-compatible endpoint.
 5. Hit **Start**. The app leases contracts, runs them, and reports results — every step lands in the activity log.
 
@@ -79,4 +78,4 @@ The app fetches only the public records a contract names — zoning codes, gover
 
 ---
 
-<p align="center"><sub>v0.1.0-pre · coordinator: cap.landhunter.app · static-audited (hermes-security/method-1)</sub></p>
+<p align="center"><sub>v0.1.0-pre · coordinator: https://caw.landhunter.app · static-audited (hermes-security/method-1)</sub></p>

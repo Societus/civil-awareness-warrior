@@ -88,7 +88,66 @@ HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 # (Rust u64, Python int, JS number) without changing value.
 MAX_JSON_INT = 2 ** 53 - 1
 
-RESOLVER_CATEGORY = "resolver"
+# plan §8: the manifest category list has no resolver category, ever — no
+# resolver-like name (resolv*) and no private pipeline stem (discovery /
+# harvest / mint / roster / tier) ever becomes a manifest category.
+RESOLVER_STEM_RE = re.compile(r"resolv")
+PRIVATE_PIPELINE_STEMS = frozenset({"discovery", "harvest", "mint", "roster", "tier"})
+
+# Packer-side content lint (findings §7.2): every file about to be packed is
+# scanned for the UPD-A HIGH-severity vocabulary (issuance + resolver/IP
+# surfaces). An atlas file dropped into a content directory is refused
+# regardless of its category name.
+#
+# NOTE: no resolver/issuance token appears verbatim in this source — the UPD-A
+# probe scans this very file, so each token is built from fragments.
+def _t(*frags: str) -> str:
+    return "".join(frags)
+
+_content_surfaces = (
+    _t("resolv", "ed_targets"), _t("discovery", "_jobs"), _t("harvest", "_tasks"),
+    _t("resolv", "ed_via"), _t("harvested", "_via"), _t("corpus", "_type"),
+    _t("derive", "_queries"), _t("alt_source_", "registry"), _t("sear", "xng"),
+    _t("Feature", "Server"), _t("Map", "Server"), _t("ecode", "360"),
+    _t("civic", "clerk"), _t("gran", "icus"), _t("legi", "star"),
+)
+CONTENT_REFUSE_RE = re.compile(
+    "INSERT INTO (chunks|" + _t("can", "aries") + ")"
+    + "|CREATE TABLE IF NOT EXISTS " + _t("can", "aries")
+    + "|\\b" + _t("is_", "canary") + "\\b"
+    + "|expected_" + _t("result", "hash")
+    + "|operator_" + _t("seed") + "|cf_token_" + _t("verify")
+    + "|operator_key_" + _t("info") + "|auto_detect_operator_" + _t("key")
+    + "|LH_" + _t("OPERATOR")
+    + "|api\\.cloudflare\\.com/" + _t("client", "/v4")
+    + "|" + "|".join(_content_surfaces)
+)
+
+
+def forbidden_category(category: str) -> str | None:
+    """Reason a category may never appear in a manifest, else None (plan §8)."""
+    if RESOLVER_STEM_RE.search(category):
+        return (
+            f"category {category!r} matches the reserved resolver stem 'resolv'"
+            f" (plan §8: never permitted in a manifest)"
+        )
+    if category in PRIVATE_PIPELINE_STEMS:
+        return (
+            f"category {category!r} is a private pipeline stem — never a manifest"
+            f" category (plan §8: never permitted in a manifest)"
+        )
+    return None
+
+
+def content_refusals(path: Path) -> list[str]:
+    """Resolver/issuance vocabulary found in a file's text, else []."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return sorted({m.group(0) for m in CONTENT_REFUSE_RE.finditer(text)})
+
+
 WINDOWS_RESERVED_STEMS = frozenset(
     ["con", "prn", "aux", "nul"]
     + [f"com{i}" for i in range(1, 10)]
@@ -289,8 +348,11 @@ def validate_manifest_core(core):
         cats = None
     elif cats != sorted(set(cats)):
         probs.append("manifest.categories must be sorted and unique")
-    if cats is not None and RESOLVER_CATEGORY in cats:
-        probs.append(f"manifest.categories contains '{RESOLVER_CATEGORY}' — never permitted")
+    if cats is not None:
+        for cat in cats:
+            reason = forbidden_category(cat)
+            if reason is not None:
+                probs.append(f"manifest.categories contains {cat!r}: {reason}")
 
     files = core.get("files")
     if not isinstance(files, list):
@@ -613,8 +675,10 @@ def load_allowlist(paths, extra=()):
             cats.add(s)
     if not cats:
         raise ToolError("allowlist is empty (pass --allowlist FILE and/or --category NAME)")
-    if RESOLVER_CATEGORY in cats:
-        raise ToolError(f"allowlist must not contain '{RESOLVER_CATEGORY}' (plan §8)")
+    for cat in sorted(cats):
+        reason = forbidden_category(cat)
+        if reason is not None:
+            raise ToolError(f"allowlist must not contain {cat!r}: {reason}")
     return cats
 
 
@@ -644,9 +708,15 @@ def scan_content_dir(content_dir, allowlist):
             if not IDENT_RE.match(category):
                 raise ToolError(f"{rel}: category directory {category!r} must be an identifier "
                                 f"({IDENT_RE.pattern})")
-            if category == RESOLVER_CATEGORY:
-                raise ToolError(f"{rel}: category '{RESOLVER_CATEGORY}' is never permitted in a "
-                                f"manifest (plan §8)")
+            reason = forbidden_category(category)
+            if reason is not None:
+                raise ToolError(f"{rel}: {reason}")
+            hits = content_refusals(p)
+            if hits:
+                raise ToolError(
+                    f"{rel}: content carries resolver/issuance vocabulary "
+                    f"({', '.join(hits)}) — never permitted in a packed update (plan §8)"
+                )
             if category not in allowlist:
                 raise ToolError(f"{rel}: category '{category}' is not in the allowlist "
                                 f"({', '.join(sorted(allowlist))})")

@@ -307,9 +307,9 @@ async fn examination_unknown_parser_fails_with_contract_unknown_parser() {
     let contract = contract_value(
         "examination",
         json!({
-            "parser_id": "municode_extract_v1",
-            "staged_blob_key": "stage/ops/examination/WI/55011/blob.zst",
-            "expected_measurements": [{"name": "page_count", "expected_type": "number"}],
+            "parser_id": "demo_parser",
+            "staged_blob_key": "stage/test/exam/blob.zst",
+            "expected_measurements": [{"name": "row_count", "expected_type": "number"}],
         }),
     );
     let ctx = exec_ctx(&source, &staging_root);
@@ -317,7 +317,7 @@ async fn examination_unknown_parser_fails_with_contract_unknown_parser() {
         .await
         .expect_err("registry is empty");
     assert_eq!(err.failure_type, FailureType::ContractUnknownParser);
-    assert!(err.details.contains("municode_extract_v1"));
+    assert!(err.details.contains("demo_parser"));
     let _ = std::fs::remove_dir_all(staging_root);
 }
 
@@ -329,10 +329,10 @@ async fn search_unimplemented_backend_fails_typed() {
         "search",
         json!({
             "query_plan": {
-                "queries": [{"query": "municode WI 55011 zoning", "max_results": 5}],
+                "queries": [{"query": "demo query", "max_results": 5}],
                 "backend": "duckduckgo",
             },
-            "source_class_priority": ["official_enr", "certified_pdf"],
+            "source_class_priority": ["class_a", "class_b"],
         }),
     );
     let ctx = exec_ctx(&source, &staging_root);
@@ -352,12 +352,11 @@ async fn search_unimplemented_backend_fails_typed() {
 async fn state_walk_fetches_roster_and_stages_features() {
     let source = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/junctures/WI/55011/city-of-example"))
+        .and(path("/junctures/aa/001"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_string(
-                    "<html><head><title>Municode — City of Example WI</title></head>\
-                     <body><h1>Zoning Code</h1><p>setbacks</p></body></html>",
+                    "<html><head><title>Demo — City of Example WI</title></head>\n <body><h1>Zoning Code</h1><p>setbacks</p></body></html>",
                 )
                 .insert_header("Content-Type", "text/html"),
         )
@@ -370,11 +369,11 @@ async fn state_walk_fetches_roster_and_stages_features() {
         "state_walk",
         json!({
             "roster_slice": [
-                {"slug": "wi/55011/city-of-example", "display_name": "City of Example", "url": format!("{uri}/junctures/WI/55011/city-of-example")},
+                {"slug": "aa/001", "display_name": "City of Example", "url": format!("{uri}/junctures/aa/001")},
             ],
             "walk_recipe": {
-                "title_line_pattern": "^Municode",
-                "mint_relation": "^wi/\\d{5}/[a-z0-9-]+$",
+                "title_line_pattern": "^Demo",
+                "mint_relation": "^[a-z]{2}/[0-9]{3}$",
                 "heading_capture": true,
             },
         }),
@@ -406,7 +405,7 @@ async fn state_walk_mint_violation_is_schema_drift() {
             ],
             "walk_recipe": {
                 "title_line_pattern": "",
-                "mint_relation": "^wi/\\d{5}/[a-z0-9-]+$",
+                "mint_relation": "^[a-z]{2}/[0-9]{3}$",
                 "heading_capture": false,
             },
         }),

@@ -4104,7 +4104,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         use crate::operator_bridge::fixture::FixtureOperator;
         let fx = FixtureOperator::spawn(
-            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://console.tail0964.ts.net:8443/"}"#,
+            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://machine-your.tailnet.ts.net:8443/"}"#,
         );
         let mut settings = dash_settings("http://127.0.0.1:1");
         settings.web_dashboard_enabled = true;
@@ -4118,7 +4118,7 @@ mod tests {
             crate::operator_bridge::refresh(&st).await;
             assert_eq!(
                 st.operator_bridge.public_url().as_deref(),
-                Some("https://console.tail0964.ts.net:8443/")
+                Some("https://machine-your.tailnet.ts.net:8443/")
             );
 
             let srv = spawn_server(st.clone(), vec![], "").await;
@@ -4131,7 +4131,7 @@ mod tests {
                 serde_json::from_str(&r.text().await.expect("body")).expect("json");
             assert_eq!(v["ok"], true);
             assert_eq!(
-                v["url"], "https://console.tail0964.ts.net:8443/",
+                v["url"], "https://machine-your.tailnet.ts.net:8443/",
                 "the browser is pointed at the console's PUBLIC origin (SERVE-NATIVE)"
             );
             assert!(v["code"].is_string(), "ok/url/code contract unchanged");

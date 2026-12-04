@@ -15,7 +15,7 @@ payload = b"landhunter-test-payload"
 payload_hash = hashlib.sha256(payload).hexdigest()
 
 host = "abc123.r2.cloudflarestorage.com"
-canonical_uri = "/lh-stage/stage/raw/ingest/WI/55011/l1/pages/0000.zst"
+canonical_uri = "/example-bucket/stage/raw/ingest/WI/55011/l1/pages/0000.zst"
 amz_date = "20261116T120000Z"
 date_stamp = "20261116"
 region = "auto"

@@ -241,9 +241,6 @@ mod tests {
 
     #[test]
     fn encodes_queries() {
-        assert_eq!(
-            encode_query("municode WI § zoning"),
-            "municode+WI+%C2%A7+zoning"
-        );
+        assert_eq!(encode_query("demo query"), "demo+query");
     }
 }

@@ -25,7 +25,7 @@ What to expect:
 
 **In scope:** the desktop client in this repository — chunk contract handling, fetch-plan execution, staging, the llama-server sidecar (binary/model acquisition and spawn), credential storage, Tauri command surface, and the update path.
 
-**Also in scope but built elsewhere:** the coordinator API at `cap.landhunter.app` (a Cloudflare Worker). Coordinator-side reports are welcome through the same channel.
+- **Also in scope but built elsewhere:** the coordinator API at `https://caw.landhunter.app` (a Cloudflare Worker). Coordinator-side reports are welcome through the same channel.
 
 **Out of scope:** social engineering of volunteers, volumetric DoS of free-tier Cloudflare, and reports from automated scanners without a described path — tell us *how*, not just *that*.
 

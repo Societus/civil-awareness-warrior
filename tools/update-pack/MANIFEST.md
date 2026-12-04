@@ -345,7 +345,7 @@ now), optional `known_categories` (the wrapper's built-in set).
    UTF-8(`S`). Count **distinct** valid `key_id`s. Any entry that fails is a refusal, not a
    skip (the document contains an invalid signature record).
 8. **Quorum** (§7): `valid_count ≥ required(len(roster.approvers))`. Else refuse.
-9. **Categories.** Every `categories[i]` MUST be in `known_categories`; MUST NOT be `resolver`.
+9. **Categories.** Every `categories[i]` MUST be in `known_categories`; MUST NOT be `resolver` or any resolver-like name (`resolv*`), nor a private pipeline stem (`discovery`, `harvest`, `mint`, `roster`, `tier`) — plan §8: the manifest category list has no resolver category, ever.
    Unknown category = new function = new version: do not load, show notice (plan §3.5).
 10. **Result.** All passed → the core is trusted. If `key_rotation` is present: persist
     `new_release_key` as the release key **now** (after step 5 verified under the old key) and

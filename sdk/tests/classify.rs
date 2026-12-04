@@ -51,9 +51,9 @@ fn classify_contract_value(input: Value) -> Value {
         "payload": {
             "prompt_template_id": "search_result_relevance_v1",
             "rubric": {
-                "objective": "Find official county GIS portals",
-                "relevant_criteria": ["official .gov domain", "serves parcel data"],
-                "irrelevant_criteria": ["third-party aggregators"]
+                "objective": "demo objective",
+                "relevant_criteria": ["criterion one"],
+                "irrelevant_criteria": ["criterion two"]
             },
             "input": input,
             "verdict_schema": "classify_verdict_v1",
@@ -67,7 +67,7 @@ fn search_result_set_input() -> Value {
     json!({
         "kind": "search_result_set",
         "query_plan": {
-            "queries": [{"query": "wi 55011 gis parcels", "max_results": 5}],
+            "queries": [{"query": "demo query", "max_results": 5}],
             "backend": "brave",
         }
     })
@@ -163,7 +163,7 @@ async fn mount_search_proxy(server: &MockServer) {
             "backend": "brave",
             "fetched_at": 1700000000000i64,
             "queries": [{
-                "query": "wi 55011 gis parcels",
+                "query": "demo query",
                 "url": "https://api.search.brave.com/res/v1/web/search?q=wi%2055011%20gis%20parcels&count=5",
                 "status": 200,
                 "sha256": "ab".repeat(32),
@@ -244,8 +244,8 @@ async fn classify_full_path_submits_schema_valid_verdict() {
     assert_eq!(msgs[0]["role"], json!("system"));
     assert_eq!(msgs[1]["role"], json!("user"));
     let user = msgs[1]["content"].as_str().unwrap();
-    assert!(user.contains("Find official county GIS portals"));
-    assert!(user.contains("- official .gov domain"));
+    assert!(user.contains("demo objective"));
+    assert!(user.contains("- criterion one"));
     assert!(user.contains("https://gis.example.gov/parcels"));
     assert!(user.contains("\"verdict\":\"relevant\"|\"irrelevant\""));
     assert_eq!(body["temperature"], json!(0.0));
@@ -265,7 +265,7 @@ async fn classify_staged_blob_input_grades_without_proxy() {
     let input = json!({"candidates": [{"url": "https://records.example.gov/elections"}]});
     stager
         .put_object(
-            "stage/ops/classify-input/WI/55011/set.json.zst",
+            "stage/test/classify-input/set.json.zst",
             "application/zstd",
             zstd::bulk::compress(input.to_string().as_bytes(), 3).unwrap(),
         )
@@ -290,7 +290,7 @@ async fn classify_staged_blob_input_grades_without_proxy() {
     ctx.search_proxy = None;
     let contract = parse_contract(classify_contract_value(json!({
         "kind": "staged_blob",
-        "staged_blob_key": "stage/ops/classify-input/WI/55011/set.json.zst",
+        "staged_blob_key": "stage/test/classify-input/set.json.zst",
     })));
     let outcome = execute(&ctx, &contract).await.expect("classify succeeds");
     assert_eq!(outcome.manifest.extra["classification"], json!("verdict"));
@@ -533,14 +533,14 @@ fn classify_contract_payload_matches_typescript() {
     let payload_json = json!({
         "prompt_template_id": "search_result_relevance_v1",
         "rubric": {
-            "objective": "Find official county GIS or election-data portals",
-            "relevant_criteria": ["official .gov or .us domain", "serves parcel/zoning/election data"],
-            "irrelevant_criteria": ["third-party aggregators", "paywalled news articles"],
+            "objective": "demo objective",
+            "relevant_criteria": ["criterion one"],
+            "irrelevant_criteria": ["criterion two"],
         },
         "input": {
             "kind": "search_result_set",
             "query_plan": {
-                "queries": [{"query": "wi 55011 gis parcels", "max_results": 5}],
+                "queries": [{"query": "demo query", "max_results": 5}],
                 "backend": "brave",
             },
         },
@@ -567,19 +567,19 @@ fn classify_contract_payload_matches_typescript() {
         payload_str,
         concat!(
             "c1a551f7-0000-4000-8000-00000000000f:",
-            "{\"payload\":{\"expected_verdicts\":3,\"input\":{\"kind\":\"search_result_set\",\"query_plan\":{\"backend\":\"brave\",\"queries\":[{\"max_results\":5,\"query\":\"wi 55011 gis parcels\"}]}},\"prompt_template_id\":\"search_result_relevance_v1\",\"rubric\":{\"irrelevant_criteria\":[\"third-party aggregators\",\"paywalled news articles\"],\"objective\":\"Find official county GIS or election-data portals\",\"relevant_criteria\":[\"official .gov or .us domain\",\"serves parcel/zoning/election data\"]},\"verdict_schema\":\"classify_verdict_v1\"},\"schema_version\":1,\"staging_upload_prefix\":\"stage/raw/classify/wi/55011/lease-1/\",\"target_key\":\"WI/55011\",\"type\":\"classify\"}:",
-            "1799999999999",
+            "{\"payload\":{\"expected_verdicts\":3,\"input\":{\"kind\":\"search_result_set\",\"query_plan\":{\"backend\":\"brave\",\"queries\":[{\"max_results\":5,\"query\":\"demo query\"}]}},\"prompt_template_id\":\"search_result_relevance_v1\",\"rubric\":{\"irrelevant_criteria\":[\"criterion two\"],\"objective\":\"demo objective\",\"relevant_criteria\":[\"criterion one\"]},\"verdict_schema\":\"classify_verdict_v1\"},\"schema_version\":1,\"staging_upload_prefix\":\"stage/raw/classify/wi/55011/lease-1/\",\"target_key\":\"WI/55011\",\"type\":\"classify\"}",
+            ":1799999999999",
         )
     );
     assert_eq!(
         hex::encode(Sha256::digest(&payload)),
-        "8d570642bfccf718a638deefc9cc150a56f9fc4f72de705bd6c0c0f0832d2b48"
+        "b3d243d3cd07e4f7d147528fc705e16f017a1bf9dc77021d3fe4cd2a448f1e3d"
     );
 
     // Full chain: node ed25519 signature over those exact bytes verifies
     // under dalek (values from tests/vectors/classify_vector.mjs).
     let pubkey_hex = "3e7127b77afa2f7241ad41278af4d6f8df235710b379c2e03798bc522b150835";
-    let sig_hex = "0269089cf00531eb0c32b13cc68352f8c3a74471ca37f8cb6cf67be0f0fbd8b88c5dd12983ba0a536d7e638bd53e5abe1a4f758201e4de401597128b8f85c70a";
+    let sig_hex = "d912ae96bec42da823e13ed2d55093152e5cf6bc27c15a5c86d488c316baa1f3281586ef2d6e95730a28afa6d69cd368985b216d6bffd86f7474a51f7b84310f";
     let vk = lh_contributor_client::crypto::parse_public_key_hex(pubkey_hex).unwrap();
     let sig = Signature::from_bytes(&hex::decode(sig_hex).unwrap().try_into().unwrap());
     assert!(

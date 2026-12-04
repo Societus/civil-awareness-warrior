@@ -1419,7 +1419,7 @@ mod tests {
   "capabilities": {{"examination": true, "ingest": true, "alt_source": true, "state_walk": true, "search": true, "classify": false}},
   "schedule": {{"enabled": false, "active_from": "09:00", "active_until": "17:00"}},
   "local_model": {{"mode": "none", "llama_server_bin": "{}"}},
-  "operator": {{"key_path": "", "cf_account_id": "", "cf_database_id": ""}},
+  "operator": {{"legacy_section": {{"a": "b"}}}},
   "autostart": false
 }}"#,
                 good.display()
@@ -1561,7 +1561,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("dir");
         fs::write(
             settings_path(&dir),
-            r#"{"coordinator_url":"https://example.test","public_key_hex":"","concurrency":3,"dry_run":false,"operator":{"key_path":"/x/operator.pem","cf_account_id":"acct","cf_database_id":"db","cf_bearer_token":"***"},"bogus_custom_key":true}"#,
+            r#"{"coordinator_url":"https://example.test","public_key_hex":"","concurrency":3,"dry_run":false,"operator":{"legacy_section":{"a":"b"}},"bogus_custom_key":true}"#,
         )
         .expect("seed");
         let s = load_or_create(&dir).expect("load");

@@ -38,7 +38,7 @@ Windows, until release artifacts carry signatures.
 ## Requirements (volunteers)
 
 Same numbers as the coordinator landing page's Requirements section
-(cap.landhunter.app — the two pages are deliberately kept mirrored), plus
+(https://caw.landhunter.app — the two pages are deliberately kept mirrored), plus
 GUI-specific extras:
 
 - **Minimum:** 64-bit CPU (x86_64 or ARM64) · 512 MB available RAM ·
@@ -412,5 +412,4 @@ Notes:
   unregister (refused while live). The real lib `StatsHandle` path (via
   `get_status`) shares those rendering paths, but an actual Tauri window/tray
   session has still not been exercised on this headless box.
-- House rules: local repo only (no remote), `commit.gpgsign false`
-  repo-local, unsigned commits, the SDK subtree (`sdk/`) is read-only from the GUI side.
+- House rules: unsigned commits locally (release signatures are applied at the operator's key ceremony; never force-push main), `commit.gpgsign false` repo-local, and the SDK subtree (`sdk/`) is read-only from the GUI side.

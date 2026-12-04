@@ -45,14 +45,14 @@ const contract = {
   payload: {
     prompt_template_id: 'search_result_relevance_v1',
     rubric: {
-      objective: 'Find official county GIS or election-data portals',
-      relevant_criteria: ['official .gov or .us domain', 'serves parcel/zoning/election data'],
-      irrelevant_criteria: ['third-party aggregators', 'paywalled news articles'],
+      objective: 'demo objective',
+      relevant_criteria: ['criterion one'],
+      irrelevant_criteria: ['criterion two'],
     },
     input: {
       kind: 'search_result_set',
       query_plan: {
-        queries: [{ query: 'wi 55011 gis parcels', max_results: 5 }],
+        queries: [{ query: 'demo query', max_results: 5 }],
         backend: 'brave',
       },
     },

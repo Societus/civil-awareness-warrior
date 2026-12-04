@@ -829,7 +829,8 @@ mod tests {
             access_key_id: "AKIDEXAMPLE",
             secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
             host: "abc123.r2.cloudflarestorage.com",
-            canonical_uri: "/lh-stage/stage/raw/ingest/WI/55011/l1/pages/0000.zst".to_string(),
+            canonical_uri: "/example-bucket/stage/raw/ingest/WI/55011/l1/pages/0000.zst"
+                .to_string(),
             payload_sha256_hex: &payload_hash,
             amz_date: "20261116T120000Z",
             date_stamp: "20261116",

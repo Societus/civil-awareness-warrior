@@ -673,14 +673,14 @@ mod tests {
     fn readiness_public_url_roundtrips_and_is_null_tolerant() {
         // The SERVE-NATIVE value round-trips.
         let body = serde_json::from_str::<ReadinessBody>(
-            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://thequietbox.tail0964.ts.net:8443/"}"#,
+            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://machine-your.tailnet.ts.net:8443/"}"#,
         )
         .expect("body with public_url");
         let outcome = body.outcome();
         assert!(outcome.probe.ready);
         assert_eq!(
             outcome.public_url.as_deref(),
-            Some("https://thequietbox.tail0964.ts.net:8443/")
+            Some("https://machine-your.tailnet.ts.net:8443/")
         );
 
         // MALFORMED reads as None, never a parse error — in every shape.
@@ -729,7 +729,7 @@ mod tests {
     fn refresh_stores_and_withdraws_the_public_url() {
         tauri::async_runtime::block_on(async {
             let fx = fixture::FixtureOperator::spawn(
-                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://console.tail0964.ts.net:8443/"}"#,
+                r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false,"public_url":"https://machine-your.tailnet.ts.net:8443/"}"#,
             );
             let dir = std::env::temp_dir().join("lhc-opbridge-public-url");
             let _ = std::fs::remove_dir_all(&dir);
@@ -748,7 +748,7 @@ mod tests {
             );
             assert_eq!(
                 st.operator_bridge.public_url().as_deref(),
-                Some("https://console.tail0964.ts.net:8443/"),
+                Some("https://machine-your.tailnet.ts.net:8443/"),
                 "the probed public URL is stored for the handoff route"
             );
 

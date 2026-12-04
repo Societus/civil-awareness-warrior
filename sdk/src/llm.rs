@@ -318,9 +318,9 @@ mod tests {
 
     fn rubric() -> ClassifyRubric {
         ClassifyRubric {
-            objective: "Find official county GIS portals".to_string(),
-            relevant_criteria: vec!["official .gov domain".to_string()],
-            irrelevant_criteria: vec!["third-party aggregators".to_string()],
+            objective: "demo objective".to_string(),
+            relevant_criteria: vec!["criterion one".to_string()],
+            irrelevant_criteria: vec!["criterion two".to_string()],
         }
     }
 
@@ -411,9 +411,9 @@ mod tests {
     fn template_render_contains_rubric_and_schema_instruction() {
         let (system, user) = render_search_result_relevance(&rubric(), r#"{"queries":[]}"#);
         assert!(system.contains("ONLY a single JSON object"));
-        assert!(user.contains("Find official county GIS portals"));
-        assert!(user.contains("- official .gov domain"));
-        assert!(user.contains("- third-party aggregators"));
+        assert!(user.contains("demo objective"));
+        assert!(user.contains("- criterion one"));
+        assert!(user.contains("- criterion two"));
         assert!(user.contains("\"verdict\":\"relevant\"|\"irrelevant\""));
         assert!(user.contains("{\"queries\":[]}"));
     }

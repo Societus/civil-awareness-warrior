@@ -275,6 +275,20 @@ c2 = write_content(TMP / "content2")
 (c2 / "resolver" / "x.js").write_text("x")
 expect_error("'resolver' content refused even against a hand-made allowlist",
              up.scan_content_dir, c2, {"rules", "data", "resolver"}, contains="never permitted")
+expect_error("allowlist containing 'resolvers' refused", up.load_allowlist, [], ["rules", "resolvers"],
+             contains="resolv")
+expect_error("allowlist containing 'resolve' refused", up.load_allowlist, [], ["rules", "resolve"],
+             contains="resolv")
+c3 = write_content(TMP / "content3")
+(c3 / "tier").mkdir()
+(c3 / "tier" / "x.js").write_text("x")
+expect_error("private-pipeline stem 'tier' refused at build time",
+             up.build_manifest_core, c3, {"rules", "tier"}, "0.1.10", False, None, ISSUED,
+             contains="tier")
+c4 = write_content(TMP / "content4")
+(c4 / "rules" / "notes.txt").write_text("cache the INSERT INTO " + "canaries row locally")
+expect_error("issuance vocabulary in packed content refused",
+             up.scan_content_dir, c4, {"rules"}, contains="never permitted")
 
 # Path rules — unit level (the scanner can never see '..' because os.walk
 # yields real paths; the rule exists for the VERIFIER reading a manifest).
