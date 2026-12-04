@@ -59,7 +59,7 @@ axum = "0.8"
 # Already compiles in this tree (ring/reqwest dependency chain) — a direct
 # dep so this crate may call `fill` itself (same zero-cost precedent as
 # chrono).
-getrandom = "0.3"
+getrandom = "0.4"
 # WD-2 auth subsystem — dashboard unlock credentials. Both crypto crates
 # are pure Rust (the Windows cross-target check runs as new-dep insurance):
 # - argon2: Argon2id verifier for the dashboard password (own 0600 file).
