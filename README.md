@@ -66,7 +66,7 @@ Approvers are contributors with a demonstrated track record of careful, reviewed
 1. **Contribute.** Land chunks, review results, build a reputation for care.
 2. **Generate your own signing key locally.** ed25519, any standard tooling. The private key never leaves your machine and never passes through chat, tickets, or repos — you publish only the 64-hex-character public key.
 3. **Get added by the current quorum.** Existing approvers nominate you; the addition lands as a new roster version co-signed by the current approvers. (A new approver can't co-sign the roster that adds them — the next one, yes.)
-4. **Review and sign.** From then on you review content updates before they ship and sign the ones you approve. Your signature means: *a human reviewed exactly this update.*
+4. **Review and sign.** From then on you review content updates before they ship and sign the ones you approve. Your signature means: *a human reviewed exactly this update.* Always review and sign from **your own checkout** of the public repo — the signing tool hashes the tree you point it at and makes you type back the digest you reviewed, so never co-sign from a tree the release operator sent you, and read the per-file diff against the last published release before you sign. The same rule keeps rosters honest: a roster replacement is co-signed by each current approver on their own machine (`roster-cosign`) — the release key and approver private keys never load into one process outside an explicit, physical key ceremony.
 
 ### Key rotation
 

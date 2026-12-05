@@ -10,7 +10,7 @@
 	 * - `lh-update-notice` event → NoticeOut as checks and installs land.
 	 *
 	 * NoticeOut is `{ state, version }` (+ `applied` on security) and the
-	 * three states render per plan §5:
+	 * states render per plan §5:
 	 * - 'content_applied'   → nothing at all. Silent.
 	 * - 'new_version'       → badge + text strip. Dismissal covers this
 	 *   session only; the backend re-shows it on later starts until that
@@ -19,8 +19,13 @@
 	 *   banner, re-shown on every app start until the security update is
 	 *   installed. `applied: false` = pending (the automatic install is
 	 *   failing); `applied: true` = just applied (content apply or key
-	 *   rotation adopt) — a one-time calm acknowledgment, not persisted
-	 *   by the backend, so it is never nagged.
+	 *   rotation adopt) — persisted by the backend since UPD-RT U8, so a
+	 *   late-mounted window still sees it; the OK button acknowledges.
+	 * - 'trust_lost'        → the loud incident path (UPD-RT U8, scope add):
+	 *   the trust store is gone and every check refuses. Same modal + sound
+	 *   + banner loudness, OK acknowledges the notice (the store itself is
+	 *   only fixed by reinstalling or restoring — the notice returns with
+	 *   the next refused check until then).
 	 *
 	 * Mounted only in the Tauri transport (+page gates on `inTauri`): the
 	 * update module lives in the wrapper binary, so web and demo transports
@@ -76,6 +81,14 @@
 	function applyNotice(n) {
 		if (!n || typeof n !== 'object' || typeof n.state !== 'string') return;
 		notice = n;
+		if (n.state === 'trust_lost') {
+			// UPD-RT U8: the trust-lost incident is loud at every start until
+			// the store is restored — no session-dismiss marker, ever.
+			dismissedPending = '';
+			modalOpen = true;
+			playAlert();
+			return;
+		}
 		if (n.state !== 'security_required') return;
 		if (n.applied) {
 			// One-time "just applied" acknowledgment: always shows, no sound.
@@ -187,10 +200,16 @@
 
 	/** Close affordances for the modal. Dismissing a PENDING security modal
 	 *  marks that version quiet for the session (the banner stays); the
-	 *  applied acknowledgment just closes. */
+	 *  applied and trust-lost dialogs acknowledge on close — the OK button,
+	 *  Escape and the scrim all land here (UPD-RT U8: `ack_update_notice`). */
 	function closeModal() {
 		if (notice?.state === 'security_required' && notice.applied === false) {
 			dismissedPending = notice.version;
+		} else if (notice?.state === 'trust_lost' || notice?.applied === true) {
+			// Acknowledge the persisted applied / trust-lost notice. Best-
+			// effort: a backend hiccup leaves it persisted, and the next
+			// start (or check) re-shows it — honest, never silent.
+			invoke('ack_update_notice').catch(() => {});
 		}
 		modalOpen = false;
 	}
@@ -244,6 +263,8 @@
 	});
 
 	const pendingSecurity = $derived(notice?.state === 'security_required' && notice.applied === false);
+	const appliedSecurity = $derived(notice?.state === 'security_required' && notice.applied === true);
+	const trustLost = $derived(notice?.state === 'trust_lost');
 	const showNewVersion = $derived(notice?.state === 'new_version' && notice.version !== dismissedVersion);
 </script>
 
@@ -251,6 +272,16 @@
 	<div class="update-banner" role="alert">
 		<span class="update-banner-text">
 			<b>Security update required.</b> Version {notice.version} is pending — the app retries automatically.
+		</span>
+		<button type="button" class="update-banner-btn" onclick={() => (modalOpen = true)}>Review</button>
+	</div>
+{/if}
+
+{#if trustLost}
+	<div class="update-banner" role="alert">
+		<span class="update-banner-text">
+			<b>Trust store lost.</b> The app's update trust record is missing — update checks are refused until it is
+			reinstalled or restored.
 		</span>
 		<button type="button" class="update-banner-btn" onclick={() => (modalOpen = true)}>Review</button>
 	</div>
@@ -273,18 +304,18 @@
 	{#if linkNote}<p class="fine update-link-note" role="status">{linkNote}</p>{/if}
 {/if}
 
-{#if modalOpen && notice?.state === 'security_required'}
+{#if modalOpen && (notice?.state === 'security_required' || trustLost)}
 	<div class="update-overlay">
 		<button
 			type="button"
 			class="scrim"
-			aria-label={notice.applied
-				? 'Close the update notice'
-				: 'Close the security alert — the persistent banner stays until the update is installed'}
+			aria-label={pendingSecurity
+				? 'Close the security alert — the persistent banner stays until the update is installed'
+				: 'Close the update notice'}
 			onclick={closeModal}
 		></button>
 		<div
-			class="update-panel {notice.applied ? '' : 'update-panel-loud'}"
+			class="update-panel {pendingSecurity ? 'update-panel-loud' : ''}"
 			role="dialog"
 			aria-modal="true"
 			aria-labelledby="update-notice-title"
@@ -294,28 +325,35 @@
 		>
 			<div class="update-head">
 				<h2 id="update-notice-title">
-					{notice.applied ? 'Security update installed' : 'Security update required'}
+					{pendingSecurity ? 'Security update required' : appliedSecurity ? 'Security update installed' : 'Trust store lost'}
 				</h2>
 				<button type="button" class="icon-btn" aria-label="Close" onclick={closeModal}>✕</button>
 			</div>
 			<div class="update-body">
-				{#if notice.applied}
+				{#if appliedSecurity}
 					<p id="update-notice-desc">Version <b>{notice.version}</b> was applied — you are up to date.</p>
-				{:else}
+				{:else if pendingSecurity}
 					<p id="update-notice-desc">
 						A required security update (version <b>{notice.version}</b>) has not installed yet. The app
 						retries automatically and will alert on every start until the update is installed.
 					</p>
 					{#if checkResult}<p class="update-result" role="status">{checkResult}</p>{/if}
+				{:else}
+					<p id="update-notice-desc">
+						Trust store lost — reinstall or restore. This app's update trust record is missing or
+						unreadable, so every update check is refused: nothing can be updated, and a reinstall from
+						the Releases page is the fix. The app stays loud about this until the trust store is back.
+					</p>
+					{#if checkResult}<p class="update-result" role="status">{checkResult}</p>{/if}
 				{/if}
 			</div>
 			<div class="update-actions">
-				{#if !notice.applied}
+				{#if pendingSecurity}
 					<button type="button" class="primary" onclick={retryCheck} disabled={checkBusy}>
 						{checkBusy ? 'Checking…' : 'Retry update now'}
 					</button>
 				{/if}
-				<button type="button" onclick={closeModal}>{notice.applied ? 'OK' : 'Later'}</button>
+				<button type="button" onclick={closeModal}>{pendingSecurity ? 'Later' : 'OK'}</button>
 			</div>
 		</div>
 	</div>

@@ -580,17 +580,30 @@ then satisfy both signatures by itself — defeating the two-key rule without a 
 `seq` monotonicity rule (§5.1) stops *rollback* of the roster, not *replacement*.
 
 This format therefore carries optional **approver co-signatures on the roster**
-(`signatures.approvers`, §5.2), and the tool enforces the stronger policy when asked:
+(`signatures.approvers`, §5.2), and the tool enforces the stronger policy when asked.
+Co-signatures are attached **without key co-location** (UPD-RT U10): the release key
+signs, then each current approver adds one co-signature on their own machine:
 
 ```
-roster-sign --roster v2.json --key <release> --current-roster v1.json \
-            --approver-key <current approver> [--approver-key <second current approver>]
+# operator (release key only — no approver key ever loads next to it):
+roster-sign --roster v2.json --key <release> --current-roster v1.json
+
+# each current approver, on their own machine (repeat per approver until
+# the current roster's quorum is met; the last copy is the one to publish):
+roster-cosign --roster v2.json --current-roster v1.json \
+              --release-key <held release pub> --key <their private key> --yes
 ```
 
-- Co-signers MUST be members of the **current** roster (v1), at v1's quorum; `seq` MUST increase.
-  A new approver cannot co-sign the roster that adds them — they can co-sign the *next* one.
-- The tool refuses to write a roster that does not meet this when `--current-roster` is given.
-- `verify-roster --current-roster v1.json` evaluates it.
+- `roster-cosign` verifies BOTH rosters under the release key the approver holds,
+  refuses a `seq` that does not increase against the roster they hold, and refuses
+  a co-signing key that is not a **current** approver (v1) — at v1's quorum.
+  A new approver cannot co-sign the roster that adds them — they can co-sign the
+  *next* one.
+- `roster-sign --approver-key` (loading approver private keys into the same
+  process as the release key) is refused unless `--keys-colocated` is passed
+  explicitly — it exists only for a physical ceremony where every key is in the
+  room; it is never a convenience.
+- `verify-roster --current-roster v1.json` evaluates the result before publishing.
 - **Publishing a replacement is a step** (§8.2). The new roster is emitted as a step bundle with a
   manifest signed to the NEW roster's quorum — the wrapper counts a step's approver signatures
   against the roster the step establishes — and the key does not change. Published only as
@@ -629,6 +642,13 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 - Public halves are public: the release public key is pinned in the wrapper binary; approver
   public keys go into the roster (`roster-build --approvers FILE`, `key_id <64-hex>` per line).
 - Roster v1 is signed with `roster-sign --key release.pem --expect-key <release pub>`.
+- **Approver co-sign is content-bound (UPD-RT U9).** `co-sign` refuses to sign unless the
+  approver points it at `--content-dir` — their OWN checkout of the public repo, in which every
+  manifest file must match its sha256 + size and no extra file may exist — and types back the
+  core sha256 they reviewed as `--expect-digest`. `--previous-manifest` prints the per-file diff
+  against the last published release. **Never co-sign from a tree the release operator sent
+  you**: a digest handed over with a tree of their choosing is the exact attack the second key
+  exists to catch. Check out the public repo yourself, review there, sign there.
 - **Record roster v1's core digest** beside the key pin (UPD-RT U1). `roster-sign`'s dry run
   prints it (`core sha256 …`); it is `sha256("caw-approver-roster/v1:" + canonical core)`, the
   §5.4 recipe. In `gui/src-tauri/src/update/mod.rs`: `PINNED_ROSTER_DIGEST_HEX` = that digest,
@@ -682,6 +702,8 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | Small-order / non-canonical keys refused — builders, validators, verify, CLI keys (§2.3) | `weak_key_problem`, `SMALL_ORDER_KEYS`, `normalize_hex64`, `openssl_verify` | weak keys §7b: the universal-signature vector, end to end |
 | Release gate: real pins, fixture/contract key refused (UPD-RT U7) | `check_release_pins.sh` (run by `.github/workflows/release.yml`) | release gate §9b |
 | Roster replacement policy (§8.3)            | `cmd_roster_sign --current-roster`, `verify_roster(current_roster=…)` | roster §5, CLI §9     |
+| Roster co-signature without key co-location (UPD-RT U10): `roster-cosign` (one current approver, own machine, seq checked against `--current-roster`); `roster-sign --approver-key` refused without `--keys-colocated` | `cmd_roster_cosign`, `cmd_roster_sign` | hardening §9c |
+| Approver co-sign bound to content (UPD-RT U9): `--content-dir` mandatory (hash + size of every file, no extra files), per-file diff vs `--previous-manifest`, typed `--expect-digest` | `cmd_cosign`, `content_mismatches`, `manifest_file_diff` | CLI §9, hardening §9c |
 | Step-bundle index rules (§8.2)              | `validate_steps_index`                                  | step bundles §8b: index rules |
 | Chain walk on the issuing side (§8.2)       | `verify_step_chain` (each step under the previous step's key + roster; step 1 = anchor roster) | step bundles §8b: chain |
 | `steps-emit`: verify first, byte-exact copies, immutable steps (§8.1 step 7) | `cmd_steps_emit`, `atomic_write_bytes` | step bundles §8b: CLI |

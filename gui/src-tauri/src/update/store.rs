@@ -136,7 +136,12 @@ impl fmt::Display for TrustLost {
 }
 
 /// A notice the UI must keep showing. `ContentApplied` is deliberately not
-/// here: it is silent and emitted once, never persisted (plan §5).
+/// here: it is silent and emitted once, never persisted (plan §5). The two
+/// [`Notice::SecurityApplied`] / [`Notice::TrustLost`] states are the U8
+/// complements: event-only emissions die with an unmounted listener, so an
+/// applied security update (or a rotation adopted under one) and a lost
+/// trust store persist here until the user acknowledges them — a late-
+/// mounted UI still shows what happened while nothing was listening.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Notice {
@@ -146,6 +151,17 @@ pub enum Notice {
     /// A security update is pending: loud modal + sound + banner, at every
     /// start until it is installed.
     SecurityRequired { version: String },
+    /// A security update (content, or a rotation adopted) was applied.
+    /// A one-time calm acknowledgment — but one that survives the window
+    /// being closed when it happened: shown by the next mount until the
+    /// user acknowledges it (`ack_update_notice`), never nagged after.
+    SecurityApplied { version: String, rotated: bool },
+    /// The trust store of a baselined client is gone: every check refuses
+    /// until a human restores it (plan §2, U1). Persisted where the store
+    /// would be — a roster-less placeholder is still [`TrustLost`] on load,
+    /// never a fresh start — so the incident is loud in the UI, not only
+    /// in the log.
+    TrustLost,
 }
 
 /// What the UI layer receives — the event payload and the command result.
@@ -157,16 +173,24 @@ pub enum NoticeOut {
     /// Badge + text.
     NewVersion { version: String },
     /// Loud. `applied` distinguishes "pending — install now" from "was just
-    /// installed" (shown once, then cleared).
+    /// installed" (persisted until acknowledged, UPD-RT U8).
     SecurityRequired { version: String, applied: bool },
+    /// Loud: the trust store of a baselined client is gone and every check
+    /// refuses until a human restores it (UPD-RT U8, scope add — the
+    /// incident is UI-loud, not log-only).
+    TrustLost,
 }
 
 impl Notice {
     /// Does this pending notice still apply at `installed`? A notice for a
-    /// version the client already has is resolved.
+    /// version the client already has is resolved. The ack-class notices
+    /// never resolve this way — [`Notice::SecurityApplied`] names a version
+    /// that is installed by construction, and [`Notice::TrustLost`] has no
+    /// version at all: only an explicit acknowledgment clears either.
     pub fn resolved_at(&self, installed: Version) -> bool {
         let version = match self {
             Notice::NewVersion { version } | Notice::SecurityRequired { version } => version,
+            Notice::SecurityApplied { .. } | Notice::TrustLost => return false,
         };
         Version::parse(version).is_some_and(|v| v <= installed)
     }
@@ -322,6 +346,22 @@ pub fn held_roster(data_dir: &Path, store: &TrustStore) -> Option<Roster> {
         );
     }
     roster
+}
+
+/// The raw stored trust document when the store itself is refused — a
+/// baselined client whose primary and backup both hold no roster. The
+/// check persists the trust-lost notice into a roster-less placeholder
+/// (which [`load_trust`] still answers [`TrustLost`] on); this reads it
+/// back for the status surface and the ack. `None` when nothing readable
+/// remains: an ack then has nothing to edit and stays a no-op — trust is
+/// never rebuilt from the pin here (UPD-RT U1).
+pub fn lost_store(data_dir: &Path) -> Option<TrustStore> {
+    read_store(&trust_path(data_dir)).ok()
+}
+
+/// The notice persisted on a lost store, if any.
+pub fn lost_notice(data_dir: &Path) -> Option<Notice> {
+    lost_store(data_dir).and_then(|s| s.notice)
 }
 
 pub fn save_trust(data_dir: &Path, store: &TrustStore) -> Result<(), String> {
@@ -1082,5 +1122,62 @@ mod tests {
             serde_json::to_value(&out).unwrap(),
             serde_json::json!({"state": "security_required", "version": "0.1.10", "applied": true})
         );
+        // UPD-RT U8: the ack-class notices. Persisted, never auto-resolved,
+        // tagged like the rest so old and new stores load the same way.
+        let n = Notice::SecurityApplied {
+            version: "0.1.10".to_string(),
+            rotated: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&n).unwrap(),
+            serde_json::json!({"state": "security_applied", "version": "0.1.10", "rotated": true})
+        );
+        assert!(
+            !n.resolved_at(Version::new(0, 1, 10)),
+            "installed by construction — only an ack clears it"
+        );
+        let n = Notice::SecurityApplied {
+            version: "0.1.10".to_string(),
+            rotated: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&n).unwrap(),
+            serde_json::json!({"state": "security_applied", "version": "0.1.10", "rotated": false})
+        );
+        let n = Notice::TrustLost;
+        assert_eq!(
+            serde_json::to_value(&n).unwrap(),
+            serde_json::json!({"state": "trust_lost"})
+        );
+        assert!(
+            !n.resolved_at(Version::new(99, 0, 0)),
+            "no version resolves a lost store"
+        );
+    }
+
+    /// UPD-RT U8 (scope add): the trust-lost notice lives on a roster-less
+    /// placeholder store — readable by `lost_store`/`lost_notice` while
+    /// `load_trust` still refuses, and never mistaken for a trust rebuild.
+    #[test]
+    fn a_trust_lost_notice_is_read_back_from_the_placeholder_store() {
+        let dir = temp_dir("lost-notice");
+        let placeholder = TrustStore {
+            notice: Some(Notice::TrustLost),
+            ..TrustStore::default()
+        };
+        save_trust(&dir, &placeholder).unwrap();
+        assert_eq!(
+            lost_notice(&dir),
+            Some(Notice::TrustLost),
+            "the late-mounted UI reads the persisted incident"
+        );
+        assert_eq!(
+            lost_store(&dir).unwrap().roster,
+            None,
+            "the placeholder holds no roster — never a trust rebuild"
+        );
+        // Nothing persisted → none (an ack with no file is a no-op).
+        let empty = temp_dir("lost-notice-none");
+        assert_eq!(lost_notice(&empty), None);
     }
 }

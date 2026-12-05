@@ -788,7 +788,7 @@ p = cli("roster-build", "--approvers", work / "approvers.txt", "--current-roster
 check("roster-build: default seq = current + 1", p.returncode == 0 and json.loads((work / "roster-v2.json").read_text())["seq"] == 2,
       p.stderr)
 p = cli("roster-sign", "--roster", work / "roster-v2.json", "--key", key("release"), "--approver-key", key("carol"),
-        "--current-roster", work / "roster.json", "--out", work / "roster-v2-signed.json", "--yes")
+        "--keys-colocated", "--current-roster", work / "roster.json", "--out", work / "roster-v2-signed.json", "--yes")
 check("roster replacement co-signed by a non-CURRENT approver -> exit 2, nothing written",
       p.returncode == 2 and "not in the current roster" in p.stderr and not (work / "roster-v2-signed.json").exists())
 p = cli("roster-sign", "--roster", work / "roster-v2.json", "--key", key("release"),
@@ -796,7 +796,7 @@ p = cli("roster-sign", "--roster", work / "roster-v2.json", "--key", key("releas
 check("roster replacement without current-approver co-signature -> exit 2, nothing written",
       p.returncode == 2 and "required" in p.stderr and not (work / "roster-v2-signed.json").exists(), p.stderr)
 p = cli("roster-sign", "--roster", work / "roster-v2.json", "--key", key("release"), "--approver-key", key("alice"),
-        "--current-roster", work / "roster.json", "--out", work / "roster-v2-signed.json", "--yes")
+        "--keys-colocated", "--current-roster", work / "roster.json", "--out", work / "roster-v2-signed.json", "--yes")
 check("roster replacement co-signed by a current approver -> exit 0", p.returncode == 0, p.stderr)
 p = cli("verify-roster", "--roster", work / "roster-v2-signed.json", "--release-key", REL, "--current-roster", work / "roster.json")
 check("verify-roster with --current-roster -> exit 0", p.returncode == 0 and "seq 1 -> 2 increases" in p.stdout, p.stdout)
@@ -809,7 +809,7 @@ p = cli("sign", "--manifest", work / "manifest.json", "--key", key("release"), "
 check("sign without --yes: exit 0, file untouched, no key touched", p.returncode == 0 and "No key was touched" in p.stdout
       and (work / "manifest.json").read_bytes() == before, p.stdout + p.stderr)
 p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json", "--release-key", REL,
-        "--key", key("alice"), "--in-place", "--yes")
+        "--key", key("alice"), "--content-dir", content, "--in-place", "--yes")
 check("co-sign before sign -> exit 2", p.returncode == 2 and "no release signature" in p.stderr)
 p = cli("sign", "--manifest", work / "manifest.json", "--key", key("alice"), "--expect-key", REL, "--in-place", "--yes")
 check("sign with the wrong key -> exit 2, file untouched", p.returncode == 2 and (work / "manifest.json").read_bytes() == before,
@@ -817,16 +817,17 @@ check("sign with the wrong key -> exit 2, file untouched", p.returncode == 2 and
 p = cli("sign", "--manifest", work / "manifest.json", "--key", key("release"), "--expect-key", REL, "--in-place", "--yes")
 check("sign --yes -> exit 0", p.returncode == 0, p.stderr)
 p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json", "--release-key", pub("bob"),
-        "--key", key("alice"), "--in-place", "--yes")
+        "--key", key("alice"), "--content-dir", content, "--in-place", "--yes")
 check("co-sign with a --release-key that is not the signer -> exit 2", p.returncode == 2
       and "does not verify under --release-key" in p.stderr, p.stderr)
 p = cli("sign", "--manifest", work / "manifest.json", "--key", key("release"), "--in-place", "--yes")
 check("re-signing an already signed manifest -> exit 2", p.returncode == 2 and "already has a release signature" in p.stderr)
+M1_DIGEST = up.core_digest(M, up.document_core(json.loads((work / "manifest.json").read_text())))
 p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json", "--release-key", REL,
-        "--key", key("carol"), "--in-place", "--yes")
+        "--key", key("carol"), "--content-dir", content, "--expect-digest", M1_DIGEST, "--in-place", "--yes")
 check("co-sign by a non-roster key -> exit 2", p.returncode == 2 and "not in the roster" in p.stderr)
 p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json", "--release-key", REL,
-        "--key", key("bob"), "--in-place", "--yes")
+        "--key", key("bob"), "--content-dir", content, "--expect-digest", M1_DIGEST, "--in-place", "--yes")
 check("co-sign --yes -> exit 0, quorum MET reported", p.returncode == 0 and "quorum MET" in p.stdout, p.stdout + p.stderr)
 p = cli("verify", "--manifest", work / "manifest.json", "--roster", work / "roster.json", "--release-key", REL,
         "--allowlist", work / "allowlist.txt", "--content-dir", content)
@@ -899,6 +900,119 @@ if shutil.which("bash"):
     check("a pin declared twice -> exit 1", p.returncode == 1 and "exactly once" in p.stdout, p.stdout + p.stderr)
 else:
     skip("release gate", "bash not available")
+
+# -----------------------------------------------------------------------------
+# 9c. pre-key-ops hardening (UPD-RT U9: co-sign bound to content; U10:
+# roster co-signature without key co-location)
+# -----------------------------------------------------------------------------
+print("\n== hardening U9/U10 ==")
+# U10: roster-sign keeps release and approver private keys apart.
+p = cli("roster-sign", "--roster", work / "roster-v2.json", "--key", key("release"),
+        "--approver-key", key("alice"), "--current-roster", work / "roster.json",
+        "--out", work / "roster-colocated.json", "--yes")
+check("U10: roster-sign --approver-key without --keys-colocated -> exit 2, nothing written",
+      p.returncode == 2 and "roster-cosign" in p.stderr and "--keys-colocated" in p.stderr
+      and not (work / "roster-colocated.json").exists(), p.stderr + p.stdout)
+
+# The distributed path: a release-signed replacement, co-signed by a current
+# approver on "their own machine" (a second CLI process).
+p = cli("roster-build", "--approvers", work / "approvers.txt", "--current-roster", work / "roster.json",
+        "--release-key", REL, "--out", work / "roster-v2-dist.json")
+check("U10: replacement roster built", p.returncode == 0, p.stderr)
+p = cli("roster-sign", "--roster", work / "roster-v2-dist.json", "--key", key("release"),
+        "--in-place", "--yes")
+check("U10: release key signs the replacement, no approver keys loaded", p.returncode == 0
+      and json.loads((work / "roster-v2-dist.json").read_text())["signatures"]["approvers"] == []
+      and json.loads((work / "roster-v2-dist.json").read_text())["signatures"]["release"]["key"] == REL,
+      p.stderr)
+p = cli("roster-cosign", "--roster", work / "roster-v2-dist.json", "--current-roster", work / "roster.json",
+        "--release-key", REL, "--key", key("carol"), "--in-place", "--yes")
+check("U10: roster-cosign by a non-CURRENT approver -> exit 2, nothing written",
+      p.returncode == 2 and "not in the CURRENT roster" in p.stderr
+      and json.loads((work / "roster-v2-dist.json").read_text())["signatures"]["approvers"] == [],
+      p.stderr + p.stdout)
+before_dist = (work / "roster-v2-dist.json").read_bytes()
+p = cli("roster-cosign", "--roster", work / "roster-v2-dist.json", "--current-roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--in-place")
+check("U10: roster-cosign dry run: exit 0, file untouched, no key touched",
+      p.returncode == 0 and "DRY RUN" in p.stdout and (work / "roster-v2-dist.json").read_bytes() == before_dist,
+      p.stdout + p.stderr)
+p = cli("roster-cosign", "--roster", work / "roster-v2-dist.json", "--current-roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--in-place", "--yes")
+check("U10: roster-cosign by a current approver -> exit 0, quorum MET",
+      p.returncode == 0 and "quorum MET" in p.stdout
+      and len(json.loads((work / "roster-v2-dist.json").read_text())["signatures"]["approvers"]) == 1,
+      p.stdout + p.stderr)
+p = cli("verify-roster", "--roster", work / "roster-v2-dist.json", "--release-key", REL,
+        "--current-roster", work / "roster.json")
+check("U10: verify-roster accepts the distributed co-signature (seq 1 -> 2)",
+      p.returncode == 0 and "seq 1 -> 2 increases" in p.stdout, p.stdout + p.stderr)
+p = cli("roster-cosign", "--roster", work / "roster.json", "--current-roster", work / "roster-v2-dist.json",
+        "--release-key", REL, "--key", key("alice"), "--in-place", "--yes")
+check("U10: roster-cosign refuses a seq that does not increase -> exit 2",
+      p.returncode == 2 and "does not exceed the current roster's seq" in p.stderr, p.stderr)
+p = cli("roster-build", "--approvers", work / "approvers.txt", "--seq", "7",
+        "--out", work / "roster-unsigned.json")
+p = cli("roster-cosign", "--roster", work / "roster-unsigned.json", "--current-roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--in-place", "--yes")
+check("U10: roster-cosign refuses an UNSIGNED roster -> exit 2",
+      p.returncode == 2 and "has no release signature" in p.stderr, p.stderr)
+
+# U9: the co-signature is bound to content the approver hashed themselves.
+p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--in-place", "--yes")
+check("U9: co-sign without --content-dir -> exit 2 (argparse required)",
+      p.returncode == 2 and "content-dir" in p.stderr, p.stderr + p.stdout)
+p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--content-dir", content,
+        "--expect-digest", "00" * 32, "--in-place", "--yes")
+check("U9: a --expect-digest that is not the core sha256 -> exit 2",
+      p.returncode == 2 and "is not this manifest's core sha256" in p.stderr, p.stderr + p.stdout)
+p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--content-dir", content,
+        "--in-place", "--yes")
+check("U9: --yes without --expect-digest -> exit 2",
+      p.returncode == 2 and "--expect-digest is required" in p.stderr, p.stderr + p.stdout)
+(work / "content" / "rules" / "extra.txt").write_text("planted\n")
+p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--content-dir", content,
+        "--expect-digest", M1_DIGEST, "--in-place", "--yes")
+check("U9: an extra file in the tree -> exit 2, nothing signed",
+      p.returncode == 2 and "extra file not in the manifest" in p.stderr
+      and [s["key_id"] for s in json.loads((work / "manifest.json").read_text())["signatures"]["approvers"]] == ["bob"],
+      p.stderr + p.stdout)
+(work / "content" / "rules" / "extra.txt").unlink()
+p = cli("co-sign", "--manifest", work / "manifest.json", "--roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--content-dir", work,
+        "--expect-digest", M1_DIGEST, "--in-place", "--yes")
+check("U9: the whole checkout (roster, manifests, keys) is not the content tree -> exit 2",
+      p.returncode == 2 and "extra file not in the manifest" in p.stderr, p.stderr)
+
+# A v2 content change, reviewed as a diff against the published v1.
+(work / "content" / "rules" / "us-az" / "rules.json").write_bytes(b'{"z":2}')
+p = cli("manifest-build", "--content-dir", content, "--allowlist", work / "allowlist.txt",
+        "--version", "0.1.11", "--issued-at", ISSUED, "--out", work / "manifest-v2.json")
+p = cli("sign", "--manifest", work / "manifest-v2.json", "--key", key("release"),
+        "--in-place", "--yes")
+check("U9: v2 manifest release-signed for the diff review", p.returncode == 0, p.stderr)
+before_v2 = (work / "manifest-v2.json").read_bytes()
+p = cli("co-sign", "--manifest", work / "manifest-v2.json", "--roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--content-dir", content,
+        "--previous-manifest", work / "manifest.json", "--in-place")
+check("U9: dry run shows the per-file diff vs the previous published manifest + the digest to type back",
+      p.returncode == 0 and "~ rules/us-az/rules.json" in p.stdout
+      and "type this back as --expect-digest" in p.stdout
+      and (work / "manifest-v2.json").read_bytes() == before_v2, p.stdout + p.stderr)
+M2_DIGEST = up.core_digest(M, up.document_core(json.loads((work / "manifest-v2.json").read_text())))
+p = cli("co-sign", "--manifest", work / "manifest-v2.json", "--roster", work / "roster.json",
+        "--release-key", REL, "--key", key("alice"), "--content-dir", content,
+        "--previous-manifest", work / "manifest.json", "--expect-digest", M2_DIGEST,
+        "--in-place", "--yes")
+check("U9: the typed digest + matching tree -> exit 0, content-bound co-signature",
+      p.returncode == 0 and "content-bound" in p.stdout and "quorum MET" in p.stdout
+      and len(json.loads((work / "manifest-v2.json").read_text())["signatures"]["approvers"]) == 1,
+      p.stdout + p.stderr)
+(work / "content" / "rules" / "us-az" / "rules.json").write_bytes(b'{"z":1}')
 
 # -----------------------------------------------------------------------------
 # 10. cross-check against the operator chunk tool this scheme mirrors

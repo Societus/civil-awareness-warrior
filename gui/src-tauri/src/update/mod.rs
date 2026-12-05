@@ -217,7 +217,9 @@ fn report(installed: &Version, outcome: Outcome, notice: Option<NoticeOut>) -> C
 ///
 /// Either pin missing → [`Outcome::NotConfigured`], nothing fetched. A
 /// baselined client whose trust store is gone → [`Outcome::Refused`] with
-/// [`store::TrustLost`]'s reason, nothing fetched, nothing written.
+/// [`store::TrustLost`]'s reason, nothing fetched; the ONE write such a
+/// loss makes is the trust-lost notice placeholder (U8) — a roster-less
+/// document [`store::load_trust`] still refuses, never a rebuilt store.
 pub async fn run_check(
     data_dir: &Path,
     base_url: &str,
@@ -231,12 +233,24 @@ pub async fn run_check(
         Ok(trust) => trust,
         Err(lost) => {
             store::log_line(data_dir, &format!("REFUSED {lost}; keeping {installed}"));
+            // UPD-RT U8 (scope add): trust-lost is loud in the UI, not only
+            // in the log. The notice persists into a roster-less placeholder
+            // — one `load_trust` still answers TrustLost on, so this is
+            // never a trust rebuild — and re-shows at every start until the
+            // store is restored or the user acknowledges it.
+            let placeholder = TrustStore {
+                notice: Some(Notice::TrustLost),
+                ..TrustStore::default()
+            };
+            let _ = store::save_trust(data_dir, &placeholder);
+            let notice = NoticeOut::TrustLost;
+            on_notice(&notice);
             return report(
                 &installed,
                 Outcome::Refused {
                     detail: lost.to_string(),
                 },
-                None,
+                Some(notice),
             );
         }
     };
@@ -924,6 +938,13 @@ async fn act_on(
             // loaded (same version), so the trust store is the only write.
             commit_trust(trust, manifest);
             trust.last_refusal = None;
+            // UPD-RT U8: the rotation notice persists with the store — a
+            // tray-resident app whose window was closed at check time still
+            // shows it on the next mount, until acknowledged.
+            trust.notice = Some(Notice::SecurityApplied {
+                version: manifest.version.to_string(),
+                rotated: true,
+            });
             if let Err(e) = store::save_trust(data_dir, trust) {
                 store::log_line(
                     data_dir,
@@ -1001,7 +1022,14 @@ async fn act_on(
                 };
             let rotated = manifest.new_release_key.is_some();
             commit_trust(trust, manifest);
-            trust.notice = None;
+            // UPD-RT U8: a security apply is announced from the persisted
+            // store — shown by a late-mounted UI until acknowledged. A quiet
+            // apply stays silent and clears whatever notice was pending
+            // (its version is installed by construction).
+            trust.notice = manifest.security.then(|| Notice::SecurityApplied {
+                version: pointer.version.clone(),
+                rotated,
+            });
             trust.last_refusal = None;
             if let Err(e) = store::save_trust(data_dir, trust) {
                 // Content is live but trust did not advance: the next check
@@ -1155,7 +1183,10 @@ fn pending_notice(
     Some(out)
 }
 
-/// A pending notice as the UI layer receives it (not yet applied).
+/// A pending notice as the UI layer receives it (not yet applied). The
+/// ack-class notices surface through the same `security_required` shape the
+/// component already renders for applied events — and `trust_lost` as its
+/// own state the UI renders loud.
 fn to_notice_out(notice: &Notice) -> NoticeOut {
     match notice {
         Notice::NewVersion { version } => NoticeOut::NewVersion {
@@ -1165,7 +1196,33 @@ fn to_notice_out(notice: &Notice) -> NoticeOut {
             version: version.clone(),
             applied: false,
         },
+        Notice::SecurityApplied { version, .. } => NoticeOut::SecurityRequired {
+            version: version.clone(),
+            applied: true,
+        },
+        Notice::TrustLost => NoticeOut::TrustLost,
     }
+}
+
+/// The user acknowledged the persisted applied / trust-lost notice (the
+/// notice dialog's OK button). Pending loud notices are deliberately not
+/// ackable this way — plan §5 keeps them loud at every start until the
+/// security update is installed. On a lost store the ack edits the
+/// roster-less placeholder in place; trust is never rebuilt from the pin.
+fn ack_notice(data_dir: &Path) -> Result<(), String> {
+    let mut trust = match store::load_trust(data_dir) {
+        Ok(trust) => trust,
+        Err(_) => store::lost_store(data_dir)
+            .ok_or_else(|| "no readable trust store — nothing to acknowledge".to_string())?,
+    };
+    if matches!(
+        trust.notice,
+        Some(Notice::SecurityApplied { .. }) | Some(Notice::TrustLost)
+    ) {
+        trust.notice = None;
+        store::save_trust(data_dir, &trust)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,6 +1305,11 @@ pub fn init(app: &AppHandle) {
         Ok(trust) => trust,
         Err(lost) => {
             store::log_line(&data_dir, &lost.to_string());
+            // The check at +15s re-emits this; here it goes out early so the
+            // first frame already carries the incident (U8, scope add).
+            if let Some(notice) = store::lost_notice(&data_dir) {
+                let _ = app.emit(NOTICE_EVENT, to_notice_out(&notice));
+            }
             TrustStore::default()
         }
     };
@@ -1320,12 +1382,26 @@ pub async fn check_for_updates(app: AppHandle) -> Result<CheckReport, String> {
 }
 
 /// The notice currently pending (what the event will carry), for the UI's
-/// first render.
+/// first render. A lost store answers with the trust-lost notice the check
+/// persisted — the incident must reach a late-mounted UI too.
 #[tauri::command]
 pub fn get_update_notice(app: AppHandle) -> Option<NoticeOut> {
     let data_dir = data_dir_of(&app).ok()?;
-    let trust = store::load_trust(&data_dir).unwrap_or_default();
-    pending_notice(&trust, &store::installed_version(&data_dir), &mut |_| {})
+    let installed = store::installed_version(&data_dir);
+    let trust = match store::load_trust(&data_dir) {
+        Ok(trust) => trust,
+        Err(_) => return store::lost_notice(&data_dir).map(|n| to_notice_out(&n)),
+    };
+    pending_notice(&trust, &installed, &mut |_| {})
+}
+
+/// The notice dialog's OK button: acknowledge the persisted applied /
+/// trust-lost notice. No-op for pending loud notices (plan §5) and when
+/// there is nothing persisted to acknowledge.
+#[tauri::command]
+pub fn ack_update_notice(app: AppHandle) -> Result<(), String> {
+    let data_dir = data_dir_of(&app)?;
+    ack_notice(&data_dir)
 }
 
 /// The last check's report.

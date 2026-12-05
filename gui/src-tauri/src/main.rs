@@ -175,6 +175,7 @@ fn main() {
             contributor::quit_app,
             update::check_for_updates,
             update::get_update_notice,
+            update::ack_update_notice,
             update::get_update_status
         ])
         .build(tauri::generate_context!())

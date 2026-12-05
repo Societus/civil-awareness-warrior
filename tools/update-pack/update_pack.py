@@ -297,6 +297,15 @@ def normalize_hex64(text, what):
     return text
 
 
+def normalize_digest_hex(text, what):
+    """A core sha256 accepted from the command line (--expect-digest): shape
+    only — it is a digest to compare, never a key, so the weak-point check
+    does not apply (an all-zero digest is merely a wrong answer)."""
+    if not isinstance(text, str) or not HEX64_RE.match(text):
+        raise ToolError(f"{what} must be 64 lowercase hex chars (a core sha256)")
+    return text
+
+
 def parse_version(version):
     """Strict X.Y.Z -> (major, minor, patch). Ordering = tuple ordering."""
     m = VERSION_RE.match(version) if isinstance(version, str) else None
@@ -1504,6 +1513,69 @@ def cmd_sign(args):
     return 0
 
 
+def content_mismatches(core, content_dir):
+    """UPD-RT U9 (co-sign --content-dir): bind the co-signature to content the
+    approver hashed THEMSELVES. Every manifest file must exist in the tree as
+    a regular file with exactly the manifest's sha256 + size, and the tree
+    must hold no file the manifest does not name — so a digest handed over by
+    the release operator can never stand in for the tree it claims to
+    describe. Returns the problem list; empty means the checkout is bound."""
+    root = Path(content_dir)
+    if not root.is_dir():
+        return [f"--content-dir {root} is not a directory"]
+    problems = []
+    named = set()
+    for entry in core["files"]:
+        p = root.joinpath(*entry["path"].split("/"))
+        named.add(entry["path"])
+        if p.is_symlink() or not p.is_file():
+            problems.append(f"file missing or not a regular file: {entry['path']}")
+            continue
+        digest = hashlib.sha256()
+        size = 0
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+                size += len(chunk)
+        if digest.hexdigest() != entry["sha256"] or size != entry["size"]:
+            problems.append(f"content does not match the manifest: {entry['path']}")
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel not in named:
+            problems.append(f"extra file not in the manifest: {rel}")
+    return problems
+
+
+def manifest_file_diff(core, previous_doc):
+    """UPD-RT U9: what an approver reads before co-signing — the per-file
+    diff against the previous published manifest. Purely structural (path,
+    sha256, size); `previous_doc` is structurally validated by the caller,
+    and that it is the manifest actually published is the approver's own
+    responsibility (fetch it from the release channel, not from the
+    operator's hands)."""
+    prev = {f["path"]: f for f in document_core(previous_doc)["files"]}
+    now = {f["path"]: f for f in core["files"]}
+    lines = []
+    added = changed = 0
+    for path in sorted(now):
+        f = now[path]
+        if path not in prev:
+            added += 1
+            lines.append(f"  + {path}  ({f['size']} bytes, new)")
+        elif prev[path]["sha256"] != f["sha256"] or prev[path]["size"] != f["size"]:
+            changed += 1
+            lines.append(f"  ~ {path}  ({prev[path]['size']} -> {f['size']} bytes)")
+    removed = [path for path in sorted(prev) if path not in now]
+    for path in removed:
+        lines.append(f"  - {path}  (removed)")
+    unchanged = len(now) - added - changed
+    header = (f"{len(now)} file(s): {unchanged} unchanged, {added} new, "
+              f"{changed} changed, {len(removed)} removed")
+    return header, lines
+
+
 def cmd_cosign(args):
     doc = load_json_document(args.manifest)
     probs = validate_manifest_document(doc)
@@ -1528,17 +1600,53 @@ def cmd_cosign(args):
     if rcore is None:
         raise ToolError(f"{args.roster} is not trusted under --release-key {release_key}: "
                         f"{'; '.join(roster_problems)} — refusing to co-sign")
+
+    # UPD-RT U9: a co-signature is only worth the bytes the approver actually
+    # hashed — in their OWN checkout, never in a tree the release operator
+    # handed over. Both passes show the same review surface; only --yes is
+    # gated on it.
+    problems = content_mismatches(core, args.content_dir)
+    previous = None
+    if args.previous_manifest:
+        previous = load_json_document(args.previous_manifest)
+        probs = validate_manifest_document(previous)
+        if probs:
+            raise ToolError(f"{args.previous_manifest} is not a valid manifest document:\n  "
+                            + "\n  ".join(probs))
+    diff_header, diff_lines = (manifest_file_diff(core, previous)
+                               if previous is not None else (None, []))
     check_key_file(args.key, args.allow_loose_key)
     out = resolve_output(args, args.manifest)
     digest = core_digest(MANIFEST_SCHEMA, core)
+    expect = normalize_digest_hex(args.expect_digest, "--expect-digest") if args.expect_digest else None
+    print(f"release signature verified; roster seq {rcore['seq']} "
+          f"({len(rcore['approvers'])} approver(s), quorum "
+          f"{required_approver_signatures(len(rcore['approvers']))})")
+    if previous is not None:
+        print(f"diff vs the previous published manifest — {diff_header}")
+        for line in diff_lines or ["  (no differences)"]:
+            print(line)
+    else:
+        print("no --previous-manifest given: no per-file diff shown (pass the currently "
+              "published manifest to review the changes against)")
+    print(f"content in --content-dir {args.content_dir}: "
+          + ("every file matches its sha256 + size; no extra files"
+             if not problems else f"{len(problems)} problem(s):\n  " + "\n  ".join(problems)))
     if not args.yes:
-        print(f"DRY RUN — release signature verified; roster seq {rcore['seq']} "
-              f"({len(rcore['approvers'])} approver(s), quorum "
-              f"{required_approver_signatures(len(rcore['approvers']))})\n"
-              f"core sha256 (confirm this is what you reviewed): {digest}\n"
+        print(f"DRY RUN — core sha256 (type this back as --expect-digest when you sign): {digest}\n"
               f"would co-sign with {args.key} (key ID looked up from the roster) -> {out}\n"
-              f"Re-run with --yes. No key was touched; nothing was written.")
+              f"Re-run with --yes --expect-digest <that digest>. No key was touched; nothing was written.")
         return 0
+    if expect is None:
+        raise ToolError("--expect-digest is required to co-sign: type the core sha256 you reviewed "
+                        "(the dry run prints it) — a signature over bytes you never hashed is worth "
+                        "nothing")
+    if expect != digest:
+        raise ToolError(f"--expect-digest {expect} is not this manifest's core sha256 ({digest}) — "
+                        f"refusing to co-sign")
+    if problems:
+        raise ToolError("your --content-dir does not match the manifest — an approver co-signs only "
+                        "content they hashed in their own checkout:\n  " + "\n  ".join(problems))
     pub = derive_public_key_hex(args.key)
     members = [a["key_id"] for a in rcore["approvers"] if a["key"] == pub]
     if not members:
@@ -1553,6 +1661,8 @@ def cmd_cosign(args):
              else f"needs {required - len(valid)} more approver signature(s)")
     atomic_write_text(out, render_document(doc))
     print(f"approver '{members[0]}' ({pub}) co-signed; core sha256 {digest}\n"
+          f"content-bound: {len(core['files'])} file(s) hashed in {args.content_dir}"
+          + (f"; diff vs previous — {diff_header}" if previous is not None else "") + "\n"
           f"valid approver signatures: {len(valid)} of {required} required — {state}\n"
           f"written: {out}")
     return 0
@@ -1595,6 +1705,18 @@ def cmd_roster_build(args):
 
 
 def cmd_roster_sign(args):
+    # UPD-RT U10: this was the only path that could attach roster
+    # co-signatures — one process holding the release key AND the current
+    # approvers' private keys. A stolen release key must not drag the
+    # approvers' keys into the same machine, so co-location is an explicit
+    # exception, never a convenience.
+    if args.approver_key and not args.keys_colocated:
+        raise ToolError(
+            "--approver-key on roster-sign loads other approvers' PRIVATE keys into the same "
+            "process as the release key — the key co-location UPD-RT U10 forbids (one compromised "
+            "machine would hold every signature that matters). Each approver co-signs on their own "
+            "machine with `roster-cosign`; only if this is genuinely one physical ceremony with all "
+            "keys in the room, pass --keys-colocated explicitly.")
     doc = load_json_document(args.roster)
     probs = validate_roster_document(doc)
     if probs:
@@ -1647,6 +1769,80 @@ def cmd_roster_sign(args):
     atomic_write_text(out, render_document(doc))
     print(f"roster release signature recorded (key {pub}); core sha256 {digest}\n"
           f"approver co-signatures: {len(doc['signatures']['approvers'])}\nwritten: {out}")
+    return 0
+
+
+def cmd_roster_cosign(args):
+    """UPD-RT U10: the distributed counterpart to roster-sign's co-signature
+    half. ONE approver, on their OWN machine, appends ONE co-signature to a
+    release-signed replacement roster — after checking, under the release key
+    they already hold, that the replacement really is release-signed and that
+    its seq increases against the CURRENT roster they hold. The co-signing
+    key must belong to a CURRENT approver (a new approver cannot approve the
+    roster that adds them). The last co-signature's copy reports quorum MET
+    and is the one to publish; `verify-roster --current-roster` re-checks it."""
+    doc = load_json_document(args.roster)
+    probs = validate_roster_document(doc)
+    if probs:
+        raise ToolError(f"{args.roster} is not a valid roster document:\n  " + "\n  ".join(probs))
+    if doc["signatures"]["release"] is None:
+        raise ToolError(f"{args.roster} has no release signature — roster-cosign adds approver "
+                        f"co-signatures to a release-signed roster (the release key signs first)")
+    current = load_json_document(args.current_roster)
+    probs = validate_roster_document(current)
+    if probs:
+        raise ToolError(f"{args.current_roster} is not a valid roster document:\n  "
+                        + "\n  ".join(probs))
+    release_key = normalize_hex64(args.release_key, "--release-key")
+    problems = []
+    core = _check_roster_release(doc, release_key, lambda t: None, problems.append)
+    if core is None:
+        raise ToolError(f"{args.roster} is not trusted under --release-key {release_key}: "
+                        f"{'; '.join(problems)} — refusing to co-sign")
+    problems = []
+    ccore = _check_roster_release(current, release_key, lambda t: None, problems.append)
+    if ccore is None:
+        raise ToolError(f"{args.current_roster} is not trusted under --release-key {release_key}: "
+                        f"{'; '.join(problems)} — refusing to co-sign (co-sign only a roster that "
+                        f"replaces the one YOU hold)")
+    if core["seq"] <= ccore["seq"]:
+        raise ToolError(f"seq {core['seq']} does not exceed the current roster's seq {ccore['seq']} — "
+                        f"the wrapper refuses a non-increasing seq; refusing to co-sign")
+    check_key_file(args.key, args.allow_loose_key)
+    expect = normalize_hex64(args.expect_key, "--expect-key") if args.expect_key else None
+    out = resolve_output(args, args.roster)
+    digest = core_digest(ROSTER_SCHEMA, core)
+    payload = signed_string(ROSTER_SCHEMA, core).encode("utf-8")
+    valid, _ = check_approver_signatures(payload, doc["signatures"]["approvers"], ccore)
+    required = required_approver_signatures(len(ccore["approvers"]))
+    if not args.yes:
+        print(f"DRY RUN — release signature verified under the held key; roster seq "
+              f"{ccore['seq']} -> {core['seq']} ({len(core['approvers'])} approver(s), quorum "
+              f"{required_approver_signatures(len(core['approvers']))})\n"
+              f"current co-signatures so far: {len(valid)} of {required} required\n"
+              f"core sha256 (confirm this is the roster you reviewed): {digest}\n"
+              f"would co-sign with {args.key} (key ID looked up from the CURRENT roster)"
+              + (f" (expected public key {expect})" if expect else "") + f" -> {out}\n"
+              f"Re-run with --yes. No key was touched; nothing was written.")
+        return 0
+    pub = derive_public_key_hex(args.key)
+    members = [a["key_id"] for a in ccore["approvers"] if a["key"] == pub]
+    if not members:
+        raise ToolError(f"the co-signing key ({pub}) is not in the CURRENT roster (seq "
+                        f"{ccore['seq']}) — only a current approver can approve a replacement (a "
+                        f"new approver co-signs the NEXT roster); nothing written")
+    add_approver_signature(doc, ROSTER_SCHEMA, args.key, members[0], args.allow_loose_key)
+    valid, aprops = check_approver_signatures(payload, doc["signatures"]["approvers"], ccore)
+    for p in aprops:
+        print(f"warning: existing co-signature problem: {p}")
+    state = ("quorum MET — this copy is the one to publish"
+             if len(valid) >= required
+             else f"needs {required - len(valid)} more current-approver co-signature(s) before it "
+                  f"can be published")
+    atomic_write_text(out, render_document(doc))
+    print(f"approver '{members[0]}' ({pub}) co-signed the replacement roster; core sha256 {digest}\n"
+          f"valid co-signatures from current approvers: {len(valid)} of {required} required — {state}\n"
+          f"written: {out}")
     return 0
 
 
@@ -1745,10 +1941,20 @@ def build_parser():
     _add_signing_args(p)
     p.set_defaults(func=cmd_sign)
 
-    p = sub.add_parser("co-sign", help="add an APPROVER signature to a release-signed manifest")
+    p = sub.add_parser("co-sign", help="add an APPROVER signature to a release-signed manifest — "
+                                       "content-bound: your OWN checkout must match, and you type the "
+                                       "digest you reviewed (UPD-RT U9)")
     p.add_argument("--manifest", required=True)
     p.add_argument("--roster", required=True, help="signed roster (looks up the key ID; quorum report)")
     p.add_argument("--release-key", required=True, help="pinned release public key (64 hex)")
+    p.add_argument("--content-dir", required=True,
+                   help="the approver's OWN checkout of the content: every file's sha256 + size must "
+                        "match the manifest and the tree must hold no extra file. NEVER a tree the "
+                        "release operator sent you — check out the public repo yourself")
+    p.add_argument("--previous-manifest",
+                   help="the last PUBLISHED manifest — prints the per-file diff against it")
+    p.add_argument("--expect-digest",
+                   help="the core sha256 you reviewed, typed by hand — required to actually sign")
     _add_signing_args(p)
     p.set_defaults(func=cmd_cosign)
 
@@ -1762,12 +1968,29 @@ def build_parser():
     p.add_argument("--out", help="write here (default: stdout)")
     p.set_defaults(func=cmd_roster_build)
 
-    p = sub.add_parser("roster-sign", help="add the RELEASE key signature (+ optional approver co-signatures) to a roster")
+    p = sub.add_parser("roster-sign", help="add the RELEASE key signature to a roster (+ approver "
+                                           "co-signatures only with --keys-colocated — prefer roster-cosign)")
     p.add_argument("--roster", required=True)
-    p.add_argument("--approver-key", action="append", default=[], help="approver private key to co-sign with (repeatable)")
+    p.add_argument("--approver-key", action="append", default=[],
+                   help="approver private key to co-sign with (repeatable; REQUIRES --keys-colocated "
+                        "— each approver should co-sign on their own machine with roster-cosign)")
     p.add_argument("--current-roster", help="roster being replaced: co-signers must be CURRENT approvers at quorum")
+    p.add_argument("--keys-colocated", action="store_true",
+                   help="explicitly acknowledge that approver private keys sit in this process next "
+                        "to the release key (UPD-RT U10)")
     _add_signing_args(p)
     p.set_defaults(func=cmd_roster_sign)
+
+    p = sub.add_parser("roster-cosign", help="add ONE current-approver co-signature to a "
+                                             "release-signed roster — one approver, own machine (UPD-RT U10)")
+    p.add_argument("--roster", required=True, help="the release-signed replacement roster")
+    p.add_argument("--current-roster", required=True,
+                   help="the roster YOU hold that this replaces: its seq must be lower, and your "
+                        "key must be one of ITS approvers")
+    p.add_argument("--release-key", required=True,
+                   help="release public key (64 hex) both rosters must verify under")
+    _add_signing_args(p)
+    p.set_defaults(func=cmd_roster_cosign)
 
     p = sub.add_parser("verify", help="verify a manifest: structure, release sig, roster, approver quorum")
     p.add_argument("--manifest", required=True)

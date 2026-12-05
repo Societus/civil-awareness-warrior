@@ -402,9 +402,15 @@ async fn a_security_update_is_loud_once_and_then_clear() {
         }]
     );
     assert_eq!(report.notice, notices.first().cloned());
-    assert!(
-        store::load_trust(&dir).unwrap().notice.is_none(),
-        "installed → no longer pending"
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        // UPD-RT U8: applied is no longer event-only — it persists (until
+        // acknowledged) instead of vanishing with the window that saw it.
+        Some(Notice::SecurityApplied {
+            version: "0.1.10".to_string(),
+            rotated: false
+        }),
+        "no longer pending — but persisted until acknowledged"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -463,7 +469,8 @@ async fn a_pending_security_update_stays_loud_until_it_installs() {
         "shown again until installed"
     );
 
-    // Fixed host: applied, loud once with applied=true, then clear.
+    // Fixed host: applied, loud once with applied=true — and the applied
+    // state persists until acknowledged (UPD-RT U8).
     let host = Host::new()
         .manifest(&V_0_1_9, "manifest_0.1.10_security.json")
         .roster("roster_v1_k1.json")
@@ -477,7 +484,13 @@ async fn a_pending_security_update_stays_loud_until_it_installs() {
             applied: true
         }]
     );
-    assert!(store::load_trust(&dir).unwrap().notice.is_none());
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityApplied {
+            version: "0.1.10".to_string(),
+            rotated: false
+        })
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -645,14 +658,26 @@ async fn a_lost_trust_store_is_refused_never_rebaselined_and_never_falls_back_to
         "{:?}",
         report.outcome
     );
-    assert!(notices.is_empty());
+    assert_eq!(
+        notices,
+        vec![NoticeOut::TrustLost],
+        "U8 (scope add): the incident is loud, not log-only"
+    );
     assert!(
         fetcher.requested.lock().unwrap().is_empty(),
         "nothing fetched: the pin is never consulted for a lost store"
     );
+    // UPD-RT U8 (scope add): the ONE write a loss makes is the notice
+    // placeholder — no key, no roster, and `load_trust` refuses it exactly
+    // like the absence did, so it is never a fresh store to mistake for a
+    // reset and the pin cannot come back through it.
     assert!(
-        !store::trust_path(&dir).exists(),
-        "a loss writes nothing — no fresh store to mistake for a reset"
+        store::load_trust(&dir).is_err(),
+        "the placeholder is still TrustLost"
+    );
+    assert_eq!(
+        serde_json::to_value(store::lost_store(&dir).unwrap()).unwrap(),
+        serde_json::json!({"notice": {"state": "trust_lost"}})
     );
     assert_eq!(store::installed_version(&dir), Version::new(0, 1, 11));
     assert!(!store::content_root(&dir).join("v0.1.13").exists());
@@ -2107,6 +2132,206 @@ async fn a_rotation_at_the_installed_version_adopts_the_key_only() {
         "content untouched"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U8: the applied-security notice is persisted, not event-only. A
+/// check that applies while nothing is listening (window closed, tray-only)
+/// still surfaces the notice to a UI that mounts afterwards — that is the
+/// bootstrap `get_update_notice` answers with — and stays surfaced at every
+/// later check until the user acknowledges it.
+#[tokio::test]
+async fn an_applied_security_notice_survives_no_listener_until_acked() {
+    let dir = temp_dir("applied-no-listener");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10_security.json")
+        .roster("roster_v1_k1.json")
+        .content_of("0.1.10", "manifest_0.1.10_security.json");
+    // The check runs with NO listener: every emission dies in the void.
+    let fetcher = host.build();
+    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    assert_eq!(applied(&report), ("0.1.10", true, false, 2, 13));
+    assert_eq!(
+        report.notice,
+        Some(NoticeOut::SecurityRequired {
+            version: "0.1.10".to_string(),
+            applied: true
+        }),
+        "the report still names what happened"
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityApplied {
+            version: "0.1.10".to_string(),
+            rotated: false
+        }),
+        "persisted despite the dropped event"
+    );
+
+    // The UI mounts late. `get_update_notice` answers from the store:
+    let trust = store::load_trust(&dir).unwrap();
+    let installed = store::installed_version(&dir);
+    let mounted = pending_notice(&trust, &installed, &mut |_| {});
+    assert_eq!(
+        mounted,
+        Some(NoticeOut::SecurityRequired {
+            version: "0.1.10".to_string(),
+            applied: true
+        }),
+        "the late mount still shows the applied notice"
+    );
+
+    // Later checks do not take it back, acknowledged or not — it is not a
+    // pending notice and `resolved_at` never clears it.
+    let host = Host::new()
+        .manifest(&Version::new(0, 1, 10), "manifest_0.1.10_security.json")
+        .roster("roster_v1_k1.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::UpToDate {
+            version: "0.1.10".to_string()
+        }
+    );
+    assert!(
+        store::load_trust(&dir).unwrap().notice.is_some(),
+        "still unacked"
+    );
+
+    // The OK button: ack clears the persisted notice, and the next mount
+    // answers nothing.
+    ack_notice(&dir).unwrap();
+    assert_eq!(store::load_trust(&dir).unwrap().notice, None, "acked");
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(pending_notice(&trust, &installed, &mut |_| {}), None);
+    // A second ack is a no-op, not an error.
+    ack_notice(&dir).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U8: a rotation adopted while nothing was listening — the exact
+/// plan §6 case for a tray-resident app — persists `SecurityApplied` with
+/// `rotated` and shows on the next mount until acknowledged.
+#[tokio::test]
+async fn a_rotation_adopted_with_no_listener_is_shown_by_a_late_mount() {
+    let dir = temp_dir("rotation-no-listener");
+    seed_installed(&dir, "0.1.11");
+    fs::write(
+        store::content_root(&dir).join("v0.1.11").join("marker"),
+        b"untouched",
+    )
+    .unwrap();
+    let host = Host::new()
+        .manifest(&Version::new(0, 1, 11), "manifest_0.1.11_rotation.json")
+        .roster("roster_v1_k1.json");
+    let fetcher = host.build();
+    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::KeyAdopted {
+            version: "0.1.11".to_string()
+        }
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityApplied {
+            version: "0.1.11".to_string(),
+            rotated: true
+        }),
+        "the rotation notice survives the closed window"
+    );
+    let trust = store::load_trust(&dir).unwrap();
+    let installed = store::installed_version(&dir);
+    assert_eq!(
+        pending_notice(&trust, &installed, &mut |_| {}),
+        Some(NoticeOut::SecurityRequired {
+            version: "0.1.11".to_string(),
+            applied: true
+        })
+    );
+    // Only the OK button clears it.
+    ack_notice(&dir).unwrap();
+    assert_eq!(store::load_trust(&dir).unwrap().notice, None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U8 (scope add): a baselined client that loses its trust store is
+/// refused — and the incident is loud in the UI, not only in the log. The
+/// notice persists on a roster-less placeholder that `load_trust` still
+/// answers TrustLost on, a late mount reads it, and the ack clears the
+/// NOTICE without ever turning the placeholder back into a store.
+#[tokio::test]
+async fn a_trust_lost_client_refuses_loud_until_the_store_is_restored() {
+    let dir = temp_dir("trust-lost-notice");
+    // Baselined: a roster was held here once.
+    let roster: Value = serde_json::from_str(fixture("roster_v1_k1.json")).unwrap();
+    let held = store::TrustStore {
+        roster: Some(roster),
+        ..TrustStore::default()
+    };
+    store::save_trust(&dir, &held).unwrap();
+    store::save_trust(&dir, &held).unwrap();
+    let _ = fs::remove_file(store::trust_path(&dir));
+    let _ = fs::remove_file(store::trust_bak_path(&dir));
+
+    // A check with no listener refuses — and the notice persists.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json");
+    let fetcher = host.build();
+    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("trust store lost — reinstall or restore")),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(
+        report.notice,
+        Some(NoticeOut::TrustLost),
+        "the refusal carries the loud state"
+    );
+    assert_eq!(store::lost_notice(&dir), Some(store::Notice::TrustLost));
+
+    // The UI mounts late: the incident is what `get_update_notice` answers.
+    assert_eq!(
+        store::lost_store(&dir).unwrap().roster,
+        None,
+        "the placeholder holds no roster"
+    );
+
+    // The OK button acknowledges — and the client is STILL trust-lost: the
+    // ack clears the notice, never rebuilds the store from the pin (U1).
+    ack_notice(&dir).unwrap();
+    assert_eq!(store::lost_notice(&dir), None, "acked");
+    assert!(store::load_trust(&dir).is_err(), "still lost after the ack");
+    assert!(
+        !trust_bak_file_holds_roster(&dir),
+        "the placeholder never became a backup"
+    );
+
+    // The next check refuses again and re-persists the notice: loud at
+    // every start until a human restores the store.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json");
+    let fetcher = host.build();
+    let (report, notices) = run_anchored(&dir, fetcher, &k1(), Some(&anchor())).await;
+    assert!(matches!(report.outcome, Outcome::Refused { .. }));
+    assert_eq!(notices, vec![NoticeOut::TrustLost]);
+    assert_eq!(store::lost_notice(&dir), Some(store::Notice::TrustLost));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The `.bak` of a trust-lost client must never hold the roster-less
+/// placeholder: restoring from it would be worth nothing.
+fn trust_bak_file_holds_roster(dir: &Path) -> bool {
+    store::trust_bak_path(dir)
+        .exists()
+        .then(|| fs::read_to_string(store::trust_bak_path(dir)).unwrap())
+        .and_then(|text| serde_json::from_str::<store::TrustStore>(&text).ok())
+        .and_then(|s| s.roster)
+        .is_some()
 }
 
 #[tokio::test]
