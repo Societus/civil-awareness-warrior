@@ -1391,7 +1391,15 @@ async fn a_client_two_rotations_behind_walks_the_published_chain_and_applies_the
         Some(serde_json::from_str::<Value>(fixture("roster_v1_k3.json")).unwrap()),
         "the roster of the last step is held"
     );
-    assert!(trust.notice.is_none() && trust.last_refusal.is_none());
+    assert_eq!(
+        trust.notice,
+        Some(Notice::SecurityApplied {
+            version: "0.1.13".to_string(),
+            rotated: true
+        }),
+        "the walk's applied rotation notice persists with the store (U8)"
+    );
+    assert!(trust.last_refusal.is_none());
     assert!(
         store::baseline_path(&dir).exists(),
         "baselined by the first hop"
@@ -1465,6 +1473,15 @@ async fn a_client_two_rotations_behind_walks_the_published_chain_and_applies_the
     );
     assert!(notices.is_empty());
     assert!(chain_requests(&requested).is_empty(), "{requested:?}");
+    // The persisted rotation notice is ack-class: an unacknowledged one
+    // survives later quiet checks (U8) — only the OK button clears it.
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityApplied {
+            version: "0.1.13".to_string(),
+            rotated: true
+        })
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2039,7 +2056,16 @@ async fn a_client_whose_roster_is_not_on_the_chain_is_refused_not_rebaselined() 
         )),
         "{detail}"
     );
-    assert!(notices.is_empty());
+    // The walk is refused before anything is adopted — but the rotation the
+    // previous check adopted (and persisted, U8) is still unacknowledged,
+    // so it re-emits; the refusal itself adds no notice.
+    assert_eq!(
+        notices,
+        vec![NoticeOut::SecurityRequired {
+            version: "0.1.11".to_string(),
+            applied: true
+        }]
+    );
     assert_eq!(
         chain_requests(&requested),
         vec![urls().steps_index_url()],
@@ -2252,6 +2278,66 @@ async fn a_rotation_adopted_with_no_listener_is_shown_by_a_late_mount() {
     // Only the OK button clears it.
     ack_notice(&dir).unwrap();
     assert_eq!(store::load_trust(&dir).unwrap().notice, None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U8, chain-walk leg (the E2E c4b case): a rotation adopted by the
+/// walk with nothing listening persists `SecurityApplied` for the last
+/// adopted hop — the quiet content apply that follows the walk does not
+/// take it back — a late-mounted UI still reads it from the store, and
+/// only the ack clears it.
+#[tokio::test]
+async fn a_chain_walk_rotation_notice_survives_no_listener_and_the_quiet_apply_until_acked() {
+    let dir = temp_dir("chain-walk-no-listener");
+    // Fresh K1 client — no pointer, no store — against a host two rotations
+    // ahead with quiet 0.1.14 content on top. The check runs with NO
+    // listener: every emission dies in the void.
+    let fetcher = host_at_k3(&V_0_1_9).build();
+    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    assert_eq!(applied(&report), ("0.1.14", false, false, 2, 13));
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityApplied {
+            version: "0.1.13".to_string(),
+            rotated: true
+        }),
+        "the walk's applied rotation notice persists despite the dropped event"
+    );
+
+    // The UI mounts late. `get_update_notice` answers from the store:
+    let trust = store::load_trust(&dir).unwrap();
+    let installed = store::installed_version(&dir);
+    assert_eq!(
+        pending_notice(&trust, &installed, &mut |_| {}),
+        Some(NoticeOut::SecurityRequired {
+            version: "0.1.13".to_string(),
+            applied: true
+        }),
+        "the late mount still shows the applied rotation"
+    );
+
+    // A later quiet check does not take it back — it is ack-class, not a
+    // pending notice; `resolved_at` never clears it.
+    let (report, notices) = run(&dir, host_at_k3(&v("0.1.14")), &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::UpToDate {
+            version: "0.1.14".to_string()
+        }
+    );
+    assert!(notices.is_empty(), "{notices:?}");
+    assert!(
+        store::load_trust(&dir).unwrap().notice.is_some(),
+        "still unacked"
+    );
+
+    // The OK button clears the persisted notice, and the next mount
+    // answers nothing. A second ack is a no-op, not an error.
+    ack_notice(&dir).unwrap();
+    assert_eq!(store::load_trust(&dir).unwrap().notice, None, "acked");
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(pending_notice(&trust, &installed, &mut |_| {}), None);
+    ack_notice(&dir).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
 

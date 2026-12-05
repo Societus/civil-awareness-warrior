@@ -703,6 +703,26 @@ async fn catch_up_rotations(
                 walk.key
             ),
         );
+        // UPD-RT U8: the rotation the walk adopted is announced from the
+        // persisted store, like every applied rotation `act_on` announces —
+        // the hop notice above dies with the check unless it lands in
+        // trust.json, and a tray-resident app whose window was closed
+        // would never see the rotation at all. It is persisted for the
+        // last adopted hop; the per-hop saves carried the adoption, this
+        // is the notice's own write. A pending loud notice stays (U4): it
+        // is the louder incident, and stays loud until it is installed.
+        if let Some(rotation) = walk.rotations.last() {
+            let loud_pending = trust.notice.as_ref().is_some_and(|n| {
+                matches!(n, Notice::SecurityRequired { .. }) && !n.resolved_at(baseline.installed)
+            });
+            if !loud_pending {
+                trust.notice = Some(Notice::SecurityApplied {
+                    version: rotation.to_string(),
+                    rotated: true,
+                });
+                save(data_dir, trust);
+            }
+        }
         return CatchUp::Proceed { notices };
     }
     if latest_is_last {
@@ -1025,11 +1045,21 @@ async fn act_on(
             // UPD-RT U8: a security apply is announced from the persisted
             // store — shown by a late-mounted UI until acknowledged. A quiet
             // apply stays silent and clears whatever notice was pending
-            // (its version is installed by construction).
-            trust.notice = manifest.security.then(|| Notice::SecurityApplied {
-                version: pointer.version.clone(),
-                rotated,
-            });
+            // (its version is installed by construction) — but an ack-class
+            // notice it did not create is not its to resolve: an applied
+            // rotation the chain walk persisted, or a trust loss, only ever
+            // leaves through the user's ack.
+            trust.notice = match &trust.notice {
+                Some(notice @ (Notice::SecurityApplied { .. } | Notice::TrustLost))
+                    if !manifest.security =>
+                {
+                    Some(notice.clone())
+                }
+                _ => manifest.security.then(|| Notice::SecurityApplied {
+                    version: pointer.version.clone(),
+                    rotated,
+                }),
+            };
             trust.last_refusal = None;
             if let Err(e) = store::save_trust(data_dir, trust) {
                 // Content is live but trust did not advance: the next check
