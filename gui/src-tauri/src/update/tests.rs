@@ -48,6 +48,22 @@ fn fixture(name: &str) -> &'static str {
         "manifest_0.1.13_unknown_category.json" => {
             include_str!("fixtures/manifest_0.1.13_unknown_category.json")
         }
+        // UPD-RT U4: the loud-notice cases; U5: the weak-key attack; U6: an
+        // older signed manifest.
+        "manifest_0.1.13_unknown_category_security.json" => {
+            include_str!("fixtures/manifest_0.1.13_unknown_category_security.json")
+        }
+        "manifest_0.1.11_rotation_unknown_category.json" => {
+            include_str!("fixtures/manifest_0.1.11_rotation_unknown_category.json")
+        }
+        "steps_index_rotation_unknown_category.json" => {
+            include_str!("fixtures/steps_index_rotation_unknown_category.json")
+        }
+        "roster_v1_weak.json" => include_str!("fixtures/roster_v1_weak.json"),
+        "manifest_0.1.13_weak_approver_sig.json" => {
+            include_str!("fixtures/manifest_0.1.13_weak_approver_sig.json")
+        }
+        "manifest_0.1.9.json" => include_str!("fixtures/manifest_0.1.9.json"),
         "manifest_0.1.8_downgrade.json" => include_str!("fixtures/manifest_0.1.8_downgrade.json"),
         "manifest_0.1.13_tampered.json" => include_str!("fixtures/manifest_0.1.13_tampered.json"),
         other => panic!("no fixture {other}"),
@@ -797,6 +813,388 @@ async fn an_unknown_category_shows_the_badge_and_persists_until_that_version_is_
     );
     assert!(notices.is_empty());
     assert!(store::load_trust(&dir).unwrap().notice.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U4: a security update that needs a new wrapper is the one update
+/// this wrapper cannot apply — so it is the loud notice, persisted until
+/// installed, never the badge.
+#[tokio::test]
+async fn a_security_update_that_needs_a_new_wrapper_is_loud_not_a_badge() {
+    let dir = temp_dir("loud-new-wrapper");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_unknown_category_security.json")
+        .roster("roster_v1_k1.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::NewVersion {
+            version: "0.1.13".to_string(),
+            unknown: vec!["plugins".to_string()]
+        }
+    );
+    let pending = NoticeOut::SecurityRequired {
+        version: "0.1.13".to_string(),
+        applied: false,
+    };
+    assert_eq!(notices, vec![pending.clone()], "loud, not the badge");
+    assert_eq!(report.notice, Some(pending.clone()));
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityRequired {
+            version: "0.1.13".to_string()
+        })
+    );
+    assert_eq!(store::installed_version(&dir), V_0_1_9, "nothing loaded");
+    let log = log(&dir);
+    assert!(
+        log.contains(
+            "SECURITY update 0.1.13 needs a newer wrapper (category plugins is not built into this one); NOT loaded — install the new wrapper"
+        ),
+        "{log}"
+    );
+
+    // Still on the old wrapper: shown again at the next check.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_unknown_category_security.json")
+        .roster("roster_v1_k1.json");
+    let (_, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(notices, vec![pending]);
+
+    // The volunteer installs wrapper 0.1.13: resolved, nothing pending.
+    seed_installed(&dir, "0.1.13");
+    let host = Host::new()
+        .manifest(
+            &Version::new(0, 1, 13),
+            "manifest_0.1.13_unknown_category_security.json",
+        )
+        .roster("roster_v1_k1.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::UpToDate {
+            version: "0.1.13".to_string()
+        }
+    );
+    assert!(notices.is_empty());
+    assert!(store::load_trust(&dir).unwrap().notice.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U4: a pending loud notice is never downgraded. The host serves
+/// only the latest manifest, so the next quiet one in the train must not
+/// replace a security update that is still outstanding with a badge.
+#[tokio::test]
+async fn a_pending_security_notice_is_never_downgraded_by_a_quiet_new_version() {
+    let dir = temp_dir("loud-kept");
+    seed_installed(&dir, "0.1.9");
+    // A security update verifies but its download fails: loud, pending.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10_security.json")
+        .roster("roster_v1_k1.json")
+        .content_of("0.1.10", "manifest_0.1.10_security.json")
+        .corrupt("0.1.10", "data/notes.txt");
+    let (_, notices) = run(&dir, host, &k1()).await;
+    let pending = NoticeOut::SecurityRequired {
+        version: "0.1.10".to_string(),
+        applied: false,
+    };
+    assert_eq!(notices, vec![pending.clone()]);
+
+    // The train moves on to a quiet manifest that needs a new wrapper.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_unknown_category.json")
+        .roster("roster_v1_k1.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::NewVersion {
+            version: "0.1.13".to_string(),
+            unknown: vec!["plugins".to_string()]
+        },
+        "the fact is still reported"
+    );
+    assert_eq!(
+        notices,
+        vec![pending.clone()],
+        "still the loud one — no badge replaced it"
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityRequired {
+            version: "0.1.10".to_string()
+        })
+    );
+    assert!(log(&dir).contains(
+        "NEW VERSION 0.1.13 needs a newer wrapper (category plugins); badge not shown — a security update is still pending and stays loud"
+    ));
+
+    // Once the security update is no longer outstanding, a badge shows again.
+    seed_installed(&dir, "0.1.10");
+    let host = Host::new()
+        .manifest(
+            &Version::new(0, 1, 10),
+            "manifest_0.1.13_unknown_category.json",
+        )
+        .roster("roster_v1_k1.json");
+    let (_, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        notices,
+        vec![NoticeOut::NewVersion {
+            version: "0.1.13".to_string()
+        }]
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::NewVersion {
+            version: "0.1.13".to_string()
+        })
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U4: a rotation riding a manifest that needs a new wrapper is not
+/// adopted on that path (nothing is loaded) — and that is said in the log,
+/// not dropped. The published chain adopts it on the next check.
+#[tokio::test]
+async fn a_rotation_riding_a_manifest_that_needs_a_new_wrapper_is_logged_then_adopted_by_the_chain()
+{
+    let dir = temp_dir("rotation-badge");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.11_rotation_unknown_category.json")
+        .roster("roster_v1_k2.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::NewVersion {
+            version: "0.1.11".to_string(),
+            unknown: vec!["plugins".to_string()]
+        }
+    );
+    assert_eq!(
+        notices,
+        vec![NoticeOut::SecurityRequired {
+            version: "0.1.11".to_string(),
+            applied: false
+        }],
+        "a rotation is a security update: loud"
+    );
+    let trust = store::load_trust(&dir).unwrap();
+    assert!(
+        trust.release_key.is_none(),
+        "nothing adopted on this path: the pin is still the key"
+    );
+    assert_eq!(trust.high_water(), Some(Version::new(0, 1, 11)));
+    let log = log(&dir);
+    assert!(
+        log.contains(&format!(
+            "ROTATION 0.1.11 to key {} rides a manifest that needs a newer wrapper (category plugins): NOT adopted here",
+            k2()
+        )),
+        "{log}"
+    );
+
+    // The host publishes the rotation as a step and moves on under K2: the
+    // walk adopts the key, the content under it applies, nothing stays loud.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.12_k2.json")
+        .roster("roster_v1_k2.json")
+        .steps_index("steps_index_rotation_unknown_category.json")
+        .step(
+            1,
+            "manifest_0.1.11_rotation_unknown_category.json",
+            "roster_v1_k2.json",
+        )
+        .content_of("0.1.12", "manifest_0.1.12_k2.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report), ("0.1.12", false, false, 2, 13));
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.11".to_string(),
+                applied: true
+            },
+            NoticeOut::ContentApplied {
+                version: "0.1.12".to_string()
+            },
+        ],
+        "the rotation the walk adopted is announced, then the content"
+    );
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(trust.release_key.as_deref(), Some(k2().as_str()));
+    assert!(trust.notice.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U5, on the wire: a host serving a roster with a small-order
+/// approver key and the forged "signature" that verifies under it is
+/// refused — the key, structurally — and nothing is trusted.
+#[tokio::test]
+async fn a_weak_roster_entry_cannot_forge_quorum_on_the_wire() {
+    let dir = temp_dir("weak-key");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_weak_approver_sig.json")
+        .roster("roster_v1_weak.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("structure: roster.approvers[1].key is not a usable ed25519 public key")),
+        "{:?}",
+        report.outcome
+    );
+    assert!(notices.is_empty());
+    let trust = store::load_trust(&dir).unwrap();
+    assert!(
+        trust.roster.is_none() && !store::baseline_path(&dir).exists(),
+        "nothing trusted"
+    );
+    assert_eq!(store::installed_version(&dir), V_0_1_9);
+    assert!(log(&dir).contains("small-order"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U6: the no-downgrade floor is the newest version the client has
+/// verified, not the content pointer alone. A corrupt pointer cannot take
+/// it back.
+#[tokio::test]
+async fn a_corrupt_pointer_cannot_lower_the_floor_below_what_was_verified() {
+    let dir = temp_dir("floor-corrupt");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10.json")
+        .roster("roster_v1_k1.json")
+        .content_of("0.1.10", "manifest_0.1.10.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report).0, "0.1.10");
+    assert_eq!(
+        store::load_trust(&dir).unwrap().high_water(),
+        Some(Version::new(0, 1, 10)),
+        "persisted with the store"
+    );
+
+    // The pointer is lost (a crash during the write, disk-full truncation,
+    // a cleanup tool): the fallback is the built-in version…
+    fs::write(store::pointer_path(&dir), "{not json").unwrap();
+    assert_eq!(store::installed_version(&dir), V_0_1_9);
+    // …and the host serves an OLDER signed manifest, one the client had
+    // moved past. Before the high-water mark this was "UpToDate 0.1.9".
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.9.json")
+        .roster("roster_v1_k1.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("downgrade refused: manifest 0.1.9 is older than the newest version this client has verified (0.1.10)")),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().high_water(),
+        Some(Version::new(0, 1, 10)),
+        "a refusal moves nothing"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U6 (b): a wrapper newer than its pointer does not re-open
+/// pointer-era manifests. The built-in content is the floor, and the stale
+/// pointer is dropped at startup.
+#[tokio::test]
+async fn a_wrapper_newer_than_the_pointer_refuses_pointer_era_manifests() {
+    let dir = temp_dir("floor-wrapper");
+    // The pointer an older wrapper left: 0.1.8, below this wrapper's
+    // built-in 0.1.9.
+    seed_installed(&dir, "0.1.8");
+    assert_eq!(
+        store::installed_version(&dir),
+        V_0_1_9,
+        "built-in is a floor, not just a fallback"
+    );
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.8_downgrade.json")
+        .roster("roster_v1_k1.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("downgrade refused: manifest 0.1.8 is older than the installed 0.1.9")),
+        "{:?}",
+        report.outcome
+    );
+    assert!(!store::baseline_path(&dir).exists(), "nothing trusted");
+
+    // Startup drops the stale pointer; the built-in content is what runs.
+    assert_eq!(loader::reap_previous(&dir).unwrap(), None);
+    assert!(store::load_pointer(&dir).is_none());
+    assert!(!store::content_root(&dir).join("v0.1.8").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U6: every verified manifest raises the high-water mark, even when
+/// nothing is applied — a security update whose download failed, a badge.
+/// An older manifest the host serves afterwards is a downgrade.
+#[tokio::test]
+async fn every_verified_manifest_raises_the_high_water_mark() {
+    let dir = temp_dir("high-water");
+    seed_installed(&dir, "0.1.9");
+    // Verified, download refused (no content on the host): nothing loaded,
+    // but 0.1.10 was verified.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.10_security.json")
+        .roster("roster_v1_k1.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(matches!(report.outcome, Outcome::Failed { .. }));
+    assert_eq!(
+        store::load_trust(&dir).unwrap().high_water(),
+        Some(Version::new(0, 1, 10))
+    );
+    // A badge: verified, nothing loaded.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_unknown_category.json")
+        .roster("roster_v1_k1.json");
+    run(&dir, host, &k1()).await;
+    assert_eq!(
+        store::load_trust(&dir).unwrap().high_water(),
+        Some(Version::new(0, 1, 13))
+    );
+    // Now a perfectly signed 0.1.11 — newer than what is installed, older
+    // than what was verified — is a downgrade, rotation and all.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.11_rotation.json")
+        .roster("roster_v1_k2.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("downgrade refused: manifest 0.1.11 is older than the newest version this client has verified (0.1.13)")),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        store::load_trust(&dir).unwrap().release_key.is_none(),
+        "a refused rotation adopts nothing"
+    );
+    // An UpToDate check keeps the mark; nothing lowers it.
+    seed_installed(&dir, "0.1.13");
+    let host = Host::new()
+        .manifest(
+            &Version::new(0, 1, 13),
+            "manifest_0.1.13_unknown_category.json",
+        )
+        .roster("roster_v1_k1.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::UpToDate {
+            version: "0.1.13".to_string()
+        }
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().high_water(),
+        Some(Version::new(0, 1, 13))
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

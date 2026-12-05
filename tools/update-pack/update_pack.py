@@ -247,9 +247,53 @@ def is_bool(v):
     return isinstance(v, bool)
 
 
+# ed25519 public keys that are not keys (UPD-RT U5): the eight small-order
+# points, canonical encodings. Derived, not quoted: each is [L]P for a curve
+# point under ed25519-dalek 2.2.0 (the wrapper's lock), and the wrapper's
+# `verify.rs::key_problem` refuses the same set through `is_weak()`. Under any
+# of them a forged signature verifies for EVERY message — (R = basepoint,
+# S = 1) passes openssl 3.6's `pkeyutl -verify` under the identity point — so
+# no signature check can catch this; the key itself must be refused.
+SMALL_ORDER_KEYS = frozenset({
+    "0100000000000000000000000000000000000000000000000000000000000000",  # identity
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  # order 2
+    "0000000000000000000000000000000000000000000000000000000000000000",  # order 4
+    "0000000000000000000000000000000000000000000000000000000000000080",  # order 4
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",  # order 8
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",  # order 8
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",  # order 8
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",  # order 8
+})
+ED25519_P = 2 ** 255 - 19
+
+
+def weak_key_problem(text):
+    """Why a 64-lowercase-hex public key is not a usable ed25519 key, else None.
+
+    The shape rule belongs to the caller (this returns None for anything that
+    is not 64 lowercase hex). Two refusals, MANIFEST.md §2.3:
+    - small order: a signature verifies under such a key for any message;
+    - non-canonical y (y >= p): a second spelling of the same point, which
+      would slip past every "is this key listed twice" comparison of hex.
+    """
+    if not (isinstance(text, str) and HEX64_RE.match(text)):
+        return None
+    if text in SMALL_ORDER_KEYS:
+        return "is a small-order (weak) ed25519 point — a forged signature verifies under it for any message"
+    y = int.from_bytes(bytes.fromhex(text), "little") & ((1 << 255) - 1)
+    if y >= ED25519_P:
+        return "is not the canonical encoding of an ed25519 point (y is not reduced below p)"
+    return None
+
+
 def normalize_hex64(text, what):
+    """A public key accepted from the command line or an approver file: shape
+    AND a usable key (UPD-RT U5)."""
     if not isinstance(text, str) or not HEX64_RE.match(text):
         raise ToolError(f"{what} must be 64 lowercase hex chars (raw 32-byte ed25519 public key)")
+    problem = weak_key_problem(text)
+    if problem:
+        raise ToolError(f"{what} {problem}")
     return text
 
 
@@ -413,6 +457,10 @@ def validate_manifest_core(core):
         if _exact_keys(rot, ("new_release_key",), "manifest.key_rotation", probs):
             if not (isinstance(rot["new_release_key"], str) and HEX64_RE.match(rot["new_release_key"])):
                 probs.append("manifest.key_rotation.new_release_key must be 64 lowercase hex")
+            else:
+                problem = weak_key_problem(rot["new_release_key"])
+                if problem:
+                    probs.append(f"manifest.key_rotation.new_release_key {problem}")
         if core.get("security") is not True:
             probs.append("key_rotation requires security=true (rotation shows the loud notice)")
 
@@ -429,6 +477,10 @@ def _validate_signatures(doc, probs, label):
         if _exact_keys(rel, RELEASE_SIG_KEYS, f"{label}.signatures.release", probs):
             if not (isinstance(rel["key"], str) and HEX64_RE.match(rel["key"])):
                 probs.append(f"{label}.signatures.release.key must be 64 lowercase hex")
+            else:
+                problem = weak_key_problem(rel["key"])
+                if problem:
+                    probs.append(f"{label}.signatures.release.key {problem}")
             if not (isinstance(rel["signature"], str) and HEX128_RE.match(rel["signature"])):
                 probs.append(f"{label}.signatures.release.signature must be 128 lowercase hex")
     if not isinstance(sigs["approvers"], list):
@@ -483,6 +535,10 @@ def validate_roster_core(core):
                 probs.append(f"{where}.key_id must be an identifier ({IDENT_RE.pattern})")
             if not (isinstance(a["key"], str) and HEX64_RE.match(a["key"])):
                 probs.append(f"{where}.key must be 64 lowercase hex")
+            else:
+                problem = weak_key_problem(a["key"])
+                if problem:
+                    probs.append(f"{where}.key {problem}")
             ids.append(a.get("key_id"))
             keys.append(a.get("key"))
         if ids != sorted(ids) or len(set(ids)) != len(ids):
@@ -623,8 +679,11 @@ def openssl_sign(key_path, payload, workdir):
 
 def openssl_verify(public_key_hex, payload, sig_hex, workdir=None):
     """True iff openssl accepts the signature. Malformed hex = invalid, never
-    an exception: this runs on untrusted input."""
+    an exception: this runs on untrusted input. A small-order key is invalid
+    too (UPD-RT U5): openssl accepts the universal signature under one."""
     if not (isinstance(public_key_hex, str) and HEX64_RE.match(public_key_hex)):
+        return False
+    if weak_key_problem(public_key_hex):
         return False
     if not (isinstance(sig_hex, str) and HEX128_RE.match(sig_hex)):
         return False

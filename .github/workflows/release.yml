@@ -101,17 +101,33 @@ jobs:
       # never travels through chat — see the settings.rs doc comment). A
       # forgotten swap bricks every volunteer's Start with an error message
       # that solicits pasting a key (a ready-made phishing template). This
-      # grep passes only when the constant holds a 64-hex key, exactly once.
+      # passes only when the constant holds a 64-hex key, exactly once. The
+      # literal is read across lines: rustfmt wraps a long declaration as
+      # `… &str =` + newline + `    "…";` (UPD-J's cargo fmt did exactly
+      # that, and a single-line regex then matched 0 — found by UPD-RT U7).
       - name: Pinned contract key must be swapped out of the placeholder
         run: |
           set -euo pipefail
           FILE="gui/src-tauri/src/settings.rs"
-          COUNT="$(grep -cE '^pub const PUBLIC_KEY_HEX_DEFAULT: &str = "[0-9a-fA-F]{64}";$' "$FILE" || true)"
+          COUNT="$(grep -cE '^pub const PUBLIC_KEY_HEX_DEFAULT: &str =' "$FILE" || true)"
           if [ "$COUNT" != "1" ]; then
-            echo "::error::PUBLIC_KEY_HEX_DEFAULT is not a 64-hex key (matches: $COUNT) — swap the placeholder for the operator's key before releasing (see settings.rs)"
+            echo "::error::PUBLIC_KEY_HEX_DEFAULT is not declared exactly once (matches: $COUNT) — release prep must swap the placeholder for the operator's key (see settings.rs)"
+            exit 1
+          fi
+          KEY="$(tr '\n' ' ' < "$FILE" | sed -E 's/.*pub const PUBLIC_KEY_HEX_DEFAULT: &str = *"([^"]*)";.*/\1/')"
+          if ! printf '%s' "$KEY" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "::error::PUBLIC_KEY_HEX_DEFAULT is not a 64-hex key (got '$KEY') — swap the placeholder for the operator's key before releasing (see settings.rs)"
             exit 1
           fi
           echo "pinned contract key is 64-hex — placeholder swapped"
+      # UPD-RT U7: the update channel's pins must be real. PINNED_RELEASE_KEY_HEX
+      # is empty until the key ceremony (MANIFEST.md §9) — such a build reports
+      # not_configured on every install, a silent dead channel — and a build
+      # could just as well pin a TEST fixture key or reuse the chunk-contract
+      # key. The check lives with the issuer tooling so it can also be run by
+      # hand before tagging; the same runner tests it (tests/run_update_pack.py).
+      - name: Update-channel pins must be real (release key, roster digest, seq)
+        run: bash tools/update-pack/check_release_pins.sh
 
   build:
     needs: version-guard

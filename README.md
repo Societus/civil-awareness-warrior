@@ -36,7 +36,7 @@ The app updates itself in two deliberately different ways:
 - **Content updates apply automatically and silently.** Fixes to the working files ship as signed content: verified, downloaded, hash-checked, and swapped in atomically — no click, no admin rights, nothing to reinstall. The previous version is kept until the new one has finished one clean run, then removed.
 - **New function ships as a real release.** A content update can only touch files in function categories the app already knows. Anything genuinely new — a new capability, a new executable — arrives as a versioned installer on the [Releases](https://github.com/Societus/civil-awareness-warrior/releases) page and installs only when you choose to run it.
 
-Mechanically: shortly after startup and daily after that, the app fetches the update manifest from the coordinator, verifies it end-to-end before acting, downloads the files into a fresh versioned directory, SHA-256-checks every file against the manifest, and switches over atomically. Any failure at any step keeps the version you have, and the refusal is logged locally. Downgrades are refused — versions compare numerically, so a stale or re-signed old manifest cannot roll you back. Updates live entirely in your user profile; nothing is written to system directories and elevation never happens.
+Mechanically: shortly after startup and daily after that, the app fetches the update manifest from the coordinator, verifies it end-to-end before acting, downloads the files into a fresh versioned directory, SHA-256-checks every file against the manifest, and switches over atomically. Any failure at any step keeps the version you have, and the refusal is logged locally. Downgrades are refused — versions compare numerically, and the floor is the newest version this install has ever verified (kept in its trust record), so a stale or re-signed old manifest cannot roll you back, and neither can a lost content pointer or a wrapper upgrade reopen older content. Updates live entirely in your user profile; nothing is written to system directories and elevation never happens.
 
 A plain-language walkthrough of the same rules lives on the coordinator site: [Updates & Trust](https://caw.landhunter.app/updates-docs).
 
@@ -79,7 +79,7 @@ The app keeps its own trust record — the key it currently holds and the roster
 | Event | What the app does |
 |---|---|
 | Content update | Applies silently. Nothing to click. |
-| New version available | Badge + text strip with a Releases link, until you install that version. |
+| New version available | Badge + text strip with a Releases link, until you install that version. Never shown in place of a security update that is still outstanding — and a security update that needs the new version is shown the loud way (next row). |
 | Security update / key rotation | Loud: modal dialog, sound, and a banner re-shown at every start until it's installed. |
 
 ## Download

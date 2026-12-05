@@ -34,7 +34,9 @@ use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 
 use super::store::{self, ContentPointer};
-use super::verify::{Decision, Manifest, Refusal, Roster, RosterAnchor, Step, StepsIndex, Version};
+use super::verify::{
+    Baseline, Decision, Manifest, Refusal, Roster, RosterAnchor, Step, StepsIndex, Version,
+};
 
 /// Largest file the loader will buffer. Content categories for this app are
 /// small data files; anything that declares more is refused before a byte
@@ -143,9 +145,11 @@ pub struct ChainWalk {
     pub roster: Option<Roster>,
     /// The roster this build pins, consulted while nothing is held.
     pub anchor: Option<RosterAnchor>,
-    /// No hop may be older than this: the installed version, raised to
-    /// each hop's. The chain moves forward in `version` as in trust.
-    pub floor: Version,
+    /// What every hop's version is compared against: the client's own
+    /// baseline (installed version + no-downgrade floor, UPD-RT U6), its
+    /// floor raised to each hop's. The chain moves forward in `version` as
+    /// in trust.
+    pub baseline: Baseline,
     /// Hops verified and adopted so far.
     pub hops: usize,
     /// Versions of the hops that rotated the key, in order (for the notice).
@@ -162,13 +166,13 @@ impl ChainWalk {
         key: String,
         roster: Option<Roster>,
         anchor: Option<RosterAnchor>,
-        floor: Version,
+        baseline: Baseline,
     ) -> ChainWalk {
         ChainWalk {
             key,
             roster,
             anchor,
-            floor,
+            baseline,
             hops: 0,
             rotations: Vec::new(),
             security_content: None,
@@ -245,7 +249,7 @@ pub async fn walk_chain(
             &walk.key,
             walk.roster.as_ref(),
             walk.anchor.as_ref(),
-            walk.floor,
+            walk.baseline,
             known_categories,
         )
         .map_err(|inner| {
@@ -279,7 +283,8 @@ pub async fn walk_chain(
             walk.rotations.push(hop.decision.manifest.version);
         }
         walk.roster = Some(hop.decision.manifest.roster.clone());
-        walk.floor = hop.decision.manifest.version;
+        walk.baseline
+            .raising_floor_to(hop.decision.manifest.version);
         if hop.decision.manifest.security && !hop.decision.manifest.files.is_empty() {
             walk.security_content = Some(hop.decision.manifest.version);
         }
@@ -315,6 +320,15 @@ impl HttpFetcher {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
+            // Never follow a redirect (UPD-RT U11; the SDK's own rule for
+            // chunk uploads). reqwest's default follows up to 10 hops to any
+            // origin and scheme, so a hostile route could send this machine
+            // to a third party or to plain HTTP on loopback — disclosing the
+            // IP and wrapper version and issuing blind GETs from the
+            // volunteer's machine. Integrity would survive (every byte is
+            // signature- and hash-gated), but the host must serve the
+            // document itself; a 3xx is an error.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("update HTTP client: {e}"))?;
         Ok(HttpFetcher {
@@ -335,6 +349,11 @@ impl Fetcher for HttpFetcher {
                 .await
                 .map_err(|e| format!("could not reach {url}: {e}"))?;
             let status = resp.status();
+            if status.is_redirection() {
+                return Err(format!(
+                    "HTTP {status} from {url} — redirects are not followed; the update host must serve the document itself"
+                ));
+            }
             if !status.is_success() {
                 return Err(format!("HTTP {status} from {url}"));
             }
@@ -576,11 +595,48 @@ pub fn mark_clean_run(data_dir: &Path) -> Result<(), String> {
     store::save_pointer(data_dir, &pointer)
 }
 
+/// Startup housekeeping (UPD-RT U6): a content pointer older than this
+/// wrapper's built-in version is dropped — the built-in content is what the
+/// app ships with and is newer, so the pointer names a directory nothing
+/// reads, and keeping it would only invite the floor to be read from it.
+/// The directories it named go with it when their names are this module's
+/// own. Returns the version the pointer named, when one was dropped.
+pub fn drop_pointer_older_than_built_in(data_dir: &Path) -> Result<Option<Version>, String> {
+    let built_in = store::built_in_version();
+    let Some(pointer) = store::load_pointer(data_dir) else {
+        return Ok(None);
+    };
+    let Some(version) = Version::parse(&pointer.version) else {
+        return Ok(None);
+    };
+    if version >= built_in {
+        return Ok(None);
+    }
+    fs::remove_file(store::pointer_path(data_dir))
+        .map_err(|e| format!("could not drop the stale content pointer: {e}"))?;
+    let root = store::content_root(data_dir);
+    for name in std::iter::once(pointer.dir.as_str()).chain(pointer.previous_dir.as_deref()) {
+        if is_generated_dir_name(name) {
+            // Best-effort: a directory that will not go leaks disk, never
+            // blocks the start.
+            let _ = fs::remove_dir_all(root.join(name));
+        }
+    }
+    store::log_line(
+        data_dir,
+        &format!(
+            "dropped content pointer {version}: older than this wrapper's built-in {built_in} — running the built-in content"
+        ),
+    );
+    Ok(Some(version))
+}
+
 /// Startup housekeeping: remove the previous directory once the current
 /// content has had its clean run, and clear anything an interrupted attempt
 /// left behind (staging dirs, moved-aside directories). Returns the path
 /// removed, if any.
 pub fn reap_previous(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    drop_pointer_older_than_built_in(data_dir)?;
     let root = store::content_root(data_dir);
     let mut removed = None;
     if let Some(mut pointer) = store::load_pointer(data_dir) {
@@ -615,7 +671,7 @@ pub fn reap_previous(data_dir: &Path) -> Result<Option<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::verify::{verify_manifest, Roster};
+    use crate::update::verify::{verify_manifest, Baseline, Roster};
     use serde_json::Value;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -650,7 +706,7 @@ mod tests {
             release,
             Some(&held),
             None,
-            Version::new(0, 1, 9),
+            Baseline::new(Version::new(0, 1, 9), None),
             &["rules", "data"],
         )
         .unwrap()
@@ -900,6 +956,77 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// UPD-RT U6: startup drops a content pointer older than this wrapper's
+    /// built-in content — the built-in is what runs — together with the
+    /// directories it named, and leaves a current one alone.
+    #[test]
+    fn a_pointer_older_than_the_built_in_content_is_dropped_at_startup() {
+        let dir = temp_dir("stale-pointer");
+        let root = store::content_root(&dir);
+        let built_in = store::built_in_version();
+        let older = Version::new(
+            built_in.major,
+            built_in.minor,
+            built_in.patch.saturating_sub(1),
+        );
+        assert!(
+            older < built_in,
+            "fixture needs a version below the built-in"
+        );
+        fs::create_dir_all(root.join(format!("v{older}"))).unwrap();
+        fs::create_dir_all(root.join("v0.0.1")).unwrap();
+        store::save_pointer(
+            &dir,
+            &store::ContentPointer {
+                version: older.to_string(),
+                dir: format!("v{older}"),
+                previous_dir: Some("v0.0.1".to_string()),
+                clean: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            store::installed_version(&dir),
+            built_in,
+            "the floor holds even before the housekeeping runs"
+        );
+
+        assert_eq!(drop_pointer_older_than_built_in(&dir).unwrap(), Some(older));
+        assert!(store::load_pointer(&dir).is_none(), "pointer dropped");
+        assert!(
+            !root.join(format!("v{older}")).exists(),
+            "stale content went with it"
+        );
+        assert!(!root.join("v0.0.1").exists(), "its predecessor too");
+        assert!(fs::read_to_string(store::log_path(&dir)).unwrap().contains(&format!(
+            "dropped content pointer {older}: older than this wrapper's built-in {built_in} — running the built-in content"
+        )));
+        // Idempotent.
+        assert_eq!(drop_pointer_older_than_built_in(&dir).unwrap(), None);
+
+        // A pointer at or above the built-in version is untouched by the
+        // startup path as a whole.
+        let newer = Version::new(built_in.major, built_in.minor, built_in.patch + 1);
+        fs::create_dir_all(root.join(format!("v{newer}"))).unwrap();
+        store::save_pointer(
+            &dir,
+            &store::ContentPointer {
+                version: newer.to_string(),
+                dir: format!("v{newer}"),
+                previous_dir: None,
+                clean: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(reap_previous(&dir).unwrap(), None);
+        assert_eq!(
+            store::load_pointer(&dir).unwrap().version,
+            newer.to_string()
+        );
+        assert!(root.join(format!("v{newer}")).is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn switch_over_a_stale_same_version_dir() {
         let dir = temp_dir("switch-stale");
@@ -970,6 +1097,35 @@ mod tests {
         let base = serve_once(body.to_string());
         let e = f.fetch(&format!("{base}chunked"), 8).await.unwrap_err();
         assert!(e.contains("exceeds the 8-byte cap"), "{e}");
+    }
+
+    /// UPD-RT U11: the redirect the red team reproduced — a hostile route
+    /// answering `302 → http://127.0.0.1:<other>/internal?leak=1` — must be
+    /// an error, and the second origin must never see the request.
+    #[tokio::test]
+    async fn http_fetcher_does_not_follow_redirects() {
+        let f = HttpFetcher::new("lhc-test").unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = serve_once(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/internal?leak=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            target.local_addr().unwrap()
+        ));
+        let e = f
+            .fetch(&format!("{base}manifest.json"), 100)
+            .await
+            .unwrap_err();
+        assert!(
+            e.starts_with("HTTP 302 Found from ") && e.contains("redirects are not followed"),
+            "{e}"
+        );
+        // Give a followed redirect every chance to arrive before concluding
+        // it never did.
+        std::thread::sleep(Duration::from_millis(300));
+        target.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(target.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the redirect target was contacted"
+        );
     }
 
     #[test]

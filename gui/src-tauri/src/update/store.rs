@@ -3,7 +3,7 @@
 //! anywhere).
 //!
 //! ```text
-//! <data_dir>/update/trust.json        adopted release key, held roster, pending notices
+//! <data_dir>/update/trust.json        adopted release key, held roster, pending notices, high-water mark
 //! <data_dir>/update/trust.json.bak    the last-known-good copy of the above
 //! <data_dir>/update/baselined.json    "this client has baselined" — see `Baseline`
 //! <data_dir>/update/update.log        append-only refusals / applies (size-capped)
@@ -73,6 +73,29 @@ pub struct TrustStore {
     /// The most recent refusal, for the status surface (the log has them all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refusal: Option<String>,
+    /// The newest version any verified manifest has named (`X.Y.Z`). Part of
+    /// the no-downgrade floor (UPD-RT U6, [`TrustStore::raise_high_water`]):
+    /// raised by every verified manifest, never lowered. `None` until the
+    /// first one verifies, and in stores written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_water: Option<String>,
+}
+
+impl TrustStore {
+    /// The high-water mark as a version. A stored value that no longer parses
+    /// counts as none: the floor then falls back to the installed version,
+    /// which is what a client had before the mark existed.
+    pub fn high_water(&self) -> Option<Version> {
+        self.high_water.as_deref().and_then(Version::parse)
+    }
+
+    /// Record that a manifest at `version` verified. Only ever raises the
+    /// mark: a later check that sees an older document cannot take it back.
+    pub fn raise_high_water(&mut self, version: &Version) {
+        if self.high_water().is_none_or(|held| *version > held) {
+            self.high_water = Some(version.to_string());
+        }
+    }
 }
 
 /// "This client has baselined": a roster has been persisted here at least
@@ -420,14 +443,20 @@ pub fn save_pointer(data_dir: &Path, pointer: &ContentPointer) -> Result<(), Str
 }
 
 /// The version installed: the pointer's, else the version this wrapper was
-/// built as (the content it shipped with).
+/// built as (the content it shipped with) — and never below the built-in
+/// one (UPD-RT U6): a pointer left behind by an older wrapper does not make
+/// the newer content this wrapper ships look "older". Such a pointer is
+/// dropped at startup ([`super::loader::drop_pointer_older_than_built_in`]).
+/// The verifier's floor is this plus the high-water mark:
+/// [`super::verify::Baseline::new`] with [`TrustStore::high_water`].
 pub fn installed_version(data_dir: &Path) -> Version {
     load_pointer(data_dir)
         .and_then(|p| Version::parse(&p.version))
-        .unwrap_or_else(built_in_version)
+        .map_or_else(built_in_version, |v| v.max(built_in_version()))
 }
 
-/// The content version this wrapper ships as. The floor for no-downgrade.
+/// The content version this wrapper ships as. The floor for no-downgrade:
+/// never below it ([`installed_version`], [`downgrade_floor`]).
 pub fn built_in_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo.toml version is strict X.Y.Z")
 }
@@ -594,9 +623,13 @@ mod tests {
             }),
             last_check_ms: Some(42),
             last_refusal: None,
+            // UPD-RT U6: a verified 0.1.10 security update whose download
+            // failed — pending, and the lowest version this client accepts.
+            high_water: Some("0.1.10".to_string()),
         };
         save_trust(&dir, &store).unwrap();
         assert_eq!(load_trust(&dir), Ok(store.clone()));
+        assert_eq!(store.high_water(), Some(Version::new(0, 1, 10)));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -880,6 +913,84 @@ mod tests {
             .unwrap()
             .contains("content pointer unreadable"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// UPD-RT U6 (b): the built-in version is a floor, not merely the
+    /// fallback for a missing pointer.
+    #[test]
+    fn installed_version_never_falls_below_the_built_in_version() {
+        let dir = temp_dir("floor");
+        let built_in = built_in_version();
+        let older = Version::new(
+            built_in.major,
+            built_in.minor,
+            built_in.patch.saturating_sub(1),
+        );
+        assert!(
+            older < built_in,
+            "fixture needs a version below the built-in"
+        );
+        save_pointer(
+            &dir,
+            &ContentPointer {
+                version: older.to_string(),
+                dir: format!("v{older}"),
+                previous_dir: None,
+                clean: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            installed_version(&dir),
+            built_in,
+            "a pointer an older wrapper left does not make this wrapper's content older"
+        );
+        let newer = Version::new(built_in.major, built_in.minor, built_in.patch + 1);
+        save_pointer(
+            &dir,
+            &ContentPointer {
+                version: newer.to_string(),
+                dir: format!("v{newer}"),
+                previous_dir: None,
+                clean: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            installed_version(&dir),
+            newer,
+            "a newer pointer is the installed version"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// UPD-RT U6: the high-water mark persists with the store, is absent
+    /// from stores written before it existed, and only ever rises.
+    #[test]
+    fn high_water_persists_only_upward_and_old_stores_load_without_it() {
+        let mut store = TrustStore::default();
+        assert_eq!(store.high_water(), None);
+        store.raise_high_water(&Version::new(0, 1, 13));
+        store.raise_high_water(&Version::new(0, 1, 10));
+        assert_eq!(
+            store.high_water(),
+            Some(Version::new(0, 1, 13)),
+            "never lowered"
+        );
+        // A store written before the mark existed still loads, with none.
+        let old: TrustStore =
+            serde_json::from_value(serde_json::json!({"last_check_ms": 7})).unwrap();
+        assert_eq!(old.high_water(), None);
+        assert_eq!(old.last_check_ms, Some(7));
+        // Unset, nothing is written — the file shape is unchanged for a fresh client.
+        assert_eq!(
+            serde_json::to_value(TrustStore::default()).unwrap(),
+            serde_json::json!({})
+        );
+        // A mark that no longer parses counts as none, never a panic.
+        let corrupt: TrustStore =
+            serde_json::from_value(serde_json::json!({"high_water": "soon"})).unwrap();
+        assert_eq!(corrupt.high_water(), None);
     }
 
     #[test]

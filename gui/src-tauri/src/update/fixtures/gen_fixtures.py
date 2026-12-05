@@ -122,6 +122,15 @@ def roster(members, seq, release, cosigners=()):
     return signed(c, R, release, cosigners)
 
 
+def roster_of(entries, seq, release, cosigners=()):
+    """Like `roster`, with explicit `(key_id, key_hex)` pairs — for a key that
+    is not one of ours (the small-order fixture below)."""
+    c = {"schema": R, "seq": seq, "issued_at": ISSUED,
+         "approvers": sorted(({"key_id": i, "key": k} for i, k in entries),
+                             key=lambda a: a["key_id"])}
+    return signed(c, R, release, cosigners)
+
+
 def write(name, doc):
     (OUT / name).write_text(up.render_document(doc), encoding="utf-8")
     return name
@@ -159,6 +168,15 @@ written.append(write("roster_v1_swapped.json", roster(["alice", "mallory"], 1, "
 written.append(write("roster_v1_release_as_approver.json", roster(["alice", "release"], 1, "release")))
 # v1 signed by mallory's key: not the pinned release key.
 written.append(write("roster_v1_mallory.json", roster(["alice", "bob"], 1, "mallory")))
+# UPD-RT U5 — a small-order ("weak") approver key. Under the identity point the
+# universal signature (R = basepoint, S = 1) verifies for ANY message — with
+# dalek's lenient verify AND with openssl's — so without the structural
+# refusal this roster plus the manifest below satisfy quorum with a signature
+# anyone can forge. Hand-built: roster-build refuses the key.
+WEAK = "01" + "00" * 31
+UNIVERSAL = "5866" + "66" * 30 + "01" + "00" * 31
+written.append(write("roster_v1_weak.json",
+                     roster_of([("alice", pub("alice")), ("trent", WEAK)], 1, "release")))
 
 # --- manifests --------------------------------------------------------------
 BOTH = [F_RULES, F_DATA]
@@ -202,6 +220,29 @@ written.append(write("manifest_0.1.13_wrong_approver_key.json", m))
 # unknown category: verified, but needs a newer wrapper → NewVersion notice.
 written.append(write("manifest_0.1.13_unknown_category.json",
                      manifest(core([F_DATA, file_entry("plugins/x.bin")], version="0.1.13"), "release", ["alice"])))
+# UPD-RT U4 — the same, as a SECURITY update: the one update this wrapper
+# cannot apply, so it must be the loud notice (never the badge).
+written.append(write("manifest_0.1.13_unknown_category_security.json",
+                     manifest(core([F_DATA, file_entry("plugins/x.bin")], version="0.1.13", security=True),
+                              "release", ["alice"])))
+# UPD-RT U4 — a rotation riding a manifest that needs a new wrapper: the key
+# is NOT adopted here (nothing is loaded); the published chain adopts it.
+written.append(write("manifest_0.1.11_rotation_unknown_category.json",
+                     manifest(core([F_DATA, file_entry("plugins/x.bin")], version="0.1.11", rotate_to=K2),
+                              "release", ["alice"])))
+# UPD-RT U5 — "trent" (the weak key) co-signs with the universal signature:
+# a forged approver signature, refused because the KEY is refused.
+m = manifest(core(BOTH, version="0.1.13"), "release", ["alice"])
+m["signatures"]["approvers"].append({"key_id": "trent", "key": WEAK, "signature": UNIVERSAL})
+m["signatures"]["approvers"].sort(key=lambda s: s["key_id"])
+written.append(write("manifest_0.1.13_weak_approver_sig.json", m))
+# UPD-RT U5 — rotation naming the identity point: once adopted, every later
+# "release signature" would be public property.
+written.append(write("manifest_0.1.13_rotation_weak.json",
+                     manifest(core([], version="0.1.13", rotate_to=WEAK), "release", ["alice"])))
+# UPD-RT U6 — an OLDER signed manifest (below the first content update, equal
+# to this wrapper's built-in version): what a host serves to roll a client back.
+written.append(write("manifest_0.1.9.json", manifest(core(BOTH, version="0.1.9"), "release", ["alice"])))
 # 'resolver' category: never permitted (plan §8) — structural refusal.
 written.append(write("manifest_0.1.13_resolver.json",
                      manifest(core([file_entry("resolver/x.js")], version="0.1.13"), "release", ["alice"])))
@@ -295,6 +336,10 @@ emit_index("steps_index_rotation_then_replacement.json",
 # never loads.
 emit_index("steps_index_rotation_content_two.json",
            [(load("manifest_0.1.11_rotation_content.json"), load("roster_v1_k2.json")), R2])
+# A rotation that rode a manifest needing a new wrapper (UPD-RT U4): the client
+# does not adopt the key from the badge path; the chain adopts it.
+emit_index("steps_index_rotation_unknown_category.json",
+           [(load("manifest_0.1.11_rotation_unknown_category.json"), load("roster_v1_k2.json"))])
 
 print(f"wrote {len(written)} documents + keys.json + content.json to {OUT}")
 for w in written:

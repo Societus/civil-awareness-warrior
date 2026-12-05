@@ -29,14 +29,19 @@
 use crate::api::{LeaseResponse, SignedChunkContract};
 use crate::error::LeaseVerifyError;
 use crate::staging::validate_blob_key;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 
 #[cfg(test)]
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer, SigningKey, Verifier};
 use serde_json::Value;
 
 /// Parse the operator public key from its 64-char lowercase/uppercase hex
 /// form (raw 32-byte ed25519 verifying key).
+///
+/// Refuses more than a malformed point (UPD-RT U5): dalek's decompression
+/// also accepts small-order points and non-canonical `y` encodings, and a
+/// small-order key verifies a forged signature for *any* message — so under
+/// one, the signature check is a no-op. Such a value is not a key: `Err`.
 pub fn parse_public_key_hex(public_key_hex: &str) -> Result<VerifyingKey, LeaseVerifyError> {
     let bytes = hex::decode(public_key_hex.trim())
         .map_err(|_| LeaseVerifyError::BadPublicKey(format!("not hex: {public_key_hex}")))?;
@@ -47,8 +52,36 @@ pub fn parse_public_key_hex(public_key_hex: &str) -> Result<VerifyingKey, LeaseV
         )));
     }
     let arr: [u8; 32] = bytes.try_into().expect("length checked above");
-    VerifyingKey::from_bytes(&arr)
-        .map_err(|_| LeaseVerifyError::BadPublicKey("not a valid ed25519 point".to_string()))
+    let key = VerifyingKey::from_bytes(&arr)
+        .map_err(|_| LeaseVerifyError::BadPublicKey("not a valid ed25519 point".to_string()))?;
+    if let Some(why) = weak_point_problem(&key, &arr) {
+        return Err(LeaseVerifyError::BadPublicKey(why.to_string()));
+    }
+    Ok(key)
+}
+
+/// Why a decompressed point is not usable as a *key*, or `None`.
+///
+/// `VerifyingKey::from_bytes` is lenient on purpose (it decompresses
+/// signature `R`s too), so the two properties a key needs are checked here:
+///
+/// * **Not of small order.** For the eight torsion points the verification
+///   equation collapses: `(R = basepoint, S = 1)` verifies under the identity
+///   point for every message, with both dalek's lenient `verify` and
+///   openssl's. Nobody reviewing hex can spot a torsion point, so a key that
+///   arrives as text (a roster entry, a pasted setting) must be refused here.
+/// * **Canonically encoded.** `from_bytes` accepts `y ≥ p` (the low 255 bits
+///   are not reduced) and `to_bytes` echoes the input, so one point can be
+///   spelled several ways — and a second spelling of a key would slip past
+///   every "is this key listed twice" rule that compares hex strings.
+fn weak_point_problem(key: &VerifyingKey, bytes: &[u8; 32]) -> Option<&'static str> {
+    if key.is_weak() {
+        return Some("small-order (weak) ed25519 point — a forged signature verifies under it for any message");
+    }
+    if key.to_edwards().compress().to_bytes() != *bytes {
+        return Some("not the canonical encoding of an ed25519 point (y is not reduced below p)");
+    }
+    None
 }
 
 /// Deterministic JSON: recursively sorted object keys, no whitespace,
@@ -152,6 +185,11 @@ pub fn build_contract_payload(chunk_id: &str, contract: &SignedChunkContract) ->
 /// Verify a contract's embedded operator signature. Returns false (never
 /// panics) for malformed keys, malformed signatures, unsigned contracts, or
 /// any payload mismatch.
+///
+/// `verify_strict`, not `verify` (UPD-RT U5): strict verification also
+/// refuses small-order `R`/key and non-canonical `S`, so this stays fail-closed
+/// even if a weak key ever reached it by another path. Honest signatures
+/// (openssl, node) are canonical and pass unchanged.
 pub fn verify_contract(
     public_key_hex: &str,
     chunk_id: &str,
@@ -170,7 +208,7 @@ pub fn verify_contract(
     };
     let sig = Signature::from_bytes(&sig_arr);
     let payload = build_contract_payload(chunk_id, contract);
-    key.verify(&payload, &sig).is_ok()
+    key.verify_strict(&payload, &sig).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -483,5 +521,71 @@ mod tests {
             vk.verify(&payload, &sig).is_ok(),
             "node ed25519 signature must verify under dalek"
         );
+    }
+
+    /// UPD-RT U5: a small-order key is not a key. The red team's vector —
+    /// `(R = basepoint, S = 1)` verifies under the identity point for ANY
+    /// message with dalek's lenient `verify` — is pinned here so the refusal
+    /// below stays honest about what it refuses. All eight torsion points and
+    /// their non-canonical spellings (`y + p`) are refused at parse, and the
+    /// universal signature never verifies through `verify_contract`.
+    #[test]
+    fn small_order_keys_are_refused_and_the_universal_signature_never_verifies() {
+        let identity = format!("01{}", "00".repeat(31));
+        let universal = format!("5866{}01{}", "66".repeat(30), "00".repeat(31));
+
+        // The hazard, with the lenient verifier this module used to call.
+        let mut bytes = [0u8; 32];
+        bytes[0] = 1;
+        let weak = VerifyingKey::from_bytes(&bytes).expect("dalek decompresses the identity");
+        assert!(weak.is_weak());
+        let sig = Signature::from_bytes(&hex::decode(&universal).unwrap().try_into().unwrap());
+        assert!(weak.verify(b"any message at all", &sig).is_ok());
+        assert!(weak.verify(b"and any other", &sig).is_ok());
+        assert!(weak.verify_strict(b"any message at all", &sig).is_err());
+
+        // Every weak encoding is refused as a key: the eight torsion points…
+        let torsion = [
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        ];
+        for key in torsion {
+            let err = parse_public_key_hex(key).expect_err("small-order key accepted");
+            assert!(err.to_string().contains("small-order"), "{key}: {err}");
+        }
+        // …and their non-canonical spellings — `y + p`, which `from_bytes`
+        // accepts without reducing (openssl accepts the universal signature
+        // under `eeff…` too).
+        let non_canonical = [
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ];
+        for key in non_canonical {
+            let err = parse_public_key_hex(key).expect_err("non-canonical weak key accepted");
+            assert!(err.to_string().contains("small-order"), "{key}: {err}");
+        }
+
+        // So a contract "signed" under one verifies nothing.
+        let mut contract = fixture_contract(1_799_999_999_999);
+        contract.operator_signature_hex = universal;
+        assert!(!verify_contract(
+            &identity,
+            "0f0e6d3a-1111-4222-8333-444455666666",
+            &contract
+        ));
+
+        // A real key is untouched by the stricter rules.
+        assert!(parse_public_key_hex(
+            "8359ca483160a873f3ebef81103c1c6b227fc8b06d623c8e881204c246c38635"
+        )
+        .is_ok());
     }
 }

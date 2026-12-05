@@ -22,6 +22,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -500,6 +501,65 @@ check("5 approvers: 3 signatures pass (extra approvers allowed)",
 check("release signature alone never satisfies quorum", not verify(make_manifest(c45), five)[0])
 
 # -----------------------------------------------------------------------------
+# 7b. weak keys (UPD-RT U5): a small-order public key is not a key
+# -----------------------------------------------------------------------------
+print("\n== weak keys ==")
+IDENTITY = "01" + "00" * 31
+# The red team's universal signature: R = basepoint, S = 1. Under the identity
+# point it verifies for ANY message with a lenient verifier — openssl 3.6
+# included — so a weak roster entry turns "approver signature" into a public
+# property. Nothing below trusts a signature check to catch it: the KEY is.
+UNIVERSAL = "5866" + "66" * 30 + "01" + "00" * 31
+check("exactly eight small-order encodings, all refused",
+      len(up.SMALL_ORDER_KEYS) == 8 and all(up.weak_key_problem(k) for k in up.SMALL_ORDER_KEYS))
+check("non-canonical y (>= p) spellings are refused",
+      all(up.weak_key_problem(k) for k in ("ed" + "ff" * 30 + "7f", "ee" + "ff" * 30 + "7f", "ee" + "ff" * 31)))
+check("a real key is not a weak key",
+      up.weak_key_problem(pub("release")) is None and up.weak_key_problem(VEC_PUB) is None)
+check("the shape rule stays with the caller", up.weak_key_problem("zz") is None and up.weak_key_problem(7) is None)
+expect_error("--rotate-to-key refuses a small-order key", up.build_manifest_core, None, allow,
+             "0.1.10", False, IDENTITY, ISSUED, contains="small-order")
+expect_error("roster-build refuses a small-order approver key, naming the approver", up.build_roster_core,
+             [("trent", IDENTITY)], 1, ISSUED, contains="approver 'trent' public key is a small-order")
+expect_error("--release-key / --expect-key / --anchor-key refuse a small-order key", up.normalize_hex64,
+             IDENTITY, "--release-key", contains="small-order")
+check("openssl_verify refuses a small-order key even under the universal signature",
+      not up.openssl_verify(IDENTITY, VEC_PAYLOAD.encode(), UNIVERSAL))
+# The attack end to end: a roster carrying the identity point as an approver
+# and a manifest whose "trent" record is the universal forgery. Before this
+# fix verify() PASSED it: "quorum met: 2 valid approver signature(s) (alice, trent)".
+weak_roster = {**{"schema": R, "seq": 1, "issued_at": ISSUED,
+                  "approvers": sorted([{"key_id": "alice", "key": pub("alice")},
+                                       {"key_id": "trent", "key": IDENTITY}], key=lambda a: a["key_id"])},
+               "signatures": {"approvers": [], "release": None}}
+up.add_release_signature(weak_roster, R, key("release"))
+forged = make_manifest(make_core([F_RULES]), approvers=["alice"])
+forged["signatures"]["approvers"].append({"key_id": "trent", "key": IDENTITY, "signature": UNIVERSAL})
+forged["signatures"]["approvers"].sort(key=lambda s: s["key_id"])
+check("the forgery has the shape of a valid record (structure alone would pass the manifest)",
+      up.validate_manifest_document(forged) == [])
+probs = up.validate_roster_document(weak_roster)
+check("a roster with a small-order approver key is structurally invalid",
+      bool(probs) and "roster.approvers[1].key" in probs[0] and "small-order" in probs[0], str(probs))
+ok, report, _ = verify(forged, weak_roster)
+check("weak roster + forged approver signature FAILS verify — the key is refused, not the signature",
+      not ok and any("small-order" in t for _, t in report), str(report))
+ok, report = up.verify_roster(weak_roster, pub("release"))
+check("verify-roster FAILS a roster with a small-order approver key", not ok, str(report))
+# The same key in the document's own rotation / release-signature records.
+weak_rot = make_manifest(make_core([], rotate_to=IDENTITY), approvers=["alice"])
+probs = up.validate_manifest_document(weak_rot)
+check("rotation to a small-order key is structurally invalid",
+      bool(probs) and any("new_release_key" in p and "small-order" in p for p in probs), str(probs))
+ok, report, _ = verify(weak_rot, roster)
+check("a rotation to a small-order key FAILS verify", not ok and any("small-order" in t for _, t in report), str(report))
+weak_release = copy.deepcopy(good)
+weak_release["signatures"]["release"]["key"] = IDENTITY
+probs = up.validate_manifest_document(weak_release)
+check("a release-signature record naming a small-order key is structurally invalid",
+      bool(probs) and any("signatures.release.key" in p and "small-order" in p for p in probs), str(probs))
+
+# -----------------------------------------------------------------------------
 # 8. rotation chain
 # -----------------------------------------------------------------------------
 print("\n== rotation chain ==")
@@ -782,6 +842,63 @@ check("manifest-build with a category outside --category -> exit 2", p.returncod
 p = cli("manifest-build", "--content-dir", content, "--allowlist", work / "allowlist.txt", "--version", "0.1.10", "--issued-at", ISSUED)
 check("manifest-build to stdout: document on stdout, summary on stderr", p.returncode == 0
       and p.stdout.startswith("{\n") and "unsigned" in p.stderr)
+
+# -----------------------------------------------------------------------------
+# 9b. release gate (UPD-RT U7): the update-channel pins must be real
+# -----------------------------------------------------------------------------
+print("\n== release gate ==")
+PINS = REPO / "tools" / "update-pack" / "check_release_pins.sh"
+MOD = REPO / "gui/src-tauri/src/update/mod.rs"
+SETTINGS = REPO / "gui/src-tauri/src/settings.rs"
+FIXTURE_KEYS = REPO / "gui/src-tauri/src/update/fixtures/keys.json"
+if shutil.which("bash"):
+    stand_in = [0]
+
+    def pins(key, digest, seq):
+        """A mod.rs stand-in carrying these three pins."""
+        stand_in[0] += 1
+        path = TMP / f"mod-{stand_in[0]}.rs"
+        path.write_text(f'pub const PINNED_RELEASE_KEY_HEX: &str = "{key}";\n'
+                        f'pub const PINNED_ROSTER_DIGEST_HEX: &str = "{digest}";\n'
+                        f'pub const PINNED_ROSTER_SEQ: u64 = {seq};\n')
+        return path
+
+    def gate(mod):
+        return subprocess.run(["bash", str(PINS), str(mod), str(SETTINGS), str(FIXTURE_KEYS)],
+                              capture_output=True, text=True)
+
+    digest = hashlib.sha256(b"roster v1").hexdigest()
+    # The repo as committed: no ceremony yet — the gate must fail the release.
+    p = gate(MOD)
+    check("the committed pins (no ceremony yet) fail the release gate",
+          p.returncode == 1 and "PINNED_RELEASE_KEY_HEX is empty" in p.stdout, p.stdout + p.stderr)
+    p = gate(pins("", digest, 1))
+    check("empty release key -> exit 1", p.returncode == 1 and "is empty" in p.stdout, p.stdout + p.stderr)
+    p = gate(pins(json.loads(FIXTURE_KEYS.read_text())["release"], digest, 1))
+    check("a TEST fixture key (update/fixtures/keys.json) -> exit 1",
+          p.returncode == 1 and "TEST fixture key" in p.stdout, p.stdout + p.stderr)
+    p = gate(pins("AB" * 32, digest, 1))
+    check("an uppercase key -> exit 1", p.returncode == 1 and "64 lowercase hex" in p.stdout, p.stdout + p.stderr)
+    # rustfmt wraps the declaration over two lines (`&str =` + newline + `    "…";`).
+    declared = re.search(r'PUBLIC_KEY_HEX_DEFAULT: &str =\s*"([^"]*)"', SETTINGS.read_text())
+    contract = declared.group(1) if declared else ""
+    if contract:
+        p = gate(pins(contract, digest, 1))
+        check("the chunk-contract key as the release key -> exit 1 (one key, one role)",
+              p.returncode == 1 and "chunk-contract key" in p.stdout, p.stdout + p.stderr)
+    p = gate(pins(pub("release"), "", 1))
+    check("empty roster digest -> exit 1", p.returncode == 1 and "PINNED_ROSTER_DIGEST_HEX is empty" in p.stdout, p.stdout + p.stderr)
+    p = gate(pins(pub("release"), digest, 0))
+    check("roster seq 0 -> exit 1", p.returncode == 1 and "PINNED_ROSTER_SEQ must be >= 1" in p.stdout, p.stdout + p.stderr)
+    p = gate(pins(pub("release"), digest, 1))
+    check("a real key + digest + seq 1 -> exit 0 (this machine's test key is not a fixture key)",
+          p.returncode == 0 and "real values" in p.stdout, p.stdout + p.stderr)
+    twice = pins(pub("release"), digest, 1)
+    twice.write_text(twice.read_text() + f'pub const PINNED_RELEASE_KEY_HEX: &str = "{pub("release2")}";\n')
+    p = gate(twice)
+    check("a pin declared twice -> exit 1", p.returncode == 1 and "exactly once" in p.stdout, p.stdout + p.stderr)
+else:
+    skip("release gate", "bash not available")
 
 # -----------------------------------------------------------------------------
 # 10. cross-check against the operator chunk tool this scheme mirrors

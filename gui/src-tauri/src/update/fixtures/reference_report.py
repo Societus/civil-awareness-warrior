@@ -48,6 +48,13 @@ cases = [
     ("manifest_0.1.13_forged_record.json", roster, K1, {"rules", "data"}),
     ("manifest_0.1.13_wrong_approver_key.json", roster, K1, {"rules", "data"}),
     ("manifest_0.1.13_unknown_category.json", roster, K1, {"rules", "data"}),
+    # UPD-RT U4: the same as a security update (the wrapper shows it loud).
+    ("manifest_0.1.13_unknown_category_security.json", roster, K1, {"rules", "data"}),
+    # UPD-RT U6: an older signed manifest — verifies here; the wrapper's floor refuses it.
+    ("manifest_0.1.9.json", roster, K1, {"rules", "data"}),
+    # UPD-RT U5: the key itself is refused — before, this read "quorum met: 2 valid".
+    ("manifest_0.1.13_weak_approver_sig.json", doc("roster_v1_weak.json"), K1, {"rules", "data"}),
+    ("manifest_0.1.13_rotation_weak.json", roster, K1, {"rules", "data"}),
     ("manifest_0.1.13_resolver.json", roster, K1, {"rules", "data"}),
     ("manifest_0.1.8_downgrade.json", roster, K1, {"rules", "data"}),
     ("manifest_0.1.13_unsigned.json", roster, K1, {"rules", "data"}),
@@ -75,6 +82,7 @@ rcases = [
     ("roster_v1_k1.json", K1, doc("roster_v2_five.json")),
     ("roster_v1_release_as_approver.json", K1, None),
     ("roster_v1_mallory.json", K1, None),
+    ("roster_v1_weak.json", K1, None),
 ]
 for name, rk, current in rcases:
     ok, report = up.verify_roster(doc(name), rk, current)
@@ -105,6 +113,9 @@ chains = {
         [R1, (doc("manifest_0.1.12_k2_v2.json"), doc("roster_v2_five_k2.json"))],
     "steps_index_rotation_content_two.json":
         [(doc("manifest_0.1.11_rotation_content.json"), doc("roster_v1_k2.json")), R2],
+    # A rotation that rode a manifest needing a new wrapper (UPD-RT U4).
+    "steps_index_rotation_unknown_category.json":
+        [(doc("manifest_0.1.11_rotation_unknown_category.json"), doc("roster_v1_k2.json"))],
 }
 for name, chain in chains.items():
     ok, report, index = up.verify_step_chain(K1, roster, chain)

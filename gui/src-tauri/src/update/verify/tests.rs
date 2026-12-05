@@ -8,10 +8,16 @@
 //! roster re-sign).
 
 use super::*;
+use ed25519_dalek::{Verifier, VerifyingKey};
 use serde_json::json;
 
 const KNOWN: &[&str] = &["rules", "data"];
-const INSTALLED: Version = Version::new(0, 1, 9);
+/// A client at 0.1.9 with no high-water mark: the floor is the installed
+/// version, as it was before UPD-RT U6 split the two.
+const INSTALLED: Baseline = Baseline {
+    installed: Version::new(0, 1, 9),
+    floor: Version::new(0, 1, 9),
+};
 
 macro_rules! fixture {
     ($name:literal) => {
@@ -77,6 +83,22 @@ fn doc(name: &str) -> Value {
         }
         "roster_v1_k3.json" => fixture!("roster_v1_k3.json"),
         "roster_v2_five_k2.json" => fixture!("roster_v2_five_k2.json"),
+        // Small-order keys (UPD-RT U5), the loud-notice cases (U4), an older
+        // signed manifest (U6).
+        "roster_v1_weak.json" => fixture!("roster_v1_weak.json"),
+        "manifest_0.1.13_weak_approver_sig.json" => {
+            fixture!("manifest_0.1.13_weak_approver_sig.json")
+        }
+        "manifest_0.1.13_rotation_weak.json" => {
+            fixture!("manifest_0.1.13_rotation_weak.json")
+        }
+        "manifest_0.1.13_unknown_category_security.json" => {
+            fixture!("manifest_0.1.13_unknown_category_security.json")
+        }
+        "manifest_0.1.11_rotation_unknown_category.json" => {
+            fixture!("manifest_0.1.11_rotation_unknown_category.json")
+        }
+        "manifest_0.1.9.json" => fixture!("manifest_0.1.9.json"),
         other => panic!("no fixture {other}"),
     })
     .expect("fixture parses as JSON")
@@ -123,12 +145,17 @@ fn anchor_for(name: &str) -> RosterAnchor {
     }
 }
 
+/// A client at `installed` with no high-water mark (the pre-U6 shape).
+fn at(installed: Version) -> Baseline {
+    Baseline::new(installed, None)
+}
+
 fn verify(
     manifest: &str,
     roster: &str,
     current_key: &str,
     held: Option<&Roster>,
-    installed: Version,
+    baseline: Baseline,
 ) -> Result<Decision, Refusal> {
     verify_manifest(
         &doc(manifest),
@@ -136,7 +163,7 @@ fn verify(
         current_key,
         held,
         Some(&anchor()),
-        installed,
+        baseline,
         KNOWN,
     )
 }
@@ -360,7 +387,7 @@ fn same_version_is_up_to_date_not_an_update() {
         "roster_v1_k1.json",
         &key("release"),
         None,
-        Version::new(0, 1, 10),
+        at(Version::new(0, 1, 10)),
     )
     .expect("verified");
     assert_eq!(d.action, Action::UpToDate);
@@ -376,6 +403,98 @@ fn downgrade_is_refused_even_when_fully_signed() {
         INSTALLED,
     );
     refused(r, Step::Version, "downgrade refused");
+}
+
+/// UPD-RT U6: the floor and the installed version come apart. A corrupt
+/// pointer (or a wrapper upgrade) must not re-open what the client has
+/// already verified — and a verified-but-unapplied manifest must still
+/// apply when the host serves it again.
+#[test]
+fn the_no_downgrade_floor_is_the_newest_version_the_client_has_verified() {
+    let v = Version::new;
+    // Floor = max(installed, high-water), never below either.
+    assert_eq!(
+        Baseline::new(v(0, 1, 9), None),
+        Baseline {
+            installed: v(0, 1, 9),
+            floor: v(0, 1, 9)
+        }
+    );
+    assert_eq!(
+        Baseline::new(v(0, 1, 9), Some(v(0, 1, 13))),
+        Baseline {
+            installed: v(0, 1, 9),
+            floor: v(0, 1, 13)
+        }
+    );
+    assert_eq!(
+        Baseline::new(v(0, 1, 14), Some(v(0, 1, 13))),
+        Baseline {
+            installed: v(0, 1, 14),
+            floor: v(0, 1, 14)
+        },
+        "a stale mark never lowers the installed version"
+    );
+    let mut chain = Baseline::new(v(0, 1, 9), Some(v(0, 1, 10)));
+    chain.raising_floor_to(v(0, 1, 12));
+    chain.raising_floor_to(v(0, 1, 11));
+    assert_eq!(
+        chain,
+        Baseline {
+            installed: v(0, 1, 9),
+            floor: v(0, 1, 12)
+        },
+        "a hop can only raise the floor, and never moves `installed`"
+    );
+
+    // A client running 0.1.9 that has verified 0.1.13 (nothing loaded).
+    let seen = Baseline::new(v(0, 1, 9), Some(v(0, 1, 13)));
+    let manifest = |name: &str, installed: Version| {
+        verify(
+            name,
+            "roster_v1_k1.json",
+            &key("release"),
+            None,
+            at(installed),
+        )
+        .expect("verified at its own version")
+        .manifest
+    };
+    // Older than the mark is a downgrade — even the version it runs, even a
+    // fully signed 0.1.10 it would have applied yesterday.
+    for (name, version) in [
+        ("manifest_0.1.8_downgrade.json", "0.1.8"),
+        ("manifest_0.1.9.json", "0.1.9"),
+        ("manifest_0.1.10.json", "0.1.10"),
+    ] {
+        let e = action_for(&manifest(name, v(0, 1, 8)), seen, KNOWN)
+            .expect_err("older than the mark is a downgrade");
+        assert_eq!(e.step, Step::Version, "{e}");
+        let needle = format!(
+            "downgrade refused: manifest {version} is older than the newest version this client has verified (0.1.13)"
+        );
+        assert!(e.reason.contains(&needle), "{e}");
+    }
+    // At the mark but above installed: still an update to apply.
+    let apply = action_for(
+        &manifest("manifest_0.1.13_two_sigs.json", v(0, 1, 8)),
+        seen,
+        KNOWN,
+    )
+    .expect("not a downgrade");
+    assert_eq!(apply, Action::Apply);
+    // When the two coincide the refusal names the installed version.
+    let e = action_for(
+        &manifest("manifest_0.1.8_downgrade.json", v(0, 1, 8)),
+        Baseline::new(v(0, 1, 13), None),
+        KNOWN,
+    )
+    .expect_err("downgrade");
+    assert!(
+        e.reason
+            .contains("downgrade refused: manifest 0.1.8 is older than the installed 0.1.13"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -579,13 +698,196 @@ fn an_invalid_approver_record_is_a_refusal_not_a_skip() {
 }
 
 // ---------------------------------------------------------------------------
+// UPD-RT U5 — a small-order key is not a key
+// ---------------------------------------------------------------------------
+
+/// The red team's vector (Appendix A): the identity point, and `(R =
+/// basepoint, S = 1)` — the signature that verifies under it for ANY message.
+const IDENTITY_KEY: &str = "0100000000000000000000000000000000000000000000000000000000000000";
+const UNIVERSAL_SIG: &str = "58666666666666666666666666666666666666666666666666666666666666660100000000000000000000000000000000000000000000000000000000000000";
+/// The eight torsion points (canonical encodings; derived as `[L]P` against
+/// ed25519-dalek 2.2.0, the wrapper's lock) and the `y + p` spellings of two
+/// of them, which dalek's decompression accepts without reducing.
+const WEAK_KEYS: [&str; 12] = [
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+];
+
+fn weak_point(hex_key: &str) -> VerifyingKey {
+    VerifyingKey::from_bytes(&hex::decode(hex_key).unwrap().try_into().unwrap()).unwrap()
+}
+
+#[test]
+fn small_order_keys_are_refused_as_keys_and_the_universal_signature_never_verifies() {
+    // The hazard, pinned with the lenient verifier this module no longer
+    // calls, so the refusals below stay honest about what they refuse.
+    let weak = weak_point(IDENTITY_KEY);
+    assert!(weak.is_weak());
+    let sig = Signature::from_bytes(&hex::decode(UNIVERSAL_SIG).unwrap().try_into().unwrap());
+    assert!(weak
+        .verify(b"caw-update-manifest/v1:{anything}", &sig)
+        .is_ok());
+    assert!(weak.verify(b"a totally different message", &sig).is_ok());
+    assert!(weak
+        .verify_strict(b"caw-update-manifest/v1:{anything}", &sig)
+        .is_err());
+
+    // The wrapper's one signature gate is closed to every weak encoding…
+    for k in WEAK_KEYS {
+        assert!(key_problem(k).is_some(), "{k} must not be a key");
+        assert!(
+            !verify_signature(k, b"caw-update-manifest/v1:{anything}", UNIVERSAL_SIG),
+            "{k}: universal signature verified"
+        );
+    }
+    // …and open to a real one (the spec §3 vector is an openssl signature:
+    // strict verification does not refuse honest signatures).
+    assert!(key_problem(&key("release")).is_none());
+    assert!(verify_signature(
+        "baf56e2890eaf440132e3e087cefdc71c89799ec1aae1608d920688a0a7f0418",
+        b"caw-update-manifest/v1:{\"categories\":[\"rules\"],\"files\":[{\"category\":\"rules\",\"path\":\"rules/us-az/rules.json\",\"sha256\":\"9d80fd5b8b1e66e0eb1a8f15644749bbdcb6304691b9d3de20aa4010cdac2bc1\",\"size\":7}],\"issued_at\":1764900000000,\"schema\":\"caw-update-manifest/v1\",\"security\":false,\"version\":\"0.1.10\"}",
+        "4f79e41da19d1e84136a355bbd607eaf8b4941b9d2325ed8ce336844fac0ae6b0bf20bbf6e9b08a2ebe36cac1fa55425336261c8ecb0b8ba2aa5f7dc0ec69408"
+    ));
+    // The shape rule keeps its own words.
+    assert_eq!(key_problem("zz"), Some("must be 64 lowercase hex"));
+}
+
+/// Structural refusal, before any signature is looked at, wherever a
+/// document names a key *as a key*: a roster approver, a rotation target,
+/// a release-signature key.
+#[test]
+fn a_weak_key_is_refused_structurally_wherever_a_document_names_one() {
+    // Roster approver key.
+    let mut roster = doc("roster_v1_k1.json");
+    roster["approvers"][1]["key"] = json!(IDENTITY_KEY);
+    let e = validate_roster(&roster).expect_err("weak approver key");
+    assert_eq!(e.step, Step::Structure, "{e}");
+    assert!(
+        e.reason
+            .contains("roster.approvers[1].key is not a usable ed25519 public key"),
+        "{e}"
+    );
+    // Rotation target: structure refuses it ahead of the rotation step.
+    let mut manifest = doc("manifest_0.1.11_rotation.json");
+    manifest["key_rotation"]["new_release_key"] = json!(IDENTITY_KEY);
+    let r = verify_manifest(
+        &manifest,
+        &doc("roster_v1_k2.json"),
+        &key("release"),
+        None,
+        Some(&anchor()),
+        INSTALLED,
+        KNOWN,
+    );
+    refused(
+        r,
+        Step::Structure,
+        "manifest.key_rotation.new_release_key is not a usable ed25519 public key",
+    );
+    // Release-signature key, in a roster envelope and in a manifest envelope.
+    let mut roster = doc("roster_v1_k1.json");
+    roster["signatures"]["release"]["key"] = json!(IDENTITY_KEY);
+    let e = validate_roster(&roster).expect_err("weak release key");
+    assert!(
+        e.reason
+            .contains("roster.signatures.release.key is not a usable ed25519 public key"),
+        "{e}"
+    );
+    let mut manifest = doc("manifest_0.1.10.json");
+    manifest["signatures"]["release"]["key"] = json!(IDENTITY_KEY);
+    let e = validate_manifest(&manifest).expect_err("weak release key");
+    assert!(
+        e.reason
+            .contains("manifest.signatures.release.key is not a usable ed25519 public key"),
+        "{e}"
+    );
+}
+
+/// The attack the finding describes, with issuer-signed documents: a roster
+/// listing the identity point as an approver, and a manifest whose "trent"
+/// record is the universal forgery. The forgery is real — it verifies under
+/// the key it names — and it is refused because the KEY is refused: with a
+/// weak entry a quorum-1 roster collapses to the release key alone.
+#[test]
+fn a_weak_roster_entry_cannot_forge_an_approver_signature() {
+    let roster = doc("roster_v1_weak.json");
+    let manifest = doc("manifest_0.1.13_weak_approver_sig.json");
+    // Honest about the hazard: dalek's lenient path accepts the record.
+    let payload = signed_string(&manifest).unwrap();
+    let trent = manifest["signatures"]["approvers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key_id"] == "trent")
+        .expect("trent's record");
+    let forged = Signature::from_bytes(
+        &hex::decode(trent["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert!(weak_point(IDENTITY_KEY)
+        .verify(payload.as_bytes(), &forged)
+        .is_ok());
+
+    // Refused at structure — the roster's weak key, before any signature.
+    let r = verify_manifest(
+        &manifest,
+        &roster,
+        &key("release"),
+        None,
+        Some(&anchor()),
+        INSTALLED,
+        KNOWN,
+    );
+    refused(
+        r,
+        Step::Structure,
+        "roster.approvers[1].key is not a usable ed25519 public key",
+    );
+    // Against the honest roster the same record is an outsider.
+    let r = verify(
+        "manifest_0.1.13_weak_approver_sig.json",
+        "roster_v1_k1.json",
+        &key("release"),
+        None,
+        INSTALLED,
+    );
+    refused(r, Step::Approver, "'trent' is not in the roster");
+    // A rotation naming the identity point never adopts it: after adoption
+    // every later "release signature" would be public property.
+    let r = verify(
+        "manifest_0.1.13_rotation_weak.json",
+        "roster_v1_k1.json",
+        &key("release"),
+        None,
+        INSTALLED,
+    );
+    refused(
+        r,
+        Step::Structure,
+        "new_release_key is not a usable ed25519 public key",
+    );
+}
+
+// ---------------------------------------------------------------------------
 // §8 — key rotation and the chain
 // ---------------------------------------------------------------------------
 
 #[test]
 fn rotation_chain_in_order() {
     let (k1, k2) = (key("release"), key("release2"));
-    let installed = Version::new(0, 1, 10);
+    let installed = at(Version::new(0, 1, 10));
 
     // R1 (K1→K2) verified under K1 with the K1-signed roster: a normal
     // update that additionally adopts the key.
@@ -624,7 +926,7 @@ fn rotation_chain_in_order() {
         "roster_v1_k2.json",
         &k2,
         Some(&adopted),
-        Version::new(0, 1, 11),
+        at(Version::new(0, 1, 11)),
     )
     .expect("post-rotation update under K2");
     assert_eq!(d.action, Action::Apply);
@@ -637,7 +939,7 @@ fn rotation_chain_in_order() {
         "roster_v1_k2.json",
         &k1,
         Some(&current),
-        Version::new(0, 1, 11),
+        at(Version::new(0, 1, 11)),
     );
     refused(r, Step::ReleaseSignature, "not the held key");
 
@@ -664,7 +966,7 @@ fn rotation_at_the_installed_version_adopts_the_key_only() {
         "roster_v1_k1.json",
         &k,
         Some(&held("roster_v1_k1.json")),
-        Version::new(0, 1, 11),
+        at(Version::new(0, 1, 11)),
     )
     .expect("verified");
     assert_eq!(d.action, Action::AdoptKey);
@@ -678,7 +980,7 @@ fn an_old_rotation_is_a_downgrade_and_adopts_nothing() {
         "roster_v1_k1.json",
         &k,
         Some(&held("roster_v1_k1.json")),
-        Version::new(0, 1, 12),
+        at(Version::new(0, 1, 12)),
     );
     refused(r, Step::Version, "downgrade refused");
 }
@@ -1136,7 +1438,7 @@ fn hop(
         current_key,
         held,
         Some(&anchor()),
-        floor,
+        Baseline::new(floor, None),
         KNOWN,
     )
 }
@@ -1405,7 +1707,7 @@ fn chain_hops_verify_under_the_key_and_roster_held_at_that_step() {
         &k2,
         Some(&current),
         Some(&anchor()),
-        Version::new(0, 1, 11),
+        Baseline::new(Version::new(0, 1, 11), None),
         KNOWN,
     );
     refused(
@@ -1431,7 +1733,7 @@ fn a_rotation_hop_must_leave_a_roster_its_new_key_verifies() {
         "roster_v1_k1.json",
         &k1,
         Some(&held("roster_v1_k1.json")),
-        floor
+        at(floor)
     )
     .is_ok());
 
@@ -1477,7 +1779,7 @@ fn a_hop_must_advance_trust_and_never_go_backwards() {
         "roster_v1_k1.json",
         &k1,
         Some(&current),
-        INSTALLED,
+        INSTALLED.installed,
     );
     refused(
         r,
@@ -1502,7 +1804,7 @@ fn a_hop_must_advance_trust_and_never_go_backwards() {
         "roster_v2_five.json",
         &k1,
         None,
-        INSTALLED,
+        INSTALLED.installed,
     );
     refused(
         r,

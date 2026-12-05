@@ -262,6 +262,12 @@ pub async fn run_check(
         }
     };
     trust.last_check_ms = Some(store::now_ms());
+    // UPD-RT U6: nothing older than the floor verifies — the newest of the
+    // content in place, this wrapper's built-in version, and the high-water
+    // mark (the newest version any verified manifest has named, kept in
+    // trust.json). What the client runs does not change with it: a manifest
+    // above the installed version is still an update to apply.
+    let baseline = verify::Baseline::new(installed, trust.high_water());
     let urls = match UpdateUrls::new(base_url) {
         Ok(u) => u,
         Err(e) => {
@@ -315,7 +321,7 @@ pub async fn run_check(
             current_key.clone(),
             store::held_roster(data_dir, &trust),
             Some(anchor.clone()),
-            installed,
+            baseline,
         );
         match catch_up_rotations(data_dir, &mut trust, &urls, fetcher, latest, walk).await {
             // The walk's own notices go out first, in order.
@@ -402,7 +408,7 @@ pub async fn run_check(
         data_dir,
         &trust,
         anchor,
-        installed,
+        baseline,
     ) {
         Ok(decision) => {
             act_on(
@@ -519,7 +525,10 @@ async fn catch_up_rotations(
     latest: &PeekedManifest,
     mut walk: loader::ChainWalk,
 ) -> CatchUp {
-    let installed = walk.floor;
+    // What the client runs and its floor at the start of the walk. The walk
+    // raises `walk.baseline.floor` hop by hop; the last step's own manifest
+    // is acted on against this one, so "installed" still means installed.
+    let baseline = walk.baseline;
     // `run_check` refuses an unanchored build before fetching anything, so a
     // walk always has a digest to start from — and fails closed regardless.
     let Some(digest) = walk.roster_digest() else {
@@ -686,8 +695,9 @@ async fn catch_up_rotations(
         // The newest thing the host published is this rotation (§8.1 step
         // 7: the next manifest follows under the new key). It was adopted
         // above like every hop; act on it for its content and its notice,
-        // against the installed version rather than the chain floor. Its
-        // own rotation is the action's to announce, not the walk's.
+        // against the floor the client started from rather than the chain's
+        // raised one. Its own rotation is the action's to announce, not the
+        // walk's.
         let notices = loud_for(walk.rotations.len() - usize::from(last_rotates))
             .into_iter()
             .collect();
@@ -699,8 +709,7 @@ async fn catch_up_rotations(
             ),
         );
         let mut decision = last.decision;
-        decision.action = match verify::action_for(&decision.manifest, installed, KNOWN_CATEGORIES)
-        {
+        decision.action = match verify::action_for(&decision.manifest, baseline, KNOWN_CATEGORIES) {
             Ok(action) => action,
             Err(refusal) => return CatchUp::Refused { refusal, notices },
         };
@@ -806,6 +815,11 @@ async fn act_on(
     on_notice: &mut (dyn FnMut(&NoticeOut) + Send),
 ) -> CheckReport {
     let manifest = &decision.manifest;
+    // UPD-RT U6: the core verified, so its version is now the lowest this
+    // client will ever accept again. Recorded before anything else happens,
+    // so a refused download or a failed switch cannot take it back — the next
+    // check persists it with the rest of the store.
+    trust.raise_high_water(&manifest.version);
     match decision.action {
         Action::UpToDate => {
             if trust
@@ -832,6 +846,61 @@ async fn act_on(
                 .filter(|c| !KNOWN_CATEGORIES.contains(&c.as_str()))
                 .cloned()
                 .collect();
+            let version = manifest.version.to_string();
+            let categories = unknown.join(",");
+            // UPD-RT U4. This is the one update the wrapper cannot apply: the
+            // user has to install a new wrapper. When it is a SECURITY update
+            // that is exactly when plan §5 must fire — the loud notice, at
+            // every start until installed — not the badge. Nothing is loaded.
+            if manifest.security {
+                if let Some(new_key) = &manifest.new_release_key {
+                    store::log_line(
+                        data_dir,
+                        &format!(
+                            "ROTATION {version} to key {new_key} rides a manifest that needs a newer wrapper (category {categories}): NOT adopted here — the next check walks the published chain and adopts it there"
+                        ),
+                    );
+                }
+                store::log_line(
+                    data_dir,
+                    &format!(
+                        "SECURITY update {version} needs a newer wrapper (category {categories} is not built into this one); NOT loaded — install the new wrapper"
+                    ),
+                );
+                trust.notice = Some(Notice::SecurityRequired {
+                    version: version.clone(),
+                });
+                trust.last_refusal = None;
+                save(data_dir, trust);
+                let notice = NoticeOut::SecurityRequired {
+                    version: version.clone(),
+                    applied: false,
+                };
+                on_notice(&notice);
+                return report(
+                    installed,
+                    Outcome::NewVersion { version, unknown },
+                    Some(notice),
+                );
+            }
+            // A quiet badge never replaces a pending loud notice: the host
+            // serves only the latest manifest, so the next one in the train
+            // must not silence a security update that is still outstanding.
+            let loud_pending = trust.notice.as_ref().is_some_and(|n| {
+                matches!(n, Notice::SecurityRequired { .. }) && !n.resolved_at(*installed)
+            });
+            if loud_pending {
+                store::log_line(
+                    data_dir,
+                    &format!(
+                        "NEW VERSION {version} needs a newer wrapper (category {categories}); badge not shown — a security update is still pending and stays loud"
+                    ),
+                );
+                trust.last_refusal = None;
+                save(data_dir, trust);
+                let notice = pending_notice(trust, installed, on_notice);
+                return report(installed, Outcome::NewVersion { version, unknown }, notice);
+            }
             let notice = NoticeOut::NewVersion {
                 version: manifest.version.to_string(),
             };
@@ -1008,6 +1077,8 @@ async fn act_on(
 /// Steps 1–2 of MANIFEST.md §6 on raw bytes: strict parse of both
 /// documents, then the algorithm against the key and roster the client
 /// holds (the pinned anchor standing in for a roster it has yet to adopt).
+/// `baseline` carries the installed version and the no-downgrade floor
+/// (UPD-RT U6).
 fn verify_documents(
     manifest_bytes: &[u8],
     roster_bytes: &[u8],
@@ -1015,7 +1086,7 @@ fn verify_documents(
     data_dir: &Path,
     trust: &TrustStore,
     anchor: Option<&RosterAnchor>,
-    installed: Version,
+    baseline: verify::Baseline,
 ) -> Result<Decision, verify::Refusal> {
     let manifest = verify::parse_document(manifest_bytes, verify::MANIFEST_SCHEMA)?;
     let roster = verify::parse_document(roster_bytes, verify::ROSTER_SCHEMA)?;
@@ -1026,14 +1097,16 @@ fn verify_documents(
         current_key,
         held.as_ref(),
         anchor,
-        installed,
+        baseline,
         KNOWN_CATEGORIES,
     )
 }
 
-/// Trust after a verified manifest: the adopted key when it rotated, and
-/// the roster the approver signatures were counted against.
+/// Trust after a verified manifest: the adopted key when it rotated, the
+/// roster the approver signatures were counted against, and — for every
+/// verified manifest, hop or latest — the high-water mark (UPD-RT U6).
 fn commit_trust(trust: &mut TrustStore, manifest: &Manifest) {
+    trust.raise_high_water(&manifest.version);
     if let Some(new_key) = &manifest.new_release_key {
         trust.release_key = Some(new_key.clone());
     }

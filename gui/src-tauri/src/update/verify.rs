@@ -34,7 +34,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use ed25519_dalek::{Signature, Verifier};
+use ed25519_dalek::Signature;
 use lh_contributor_client::crypto::{canonical_json, parse_public_key_hex};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -397,14 +397,12 @@ fn manifest_problems(doc: &Value) -> Vec<String> {
             "manifest.key_rotation",
             &mut probs,
         ) {
-            if !r
-                .get("new_release_key")
-                .and_then(Value::as_str)
-                .is_some_and(is_hex64)
-            {
-                probs.push(
-                    "manifest.key_rotation.new_release_key must be 64 lowercase hex".to_string(),
-                );
+            if let Some(problem) = key_problem(
+                r.get("new_release_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ) {
+                probs.push(format!("manifest.key_rotation.new_release_key {problem}"));
             }
         }
         if obj.get("security") != Some(&Value::Bool(true)) {
@@ -468,8 +466,8 @@ fn roster_problems(doc: &Value) -> Vec<String> {
                     ));
                 }
                 let key = e.get("key").and_then(Value::as_str).unwrap_or_default();
-                if !is_hex64(key) {
-                    probs.push(format!("{where_}.key must be 64 lowercase hex"));
+                if let Some(problem) = key_problem(key) {
+                    probs.push(format!("{where_}.key {problem}"));
                 }
                 ids.push(id);
                 keys.push(key);
@@ -521,10 +519,10 @@ fn envelope_problems(doc: &Value, label: &str, probs: &mut Vec<String>) {
                 &format!("{label}.signatures.release"),
                 probs,
             ) {
-                if !r.get("key").and_then(Value::as_str).is_some_and(is_hex64) {
-                    probs.push(format!(
-                        "{label}.signatures.release.key must be 64 lowercase hex"
-                    ));
+                if let Some(problem) =
+                    key_problem(r.get("key").and_then(Value::as_str).unwrap_or_default())
+                {
+                    probs.push(format!("{label}.signatures.release.key {problem}"));
                 }
                 if !r
                     .get("signature")
@@ -700,6 +698,28 @@ fn is_hex128(s: &str) -> bool {
     is_hex(s, 128)
 }
 
+/// Why a 64-hex string is not a public key this wrapper will trust *as a
+/// key* — a roster entry, a rotation target, a release-signature key — or
+/// `None` when it is one (UPD-RT U5).
+///
+/// Stricter than dalek's decompression, which also accepts small-order
+/// points and non-canonical `y` encodings: under a small-order key a forged
+/// signature verifies for any message, so the structural step refuses the
+/// key itself before a single signature is looked at — nobody reviewing
+/// approver hex can spot a torsion point. The format-level rule is
+/// MANIFEST.md §2.3; the issuer refuses the same keys (`weak_key_problem`).
+fn key_problem(hex: &str) -> Option<&'static str> {
+    if !is_hex64(hex) {
+        return Some("must be 64 lowercase hex");
+    }
+    if parse_public_key_hex(hex).is_err() {
+        return Some(
+            "is not a usable ed25519 public key: small-order points (a forged signature verifies under them for any message) and non-canonical encodings are refused",
+        );
+    }
+    None
+}
+
 /// JSON integer in `0..=2^53−1`. `as_u64` is `None` for every float —
 /// including `7.0`, which `canonical_json` folds to `7`.
 fn is_json_int(v: Option<&Value>) -> bool {
@@ -765,17 +785,30 @@ pub fn path_problems(path: &str) -> Vec<String> {
 
 /// ed25519 over the payload bytes. `false` (never an error) for a malformed
 /// key or signature: this runs on untrusted input.
+///
+/// Strict on both ends (UPD-RT U5). The key: a small-order point verifies a
+/// forged signature for *any* message — `(R = basepoint, S = 1)` passes under
+/// the identity point with the lenient `verify`, and with openssl's — so one
+/// weak roster entry would make its "approver signature" public property.
+/// `parse_public_key_hex` refuses such keys and `ed25519_dalek::VerifyingKey::is_weak`
+/// is checked again here, because every signature in a document goes through
+/// this function. The signature: `verify_strict` additionally refuses
+/// small-order `R` and non-canonical `S`; honest signatures are canonical.
 pub fn verify_signature(public_key_hex: &str, payload: &[u8], signature_hex: &str) -> bool {
     let Ok(key) = parse_public_key_hex(public_key_hex) else {
         return false;
     };
+    if key.is_weak() {
+        return false;
+    }
     let Ok(bytes) = hex::decode(signature_hex) else {
         return false;
     };
     let Ok(arr) = <[u8; 64]>::try_from(bytes.as_slice()) else {
         return false;
     };
-    key.verify(payload, &Signature::from_bytes(&arr)).is_ok()
+    key.verify_strict(payload, &Signature::from_bytes(&arr))
+        .is_ok()
 }
 
 /// §2.1: `<schema>:<canonical core>`. The document must have passed
@@ -1145,7 +1178,10 @@ pub enum Action {
     /// Same version, no rotation: nothing to do.
     UpToDate,
     /// Carries a category this wrapper does not know: new function = a new
-    /// wrapper version. Load nothing, show the badge (plan §3.5).
+    /// wrapper version. Load nothing, show the badge (plan §3.5). A
+    /// `security` manifest lands here too: which notice it becomes — badge or
+    /// loud — is the caller's precedence rule (UPD-RT U4); the verifier only
+    /// decides what can be loaded.
     NewVersion,
 }
 
@@ -1155,19 +1191,51 @@ pub struct Decision {
     pub manifest: Manifest,
 }
 
+/// What a trusted manifest is compared against (UPD-RT U6).
+///
+/// Two numbers, because they come apart. `installed` is the content in
+/// place — equal is not an update, newer is. `floor` is the no-downgrade
+/// line, never below `installed`: the newest version any verified manifest
+/// has named, so that a corrupt pointer or a wrapper upgrade cannot re-open
+/// what the client has already moved past. A manifest at `installed` but
+/// under `floor` is refused; one at `floor` but above `installed` is still
+/// an update to apply (a security update whose download failed, served again).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Baseline {
+    pub installed: Version,
+    pub floor: Version,
+}
+
+impl Baseline {
+    /// A client running `installed` whose trust store has verified up to
+    /// `high_water` (nothing yet → `None`).
+    pub fn new(installed: Version, high_water: Option<Version>) -> Baseline {
+        Baseline {
+            installed,
+            floor: high_water.map_or(installed, |h| installed.max(h)),
+        }
+    }
+
+    /// Nothing older than `version` may verify from here on (a chain hop
+    /// raises the floor step by step); what the client runs does not move.
+    pub fn raising_floor_to(&mut self, version: Version) {
+        self.floor = self.floor.max(version);
+    }
+}
+
 /// MANIFEST.md §6 — the normative algorithm, with the wrapper's policy steps
 /// (`version` ordering, known categories) in their places.
 ///
 /// `current_key` is the release key the client holds now; `held` the roster
 /// it trusts (if any); `anchor` the roster this build pins, consulted only
-/// when nothing is held; `installed` the version to compare against.
+/// when nothing is held; `baseline` what `version` is compared against.
 pub fn verify_manifest(
     document: &Value,
     roster_document: &Value,
     current_key: &str,
     held: Option<&Roster>,
     anchor: Option<&RosterAnchor>,
-    installed: Version,
+    baseline: Baseline,
     known_categories: &[&str],
 ) -> Result<Decision, Refusal> {
     // 1–2. Structure (§4.1–4.4, §2.4), including the number type-check.
@@ -1188,10 +1256,10 @@ pub fn verify_manifest(
                 "key_rotation names the CURRENT release key (no-op rotation)",
             ));
         }
-        if parse_public_key_hex(new_key).is_err() {
+        if key_problem(new_key).is_some() {
             return Err(Refusal::new(
                 Step::Rotation,
-                "key_rotation.new_release_key is not a valid ed25519 public key",
+                "key_rotation.new_release_key is not a usable ed25519 public key (small-order points and non-canonical encodings are refused)",
             ));
         }
     }
@@ -1289,35 +1357,40 @@ pub fn verify_manifest(
     };
 
     // Version ordering + no-downgrade (§10; plan §3.5), then the action.
-    let action = action_for(&manifest, installed, known_categories)?;
+    let action = action_for(&manifest, baseline, known_categories)?;
 
     // 10. All passed: the core is trusted.
     Ok(Decision { action, manifest })
 }
 
-/// What the wrapper does with a trusted manifest, given `installed`:
-/// version ordering + no-downgrade (§10; plan §3.5) and the known-category
-/// rule (plan §3.5). Older is refused outright — a rotation included
-/// (§8.2). Equal is not an update: the only thing it may still carry is a
-/// rotation, which adopts the key without touching content (a version
-/// label never maps to two content sets). Shared by the ordinary path and
-/// the last hop of a chain walk, which may have verified the manifest
-/// against the chain's floor rather than the installed version.
+/// What the wrapper does with a trusted manifest, given the [`Baseline`] it
+/// was verified against: no-downgrade (§10; plan §3.5), version ordering and
+/// the known-category rule (plan §3.5). Below the floor is refused outright
+/// — a rotation included (§8.2). Equal to the installed version is not an
+/// update: the only thing it may still carry is a rotation, which adopts the
+/// key without touching content (a version label never maps to two content
+/// sets). Shared by the ordinary path and the last hop of a chain walk,
+/// which may have verified the manifest against a floor the walk raised.
 pub fn action_for(
     manifest: &Manifest,
-    installed: Version,
+    baseline: Baseline,
     known_categories: &[&str],
 ) -> Result<Action, Refusal> {
-    if manifest.version < installed {
-        return Err(Refusal::new(
-            Step::Version,
+    if manifest.version < baseline.floor {
+        let reason = if baseline.floor > baseline.installed {
+            format!(
+                "downgrade refused: manifest {} is older than the newest version this client has verified ({})",
+                manifest.version, baseline.floor
+            )
+        } else {
             format!(
                 "downgrade refused: manifest {} is older than the installed {}",
-                manifest.version, installed
-            ),
-        ));
+                manifest.version, baseline.installed
+            )
+        };
+        return Err(Refusal::new(Step::Version, reason));
     }
-    Ok(if manifest.version == installed {
+    Ok(if manifest.version == baseline.installed {
         if manifest.new_release_key.is_some() {
             Action::AdoptKey
         } else {
@@ -1340,11 +1413,11 @@ pub fn action_for(
 /// One hop of the rotation chain (MANIFEST.md §8.2, step bundles): a step
 /// bundle's `manifest.json` + `roster.json` verified under the key and
 /// roster the client holds *at that step*, exactly as [`verify_manifest`]
-/// does — with the chain floor (the installed version, raised to each
-/// hop's) in place of `installed`, so a step can never be older than one
-/// before it. `held` is what the previous hop established, or `None` at
-/// the anchor (then only [`RosterAnchor`] may become the baseline, which
-/// is why the first step must carry the anchor's roster).
+/// does — with the chain floor (the client's own floor, raised to each
+/// hop's version) in place of the installed version, so a step can never be
+/// older than one before it. `held` is what the previous hop established,
+/// or `None` at the anchor (then only [`RosterAnchor`] may become the
+/// baseline, which is why the first step must carry the anchor's roster).
 ///
 /// The rules a hop adds on top of [`verify_manifest`]:
 ///
@@ -1362,7 +1435,7 @@ pub fn verify_chain_hop(
     current_key: &str,
     held: Option<&Roster>,
     anchor: Option<&RosterAnchor>,
-    floor: Version,
+    baseline: Baseline,
     known_categories: &[&str],
 ) -> Result<Decision, Refusal> {
     let manifest = parse_document(manifest_bytes, MANIFEST_SCHEMA)?;
@@ -1373,7 +1446,7 @@ pub fn verify_chain_hop(
         current_key,
         held,
         anchor,
-        floor,
+        baseline,
         known_categories,
     )?;
     let held_digest = held

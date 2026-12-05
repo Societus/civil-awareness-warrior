@@ -91,7 +91,10 @@ The full contributor train, packaged for the first time:
    seq) together: a fresh installer must never ship still trusting a
    rotated-away key or an old approver set (`tools/update-pack/MANIFEST.md`
    §8.2, §9). Either pin empty keeps the update channel `not_configured`
-   on every install of that build.
+   on every install of that build — and the Release workflow's guard now
+   refuses to build such a release: `tools/update-pack/check_release_pins.sh`
+   (also run by hand) fails on an empty or malformed pin, a TEST fixture key,
+   or the chunk-contract key reused as the release key.
 5. **A rotation or a roster change is published as a step** —
    `update-pack steps-emit` (MANIFEST.md §8.1 step 7, §8.2) verifies the
    whole history as a chain, writes `steps/<n>/{manifest,roster}.json` +
@@ -99,7 +102,7 @@ The full contributor train, packaged for the first time:
    differ. Publish the whole `steps/` directory with the rotation: clients
    that missed earlier rotations walk it to the newest key on their own.
 6. **Gates green before tagging** (repo convention):
-   `cargo test` in `src-tauri/` (234/236 as of UPD-K2; 2 ignored),
+   `cargo test` in `src-tauri/` (249/251 as of UPD-L; 2 ignored),
    `cargo build`, `cargo check --target x86_64-pc-windows-gnu`, and at
    the repo root `npm run build` + `npm run check`. Optional but
    recommended locally: `npx tauri build --bundles deb,appimage`.

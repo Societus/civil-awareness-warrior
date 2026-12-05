@@ -1,0 +1,12 @@
+{
+  "schema": "caw-update-steps/v1",
+  "steps": [
+    {
+      "from_release_key": "bcdfdb7a3a54fa4374b2b5ee78395ce0236e88fb4f9fe7eda35c394763673d2e",
+      "from_roster_digest": "2e2f72a953191833e52d9609d570b978e9b82361f479049422264d472c34356e",
+      "n": 1,
+      "to_release_key": "279775e85421c28c01e61513612a21b45fbc4d87a09f2c34faffef223aa1c8f7",
+      "to_roster_digest": "2e2f72a953191833e52d9609d570b978e9b82361f479049422264d472c34356e"
+    }
+  ]
+}

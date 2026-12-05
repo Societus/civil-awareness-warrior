@@ -81,7 +81,7 @@ Reference implementation (Python, `update_pack.py`): `canonical_json()`.
 |---------------|-----------------------------------------------------------------------------------------------|
 | payload bytes | UTF-8 encoding of `signed_string`                                                             |
 | signature     | ed25519 over the payload bytes (PureDSA, no hashing by the caller — `openssl pkeyutl -rawin`); **raw 64 bytes**, written as **128 lowercase hex** |
-| public key    | ed25519 raw 32 bytes, written as **64 lowercase hex**                                        |
+| public key    | ed25519 raw 32 bytes, written as **64 lowercase hex** — and it must *be* a key: not one of the eight small-order points, and canonically encoded (`y < p`). Under a small-order key a forged signature verifies for **any** message (`R = basepoint, S = 1` passes openssl's verifier under the identity point), so no signature check can catch it; both sides refuse the key itself wherever a document names one as a key — roster `approvers[].key`, `key_rotation.new_release_key`, `signatures.release.key` — and the wrapper verifies strictly (`verify_strict`: small-order `R`, non-canonical `S` refused). UPD-RT U5. |
 
 Private keys are PEM files with mode `0600`. Only `openssl` ever reads them.
 
@@ -209,7 +209,7 @@ Exactly one member:
 
 | Member             | Type   | Rules                                                   |
 |--------------------|--------|---------------------------------------------------------|
-| `new_release_key`  | string | 64 lowercase hex — the NEXT release public key. MUST differ from the key that signed this manifest. |
+| `new_release_key`  | string | 64 lowercase hex — the NEXT release public key, a usable key (§2.3: never small-order, canonical). MUST differ from the key that signed this manifest. |
 
 Presence forces `security: true` (rotation shows the loud notice, plan §6). Procedure and chain
 semantics: §8.
@@ -284,7 +284,7 @@ verifiable vector is §3.)
 | `schema`     | string              | yes      | Exactly `caw-approver-roster/v1`.                                                                               |
 | `seq`        | integer             | yes      | `≥ 1`. Monotonic: the wrapper MUST refuse a roster whose `seq` is lower than the one it already holds (§8.2). |
 | `issued_at`  | integer             | yes      | Unix milliseconds, `0..2^53−1`. Informational.                                                                 |
-| `approvers`  | array of objects    | yes      | Non-empty. Sorted ascending by `key_id`. `key_id` unique; **`key` unique** (one key listed twice would inflate the quorum count). Each entry has exactly `key_id` (identifier) and `key` (64 lowercase hex). |
+| `approvers`  | array of objects    | yes      | Non-empty. Sorted ascending by `key_id`. `key_id` unique; **`key` unique** (one key listed twice would inflate the quorum count). Each entry has exactly `key_id` (identifier) and `key` (64 lowercase hex, a usable key — §2.3). |
 
 No other members are permitted.
 
@@ -296,6 +296,9 @@ Same shape as §4.4: `release` (never `null` in a roster the wrapper accepts) an
 ### 5.3 Structural rules (refuse the roster on any violation)
 
 - All of §5.1; all of §2.4; no duplicate keys; no unknown keys.
+- Every key named as a key — `approvers[].key`, `signatures.release.key` — MUST be a usable
+  ed25519 key (§2.3): a small-order point or a non-canonical encoding refuses the roster
+  structurally, before any signature is looked at (UPD-RT U5).
 - `signatures.release.key` MUST equal the currently-held release key and the signature MUST verify.
   *A rotation therefore requires re-signing the roster under the new key (§8.1 step 4).*
 - The currently-held release key MUST NOT appear among `approvers[].key`. One key must never be
@@ -338,7 +341,8 @@ now), optional `known_categories` (the wrapper's built-in set).
 4. **Rotation sanity.** If `key_rotation` is present and `new_release_key == current_release_key`
    → refuse (no-op rotation is never legitimate).
 5. **Release signature.** `signatures.release` MUST be present, its `key` MUST equal
-   `current_release_key`, and ed25519(`key`, UTF-8(`S`), `signature`) MUST verify. Else refuse.
+   `current_release_key` (and be a usable key, §2.3), and ed25519(`key`, UTF-8(`S`), `signature`)
+   MUST verify — strictly in the wrapper (`verify_strict`). Else refuse.
 6. **Roster.** Verify the roster (§5.3) under the same `current_release_key`: structure,
    release signature. Apply the wrapper's `seq` monotonicity rule (§8.2). Else refuse.
 7. **Approver signatures.** For each `signatures.approvers[i]`: `key_id` MUST be in the roster,
@@ -348,11 +352,21 @@ now), optional `known_categories` (the wrapper's built-in set).
 8. **Quorum** (§7): `valid_count ≥ required(len(roster.approvers))`. Else refuse.
 9. **Categories.** Every `categories[i]` MUST be in `known_categories`; MUST NOT be `resolver` or any resolver-like name (`resolv*`), nor a private pipeline stem (`discovery`, `harvest`, `mint`, `roster`, `tier`) — plan §8: the manifest category list has no resolver category, ever.
    Unknown category = new function = new version: do not load, show notice (plan §3.5).
-10. **Result.** All passed → the core is trusted. If `key_rotation` is present: persist
+   **Notice precedence (wrapper, UPD-RT U4):** a `security` manifest that lands here is shown
+   as the LOUD notice and persisted until that version is installed — it is the one update the
+   wrapper cannot apply, so it is exactly when plan §5 must fire; a `key_rotation` riding it is
+   not adopted on this path (nothing is loaded) and the log says so — the published chain
+   adopts it on the next check (§8.2). A pending loud notice is never replaced by a quiet badge:
+   the host serves only the latest manifest, so the next one in the train must not silence a
+   security update that is still outstanding.
+10. **Result.** All passed → the core is trusted. The wrapper records the manifest's `version`
+    as its **high-water mark** before anything else (UPD-RT U6: the no-downgrade floor is
+    `max(installed, built-in version, high-water)`, persisted in `trust.json`, never lowered —
+    a refused download cannot take it back). If `key_rotation` is present: persist
     `new_release_key` as the release key **now** (after step 5 verified under the old key) and
     show the security notice. Continue with the plan's download step (§3.6): fetch every
-    `files[i].path`, verify `sha256` (MUST; `size` SHOULD be checked first as a cheap reject),
-    then the atomic pointer switch (§3.7).
+    `files[i].path` (never following a redirect — a 3xx is an error, UPD-RT U11), verify `sha256`
+    (MUST; `size` SHOULD be checked first as a cheap reject), then the atomic pointer switch (§3.7).
 
 Reference implementation: `verify_manifest()` in `update_pack.py`; its report lines map 1:1 to
 these steps.
@@ -437,8 +451,9 @@ bundle* and never changed.
   any other malformed document. A manifest signed by a key the client does not hold is refused
   in the signature's own words whether or not the chain could be walked.
 - **Step rules**, on top of §6 — each a refusal: a hop must change the release key or the roster's
-  core digest; no hop may be older than the one before it (the floor is the installed version,
-  raised to each hop's); a rotation hop's roster MUST be signed by the **new** key (§8.1 step 5) —
+  core digest; no hop may be older than the one before it (the floor is the client's
+  no-downgrade floor — installed version or high-water mark, whichever is newer — raised to
+  each hop's); a rotation hop's roster MUST be signed by the **new** key (§8.1 step 5) —
   the client leaves the hop holding that roster *and* that key; and a client holding nothing can
   take a first step only if its roster is the anchor (the anchor rule below).
 - Rotation manifests carry a `version` and are subject to the same **no-downgrade** rule as any
@@ -634,15 +649,17 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | Core digest (`sha256(payload)`) for reviewer confirmation   | tool         | printed by build/sign dry runs |
 | Category allowlist file, content hashing, path rules on disk| tool         | `manifest-build`               |
 | Refusing `resolver`, unsafe paths, release key in roster, no-op rotation, rotation without `security` | tool | `update_pack.py` (and the spec rules, which the wrapper also enforces) |
-| `version` ordering + no-downgrade                           | **wrapper**  | plan §3.5; triple compare      |
+| Small-order / non-canonical public keys refused as keys (§2.3, UPD-RT U5) | both | tool: `weak_key_problem` behind `normalize_hex64`, `validate_*`, `openssl_verify`; wrapper: `verify.rs::key_problem` + `verify_strict` |
+| `version` ordering + no-downgrade — floor = max(installed, built-in, high-water mark) (UPD-RT U6) | **wrapper**  | plan §3.5; triple compare; `verify::Baseline`, `TrustStore::high_water`, `installed_version` never below the built-in |
 | Roster `seq` monotonicity                                   | **wrapper**  | §5.1, §8.2                     |
 | Roster anchor (first roster = pinned `seq` + core digest); lost-store refusal; `trust.json.bak` | **wrapper** | §8.2, §9 |
 | Step bundles: index shape, one hop verified under the key + roster held at that step, resume from the last adopted hop | **wrapper** | §8.2 (`parse_steps_index`, `verify_chain_hop`, `walk_chain`) |
 | Built-in known-category set; refusing unknown categories    | **wrapper**  | plan §3.5; §6 step 9           |
-| Download + per-file `sha256`/`size` verification, atomic switch, delete-after-clean-run | **wrapper** | plan §3.6–3.7 |
+| Download + per-file `sha256`/`size` verification, atomic switch, delete-after-clean-run; redirects never followed (UPD-RT U11) | **wrapper** | plan §3.6–3.7 |
 | Persisting the adopted release key, hop by hop        | **wrapper**  | §8.2                            |
 | Publishing the chain: `steps/<n>/{manifest,roster}.json` + `steps/index.json`, immutable | host / `steps-emit` | §8.1 step 7, §8.2 |
-| Notices (silent / badge / loud security modal)              | **wrapper**  | plan §5; `security` flag       |
+| Notices (silent / badge / loud security modal); precedence — security + unknown category is loud, a pending loud notice is never downgraded (UPD-RT U4) | **wrapper**  | plan §5; `security` flag; §6 step 9 |
+| Release gate: the pins are real (key non-empty, not a fixture/contract key; digest; seq ≥ 1) (UPD-RT U7) | `check_release_pins.sh` | run by `release.yml` version-guard; tested by the runner §9b |
 | Where files are downloaded from (URL layout)                | host (UPD-F) | manifest is location-independent; files are identified by `path` |
 
 ---
@@ -662,6 +679,8 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | Verification algorithm (§6)                 | `verify_manifest`                                       | sign/verify §6, rotation chain §8     |
 | Roster rules incl. release-key-not-approver (§5.3) | `verify_roster`, `_check_roster_release`         | roster §5                             |
 | Rotation: no-op refused, security forced (§4.3, §8) | `add_release_signature`, `build_manifest_core` | rotation §8                     |
+| Small-order / non-canonical keys refused — builders, validators, verify, CLI keys (§2.3) | `weak_key_problem`, `SMALL_ORDER_KEYS`, `normalize_hex64`, `openssl_verify` | weak keys §7b: the universal-signature vector, end to end |
+| Release gate: real pins, fixture/contract key refused (UPD-RT U7) | `check_release_pins.sh` (run by `.github/workflows/release.yml`) | release gate §9b |
 | Roster replacement policy (§8.3)            | `cmd_roster_sign --current-roster`, `verify_roster(current_roster=…)` | roster §5, CLI §9     |
 | Step-bundle index rules (§8.2)              | `validate_steps_index`                                  | step bundles §8b: index rules |
 | Chain walk on the issuing side (§8.2)       | `verify_step_chain` (each step under the previous step's key + roster; step 1 = anchor roster) | step bundles §8b: chain |
