@@ -66,7 +66,7 @@ pub use verify::{Action, Decision, Manifest, RosterAnchor, Version};
 /// rather than trusting anything. Later keys are never pinned here — they
 /// arrive as verified `key_rotation` manifests and live in the trust store
 /// (plan §6: "binary pins the first key only").
-pub const PINNED_RELEASE_KEY_HEX: &str = "";
+pub const PINNED_RELEASE_KEY_HEX: &str = "82576d4c5c541e767a426023255f3ba5f9096a2f51bd295eeb07aeb713de0d1f";
 
 /// The core digest (64 lowercase hex, `core_digest(signed_string(roster))`)
 /// of the FIRST approver roster, pinned beside the key.
@@ -84,7 +84,7 @@ pub const PINNED_RELEASE_KEY_HEX: &str = "";
 /// rosters chain from it by co-signature; a build cut after a rotation or
 /// roster change re-pins the newest (key, digest, seq) — release checklist,
 /// MANIFEST.md §8.2 / §9.
-pub const PINNED_ROSTER_DIGEST_HEX: &str = "";
+pub const PINNED_ROSTER_DIGEST_HEX: &str = "bc5c5d27a35520b59c519516d07177c45f187c04c084a7d89c44c963b7dab6dc";
 
 /// The `seq` of the pinned roster (`1` at the key ceremony; re-pinned
 /// together with [`PINNED_ROSTER_DIGEST_HEX`] when a build moves the anchor).
