@@ -81,6 +81,8 @@ The app keeps its own trust record — the key it currently holds and the roster
 | Content update | Applies silently. Nothing to click. |
 | New version available | Badge + text strip with a Releases link, until you install that version. Never shown in place of a security update that is still outstanding — and a security update that needs the new version is shown the loud way (next row). |
 | Security update / key rotation | Loud: modal dialog, sound, and a banner re-shown at every start until it's installed. |
+| Security update / rotation applied | Calm confirmation naming the version — and whether a key rotation happened. Shown until you acknowledge it, even if the app was closed while it applied. |
+| Trust record lost | Loud: every update refuses until you restore the record or reinstall. The app never silently starts its trust over. |
 
 ## Download
 
