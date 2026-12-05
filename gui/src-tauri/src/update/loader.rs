@@ -13,7 +13,14 @@
 //!   the pointer rewritten atomically. A crash anywhere in between leaves
 //!   the pointer naming the old content.
 //! * the previous directory survives until one clean run, then is reaped
-//!   at the next start.
+//!   at the next start;
+//! * when the latest manifest is signed by a key the client does not hold
+//!   (UPD-RT U3: it was offline across a rotation), the published step
+//!   bundles are fetched and walked in order ([`walk_chain`]) — every hop
+//!   verified by [`super::verify`] under the key and roster the client
+//!   holds *at that step*, so the host's index can only route the walk to
+//!   a refusal. The loader fetches in order and carries the state along;
+//!   what each hop means is still not its decision.
 //!
 //! Network access is behind the [`Fetcher`] trait so every rule above is
 //! tested with an in-memory map — no network in tests.
@@ -27,7 +34,7 @@ use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 
 use super::store::{self, ContentPointer};
-use super::verify::{Manifest, Version};
+use super::verify::{Decision, Manifest, Refusal, Roster, RosterAnchor, Step, StepsIndex, Version};
 
 /// Largest file the loader will buffer. Content categories for this app are
 /// small data files; anything that declares more is refused before a byte
@@ -44,15 +51,18 @@ const REPLACED_PREFIX: &str = ".replaced-";
 
 /// Where the update host serves the channel. One base URL:
 ///
-/// | document | URL                                        |
-/// |----------|--------------------------------------------|
-/// | manifest | `{base}/manifest.json?from=<installed>`    |
-/// | roster   | `{base}/roster.json`                       |
-/// | files    | `{base}/content/<version>/<manifest path>` |
+/// | document     | URL                                            |
+/// |--------------|------------------------------------------------|
+/// | manifest     | `{base}/manifest.json?from=<installed>`         |
+/// | roster       | `{base}/roster.json`                           |
+/// | files        | `{base}/content/<version>/<manifest path>`     |
+/// | step index   | `{base}/steps/index.json`                      |
+/// | step bundle  | `{base}/steps/<n>/manifest.json`, `…/roster.json` |
 ///
 /// `from` tells the host which version the client runs so it can serve the
 /// right next step — rotations must arrive in order (MANIFEST.md §8.2). A
-/// static host ignores it.
+/// static host ignores it; the step bundles below are how a client that
+/// missed rotations catches up regardless (UPD-RT U3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateUrls {
     base: String,
@@ -94,6 +104,22 @@ impl UpdateUrls {
         format!("{}/roster.json", self.base)
     }
 
+    /// The rotation-chain index (MANIFEST.md §8.2 step bundles).
+    pub fn steps_index_url(&self) -> String {
+        format!("{}/steps/index.json", self.base)
+    }
+
+    /// Step `n`'s bundle: the manifest that carried the transition and the
+    /// roster it establishes. `n` is a validated step number from the
+    /// index (`>= 1`, built by this module, never from a document string).
+    pub fn step_manifest_url(&self, n: u64) -> String {
+        format!("{}/steps/{n}/manifest.json", self.base)
+    }
+
+    pub fn step_roster_url(&self, n: u64) -> String {
+        format!("{}/steps/{n}/roster.json", self.base)
+    }
+
     pub fn file_url(&self, version: &Version, path: &str) -> String {
         // `path` passed the manifest's segment rules at verification
         // (ASCII `[A-Za-z0-9._-]`, no `..`, no empty segment): nothing in it
@@ -103,6 +129,171 @@ impl UpdateUrls {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Rotation chain — walking the step bundles (MANIFEST.md §8.2, UPD-RT U3)
+// ---------------------------------------------------------------------------
+
+/// What the client holds as it walks the chain, step by step.
+pub struct ChainWalk {
+    /// The release key held at the current step.
+    pub key: String,
+    /// The roster held at the current step; `None` until the first hop on
+    /// a client that holds nothing yet (then the anchor is all it may
+    /// baseline on — which is why step 1 must carry the anchor's roster).
+    pub roster: Option<Roster>,
+    /// The roster this build pins, consulted while nothing is held.
+    pub anchor: Option<RosterAnchor>,
+    /// No hop may be older than this: the installed version, raised to
+    /// each hop's. The chain moves forward in `version` as in trust.
+    pub floor: Version,
+    /// Hops verified and adopted so far.
+    pub hops: usize,
+    /// Versions of the hops that rotated the key, in order (for the notice).
+    pub rotations: Vec<Version>,
+    /// The newest verified hop that was a security update carrying files.
+    /// A hop loads nothing, so if the walk stops before the latest manifest
+    /// is applied that content is still outstanding — and it must stay
+    /// loud until it installs, like any other pending security update.
+    pub security_content: Option<Version>,
+}
+
+impl ChainWalk {
+    pub fn new(
+        key: String,
+        roster: Option<Roster>,
+        anchor: Option<RosterAnchor>,
+        floor: Version,
+    ) -> ChainWalk {
+        ChainWalk {
+            key,
+            roster,
+            anchor,
+            floor,
+            hops: 0,
+            rotations: Vec::new(),
+            security_content: None,
+        }
+    }
+
+    /// The digest that names this position in the index: the held roster's
+    /// core digest, else the anchor's.
+    pub fn roster_digest(&self) -> Option<&str> {
+        self.roster
+            .as_ref()
+            .map(|r| r.core_digest.as_str())
+            .or_else(|| self.anchor.as_ref().map(|a| a.core_digest.as_str()))
+    }
+}
+
+/// One verified hop.
+pub struct Hop {
+    pub n: u64,
+    /// Steps in the published chain.
+    pub of: u64,
+    /// The key the step was verified under (held before the hop).
+    pub from_key: String,
+    /// `seq` of the roster held before the hop, if any.
+    pub from_roster_seq: Option<u64>,
+    /// The step bundle's manifest, trusted under `from_key`.
+    pub decision: Decision,
+}
+
+/// Why a walk stopped before the end. Trust then stays at the last hop
+/// that was adopted (each one is persisted as it verifies).
+pub enum ChainStop {
+    /// A document was refused; the reason names the step.
+    Refused(Refusal),
+    /// A step bundle could not be fetched.
+    Fetch(String),
+    /// A verified hop could not be persisted.
+    Adopt(String),
+}
+
+/// Walk steps `start..` of the chain in order, fetching each step bundle
+/// and verifying it under the key and roster the client holds at that
+/// step ([`verify::verify_chain_hop`]) — so the host's index can only
+/// route the walk to a refusal, never past a signature. `on_hop` runs after
+/// each verified hop with the trust it establishes, before the walk
+/// advances: the caller adopts and persists it there, so an interruption
+/// costs at most the hops not yet taken. Returns the last hop.
+pub async fn walk_chain(
+    fetcher: &dyn Fetcher,
+    urls: &UpdateUrls,
+    index: &StepsIndex,
+    start: usize,
+    walk: &mut ChainWalk,
+    known_categories: &[&str],
+    on_hop: &mut (dyn FnMut(&Hop) -> Result<(), String> + Send),
+) -> Result<Hop, ChainStop> {
+    let of = index.steps.len() as u64;
+    let mut last: Option<Hop> = None;
+    for entry in index.steps.iter().skip(start) {
+        let n = entry.n;
+        let manifest_url = urls.step_manifest_url(n);
+        let roster_url = urls.step_roster_url(n);
+        let manifest_bytes = fetcher
+            .fetch(&manifest_url, MAX_DOCUMENT_BYTES)
+            .await
+            .map_err(|e| ChainStop::Fetch(format!("step {n}/{of}: {e}")))?;
+        let roster_bytes = fetcher
+            .fetch(&roster_url, MAX_DOCUMENT_BYTES)
+            .await
+            .map_err(|e| ChainStop::Fetch(format!("step {n}/{of}: {e}")))?;
+        let decision = super::verify::verify_chain_hop(
+            &manifest_bytes,
+            &roster_bytes,
+            &walk.key,
+            walk.roster.as_ref(),
+            walk.anchor.as_ref(),
+            walk.floor,
+            known_categories,
+        )
+        .map_err(|inner| {
+            ChainStop::Refused(Refusal::new(Step::Chain, format!("step {n}/{of}: {inner}")))
+        })?;
+        // The index must describe what verified, or it is not the issuer's.
+        let manifest = &decision.manifest;
+        let to_key = manifest
+            .new_release_key
+            .as_deref()
+            .unwrap_or(walk.key.as_str());
+        if to_key != entry.to_release_key || manifest.roster.core_digest != entry.to_roster_digest {
+            return Err(ChainStop::Refused(Refusal::new(
+                Step::Chain,
+                format!(
+                    "step {n}/{of}: the index says this step adopts key {} and roster {}, but its signed documents lead to key {to_key} and roster {}",
+                    entry.to_release_key, entry.to_roster_digest, manifest.roster.core_digest
+                ),
+            )));
+        }
+        let hop = Hop {
+            n,
+            of,
+            from_key: walk.key.clone(),
+            from_roster_seq: walk.roster.as_ref().map(|r| r.seq),
+            decision,
+        };
+        on_hop(&hop).map_err(ChainStop::Adopt)?;
+        if let Some(new_key) = &hop.decision.manifest.new_release_key {
+            walk.key = new_key.clone();
+            walk.rotations.push(hop.decision.manifest.version);
+        }
+        walk.roster = Some(hop.decision.manifest.roster.clone());
+        walk.floor = hop.decision.manifest.version;
+        if hop.decision.manifest.security && !hop.decision.manifest.files.is_empty() {
+            walk.security_content = Some(hop.decision.manifest.version);
+        }
+        walk.hops += 1;
+        last = Some(hop);
+    }
+    last.ok_or_else(|| {
+        ChainStop::Refused(Refusal::new(
+            Step::Chain,
+            "no step to walk from this position",
+        ))
+    })
+}
+
 // Fetching
 // ---------------------------------------------------------------------------
 

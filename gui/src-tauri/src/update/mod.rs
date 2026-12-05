@@ -20,7 +20,13 @@
 //! One update check, in order — every failure keeps the current version,
 //! logs, and stops (plan §3):
 //!
-//! 1. fetch the manifest (`…/manifest.json?from=<installed>`) and the roster;
+//! 1. fetch the manifest (`…/manifest.json?from=<installed>`) and the roster.
+//!    Signed by a key the client does **not** hold? It was offline across a
+//!    rotation (or several): fetch `steps/index.json` and walk the published
+//!    chain from the client's own position, verifying and adopting each hop
+//!    under the key and roster it holds at that step
+//!    ([`catch_up_rotations`], MANIFEST.md §8.2 step bundles) — then go on
+//!    under the key now held;
 //! 2. verify both against the key the client holds and the roster it holds
 //!    — or, when it holds no roster yet, the one roster this build pins
 //!    ([`verify::RosterAnchor`]) — ([`verify::verify_manifest`] — structure,
@@ -30,7 +36,8 @@
 //! 4. rename staging into place, then repoint the loader atomically;
 //! 5. commit trust (adopted key, roster, notices) and emit the notice.
 //!
-//! Steps 3–5 only run for a trusted manifest that is newer than installed.
+//! Steps 3–5 only run for a trusted manifest that is newer than installed
+//! ([`act_on`]); a chain hop advances trust only, never content.
 //! A client that has baselined and then lost its trust store is refused
 //! before step 1 ([`store::TrustLost`]): the binary pin is not a fallback
 //! for it, because the pin is the *first* key and the first roster, and the
@@ -292,8 +299,103 @@ pub async fn run_check(
         }
     };
 
-    // 2. Verify.
-    let decision = match verify_documents(
+    // 1b. Signed by the key we hold? A latest manifest signed by another
+    //     key means one or more rotations happened while this client was
+    //     away (UPD-RT U3). Walk the published chain to the newest key
+    //     first; everything below then runs under it. A structurally
+    //     broken manifest is left for step 2 to refuse in its own words.
+    let behind = peek_manifest(&manifest_bytes)
+        .ok()
+        .filter(|p| !p.key.is_empty() && p.key != current_key);
+    // Why the walk did not reach the latest manifest's key, when it could
+    // not: said alongside the ordinary path's own refusal of that manifest.
+    let mut chain_note: Option<String> = None;
+    if let (Some(latest), Some(anchor)) = (behind.as_ref(), anchor) {
+        let walk = loader::ChainWalk::new(
+            current_key.clone(),
+            store::held_roster(data_dir, &trust),
+            Some(anchor.clone()),
+            installed,
+        );
+        match catch_up_rotations(data_dir, &mut trust, &urls, fetcher, latest, walk).await {
+            // The walk's own notices go out first, in order.
+            CatchUp::Act { decision, notices } => {
+                for notice in &notices {
+                    on_notice(notice);
+                }
+                return act_on(
+                    data_dir, &mut trust, &installed, &urls, fetcher, *decision, on_notice,
+                )
+                .await;
+            }
+            CatchUp::Proceed { notices } => {
+                for notice in &notices {
+                    on_notice(notice);
+                }
+            }
+            CatchUp::Refused { refusal, notices } => {
+                for notice in &notices {
+                    on_notice(notice);
+                }
+                let detail = format!(
+                    "{refusal}; the latest manifest is signed by {}, not the held key {current_key}",
+                    latest.key
+                );
+                store::log_line(data_dir, &format!("REFUSED {detail}; keeping {installed}"));
+                return unchanged(
+                    data_dir,
+                    &mut trust,
+                    &installed,
+                    Outcome::Refused {
+                        detail: detail.clone(),
+                    },
+                    Some(detail),
+                    on_notice,
+                );
+            }
+            CatchUp::Unreached { why, notices } => {
+                for notice in &notices {
+                    on_notice(notice);
+                }
+                chain_note = Some(why);
+            }
+            CatchUp::Failed(e) => {
+                store::log_line(
+                    data_dir,
+                    &format!("fetch failed ({e}); keeping {installed}"),
+                );
+                return unchanged(
+                    data_dir,
+                    &mut trust,
+                    &installed,
+                    Outcome::Failed { detail: e },
+                    None,
+                    on_notice,
+                );
+            }
+        }
+    }
+    // The key in hand may have advanced along the chain.
+    let current_key = match release_key_now(&trust, pin) {
+        Some(key) => key,
+        None => {
+            let refusal = "no release key is held after the chain walk".to_string();
+            store::log_line(data_dir, &format!("REFUSED {refusal}; keeping {installed}"));
+            return unchanged(
+                data_dir,
+                &mut trust,
+                &installed,
+                Outcome::Refused {
+                    detail: refusal.clone(),
+                },
+                Some(refusal),
+                on_notice,
+            );
+        }
+    };
+
+    // 2. Verify, then 3–5 on the result.
+    match verify_documents(
         &manifest_bytes,
         &roster_bytes,
         &current_key,
@@ -302,10 +404,20 @@ pub async fn run_check(
         anchor,
         installed,
     ) {
-        Ok(d) => d,
-        Err(refusal) => {
+        Ok(decision) => {
+            act_on(
+                data_dir, &mut trust, &installed, &urls, fetcher, decision, on_notice,
+            )
+            .await
+        }
+        Err(mut refusal) => {
+            if let Some(why) = chain_note {
+                refusal.reason.push_str(&format!(
+                    "; the published rotation chain could not be walked ({why})"
+                ));
+            }
             store::log_line(data_dir, &format!("REFUSED {refusal}; keeping {installed}"));
-            return unchanged(
+            unchanged(
                 data_dir,
                 &mut trust,
                 &installed,
@@ -314,24 +426,399 @@ pub async fn run_check(
                 },
                 Some(refusal.to_string()),
                 on_notice,
+            )
+        }
+    }
+}
+
+/// The signer and the core digest of a structurally valid manifest —
+/// enough to tell whether the latest document is signed by the key the
+/// client holds, and whether two manifests are the same document, before
+/// any signature is checked. `Err` on any structural problem; the
+/// ordinary path refuses it with the same words, so a caller that cannot
+/// act on the peek simply proceeds.
+struct PeekedManifest {
+    /// `signatures.release.key`; empty when the manifest is unsigned.
+    key: String,
+    /// `core_digest(signed_string(core))`.
+    digest: String,
+}
+
+fn peek_manifest(bytes: &[u8]) -> Result<PeekedManifest, verify::Refusal> {
+    let doc = verify::parse_document(bytes, verify::MANIFEST_SCHEMA)?;
+    verify::validate_manifest(&doc)?;
+    Ok(PeekedManifest {
+        key: doc["signatures"]["release"]["key"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        digest: verify::core_digest(&verify::signed_string(&doc)?),
+    })
+}
+
+/// How a chain walk ended for this check.
+enum CatchUp {
+    /// Trust advanced to the newest key and the latest manifest is signed
+    /// by it: the ordinary path continues against the key now held.
+    Proceed { notices: Vec<NoticeOut> },
+    /// The latest publication was the last step itself: act on it like any
+    /// trusted manifest. `notices` are the walk's own and go out first.
+    Act {
+        /// Boxed: the only large variant of an enum that is otherwise small.
+        decision: Box<Decision>,
+        notices: Vec<NoticeOut>,
+    },
+    /// A document was refused — the index, or a hop under the key and
+    /// roster the client held at that step. Trust stays at the last
+    /// adopted hop.
+    Refused {
+        refusal: verify::Refusal,
+        notices: Vec<NoticeOut>,
+    },
+    /// The index or a step bundle could not be fetched, so the walk never
+    /// reached the latest manifest's key. Not a failure of its own: the
+    /// latest manifest is still a document signed by a key this client
+    /// does not hold, and the ordinary path refuses it in those words —
+    /// this is the reason recovery did not succeed, appended to them.
+    Unreached {
+        why: String,
+        notices: Vec<NoticeOut>,
+    },
+    /// A verified hop could not be persisted (disk).
+    Failed(String),
+}
+
+/// UPD-RT U3: the latest manifest is signed by a key the client does not
+/// hold. Fetch the published rotation chain (`steps/index.json`), find the
+/// client's position in it, and walk the remaining steps in order
+/// ([`loader::walk_chain`]), adopting each verified hop as it goes — so a
+/// client that was offline across several rotations reaches the newest key
+/// with every hop verified under the key and roster it held at that step.
+/// Afterwards the latest manifest either verifies under the key now held
+/// ([`CatchUp::Proceed`]) or *was* the last step, in which case it is acted
+/// on directly ([`CatchUp::Act`]).
+///
+/// Every hop is persisted the moment it verifies, so an interruption —
+/// network, crash, a refused step — leaves the client on a fully verified
+/// state further along the chain, and the next check resumes from there.
+/// A hop never loads content (manifests are full snapshots; the latest one
+/// suffices), but a rotation adopted on the way is a security event and
+/// gets the loud notice, once for the walk; a walk that stops short still
+/// announces what it adopted, and leaves a security hop's unreached content
+/// pending ([`walk_stopped`]). Notices come back to the caller to emit.
+///
+/// When the walk cannot reach the latest manifest's key the outcome is
+/// still a refusal of that manifest, never a bare fetch failure: it is
+/// signed by a key this client does not hold, and that is what the client
+/// reports — with the chain's reason beside it.
+async fn catch_up_rotations(
+    data_dir: &Path,
+    trust: &mut TrustStore,
+    urls: &UpdateUrls,
+    fetcher: &dyn Fetcher,
+    latest: &PeekedManifest,
+    mut walk: loader::ChainWalk,
+) -> CatchUp {
+    let installed = walk.floor;
+    // `run_check` refuses an unanchored build before fetching anything, so a
+    // walk always has a digest to start from — and fails closed regardless.
+    let Some(digest) = walk.roster_digest() else {
+        return CatchUp::Refused {
+            refusal: verify::Refusal::new(
+                verify::Step::Chain,
+                "no roster is held and this build pins no roster anchor — a chain walk has no position to start from",
+            ),
+            notices: Vec::new(),
+        };
+    };
+    let held_key = walk.key.as_str();
+    // The decision to walk is worth a line on its own: whatever happens
+    // next — no index, a garbage index, a refused hop — the log says why
+    // the chain was consulted and from where.
+    store::log_line(
+        data_dir,
+        &format!(
+            "CHAIN: latest manifest is signed by {}, not the held key {held_key} — walking the rotation chain from (key {held_key}, roster {digest})",
+            latest.key
+        ),
+    );
+    let index_bytes = match fetcher
+        .fetch(&urls.steps_index_url(), loader::MAX_DOCUMENT_BYTES)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            store::log_line(
+                data_dir,
+                &format!("CHAIN: could not fetch the rotation chain index ({e})"),
             );
+            return CatchUp::Unreached {
+                why: format!("{}: {e}", urls.steps_index_url()),
+                notices: Vec::new(),
+            };
         }
     };
+    let index = match verify::parse_steps_index(&index_bytes) {
+        Ok(index) => index,
+        Err(refusal) => {
+            return CatchUp::Refused {
+                refusal,
+                notices: Vec::new(),
+            }
+        }
+    };
+    store::log_line(
+        data_dir,
+        &format!("CHAIN: {} step(s) published", index.steps.len()),
+    );
+    if index.is_final_state(held_key, digest) {
+        return CatchUp::Refused {
+            refusal: verify::Refusal::new(
+                verify::Step::Chain,
+                format!(
+                    "the held key {held_key} is already the newest step's key, but the latest manifest is signed by {} — the host serves a document from outside the chain",
+                    latest.key
+                ),
+            ),
+            notices: Vec::new(),
+        };
+    }
+    let Some(start) = index.position(held_key, digest) else {
+        let reason = if index.steps.is_empty() {
+            format!(
+                "the host publishes no steps, yet the latest manifest is signed by {}, not the held key {held_key}",
+                latest.key
+            )
+        } else {
+            format!(
+                "no step starts from the held key {held_key} (roster {digest}): the published chain ({} step(s)) does not pass through this client's state",
+                index.steps.len()
+            )
+        };
+        return CatchUp::Refused {
+            refusal: verify::Refusal::new(verify::Step::Chain, reason),
+            notices: Vec::new(),
+        };
+    };
+    let walked = loader::walk_chain(
+        fetcher,
+        urls,
+        &index,
+        start,
+        &mut walk,
+        KNOWN_CATEGORIES,
+        &mut |hop| {
+            // Verified under the key held a moment ago: adopt now. A hop
+            // loads nothing, so the trust store is the only write.
+            commit_trust(trust, &hop.decision.manifest);
+            store::save_trust(data_dir, trust)?;
+            store::log_line(data_dir, &hop_line(hop));
+            Ok(())
+        },
+    )
+    .await;
+    let last = match walked {
+        Ok(last) => last,
+        Err(loader::ChainStop::Refused(refusal)) => {
+            store::log_line(
+                data_dir,
+                &format!(
+                    "CHAIN: stopped after {} verified hop(s); now at key {}",
+                    walk.hops, walk.key
+                ),
+            );
+            let mut notices = Vec::new();
+            walk_stopped(&walk, trust, &mut notices);
+            return CatchUp::Refused { refusal, notices };
+        }
+        Err(loader::ChainStop::Fetch(e)) => {
+            store::log_line(
+                data_dir,
+                &format!(
+                    "CHAIN: stopped after {} verified hop(s); now at key {}; {e}",
+                    walk.hops, walk.key
+                ),
+            );
+            let mut notices = Vec::new();
+            walk_stopped(&walk, trust, &mut notices);
+            return CatchUp::Unreached { why: e, notices };
+        }
+        Err(loader::ChainStop::Adopt(e)) => {
+            store::log_line(
+                data_dir,
+                &format!("could not persist the trust a chain hop established: {e}"),
+            );
+            return CatchUp::Failed(e);
+        }
+    };
+    let manifest = &last.decision.manifest;
+    let latest_is_last = manifest.core_digest == latest.digest;
+    let last_rotates = manifest.new_release_key.is_some();
+    let (roster_seq, roster_core, last_version) = (
+        manifest.roster.seq,
+        manifest.roster.core_digest.clone(),
+        manifest.version,
+    );
+    // The last rotation the walk adopted that nothing else will announce.
+    let loud_for = |rotations: usize| {
+        rotations
+            .checked_sub(1)
+            .and_then(|i| walk.rotations.get(i))
+            .map(|v| NoticeOut::SecurityRequired {
+                version: v.to_string(),
+                applied: true,
+            })
+    };
+    if walk.key == latest.key {
+        let notices = loud_for(walk.rotations.len()).into_iter().collect();
+        store::log_line(
+            data_dir,
+            &format!(
+                "CHAIN: walked {} hop(s) ({} rotation(s)); now at key {} (roster seq {roster_seq}, core {roster_core}); proceeding to the latest manifest",
+                walk.hops,
+                walk.rotations.len(),
+                walk.key
+            ),
+        );
+        return CatchUp::Proceed { notices };
+    }
+    if latest_is_last {
+        // The newest thing the host published is this rotation (§8.1 step
+        // 7: the next manifest follows under the new key). It was adopted
+        // above like every hop; act on it for its content and its notice,
+        // against the installed version rather than the chain floor. Its
+        // own rotation is the action's to announce, not the walk's.
+        let notices = loud_for(walk.rotations.len() - usize::from(last_rotates))
+            .into_iter()
+            .collect();
+        store::log_line(
+            data_dir,
+            &format!(
+                "CHAIN: walked {} hop(s); the latest manifest IS step {} ({last_version}); acting on it",
+                walk.hops, last.n
+            ),
+        );
+        let mut decision = last.decision;
+        decision.action = match verify::action_for(&decision.manifest, installed, KNOWN_CATEGORIES)
+        {
+            Ok(action) => action,
+            Err(refusal) => return CatchUp::Refused { refusal, notices },
+        };
+        return CatchUp::Act {
+            decision: Box::new(decision),
+            notices,
+        };
+    }
+    let mut notices = Vec::new();
+    walk_stopped(&walk, trust, &mut notices);
+    CatchUp::Refused {
+        refusal: verify::Refusal::new(
+            verify::Step::Chain,
+            format!(
+                "walked {} hop(s) to key {}, but the latest manifest is signed by {} — neither the key now held nor the last step's document",
+                walk.hops, walk.key, latest.key
+            ),
+        ),
+        notices,
+    }
+}
 
+/// A walk that stopped short of acting on the latest manifest. What it
+/// adopted is adopted — a rotation is a security event like any other, and
+/// gets its applied notice even though the walk did not finish. What it
+/// verified but did not load is outstanding: a security hop's files were
+/// never fetched (a hop loads nothing), so they are persisted as pending
+/// and stay loud at every start until content lands — exactly like a
+/// security update whose download failed (plan §5).
+fn walk_stopped(walk: &loader::ChainWalk, trust: &mut TrustStore, notices: &mut Vec<NoticeOut>) {
+    if let Some(rotation) = walk.rotations.last() {
+        notices.push(NoticeOut::SecurityRequired {
+            version: rotation.to_string(),
+            applied: true,
+        });
+    }
+    if let Some(version) = walk.security_content {
+        trust.notice = Some(Notice::SecurityRequired {
+            version: version.to_string(),
+        });
+    }
+}
+
+/// One log line per hop, so a walk can be read back step by step: what was
+/// verified, under which key, and what it adopted.
+fn hop_line(hop: &loader::Hop) -> String {
+    let m = &hop.decision.manifest;
+    let approvers = format!(
+        "approvers {} ({} required)",
+        m.valid_approvers.join(","),
+        m.required_approvers
+    );
+    match &m.new_release_key {
+        Some(new_key) => format!(
+            "HOP {}/{}: rotation {} verified under {} ({approvers}; core {}); ADOPTED release key {new_key}; roster seq {} (core {}) verified under {}",
+            hop.n,
+            hop.of,
+            m.version,
+            hop.from_key,
+            m.core_digest,
+            m.roster.seq,
+            m.roster.core_digest,
+            m.roster.signed_by
+        ),
+        None => {
+            let cosigners: Vec<&str> = m.roster.document["signatures"]["approvers"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|s| s["key_id"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let from_seq = hop
+                .from_roster_seq
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "none held".to_string());
+            format!(
+                "HOP {}/{}: roster seq {from_seq} -> {} (core {}) verified under {} (co-signed by {}) riding manifest {} ({approvers}; core {}); release key unchanged",
+                hop.n,
+                hop.of,
+                m.roster.seq,
+                m.roster.core_digest,
+                m.roster.signed_by,
+                cosigners.join(","),
+                m.version,
+                m.core_digest
+            )
+        }
+    }
+}
+
+/// Steps 3–5 on a trusted manifest: stage + gate every file, switch, commit
+/// trust, emit the notice, report. Shared by the ordinary path and the
+/// last hop of a chain walk (whose manifest is the latest publication).
+async fn act_on(
+    data_dir: &Path,
+    trust: &mut TrustStore,
+    installed: &Version,
+    urls: &UpdateUrls,
+    fetcher: &dyn Fetcher,
+    decision: Decision,
+    on_notice: &mut (dyn FnMut(&NoticeOut) + Send),
+) -> CheckReport {
     let manifest = &decision.manifest;
     match decision.action {
         Action::UpToDate => {
             if trust
                 .notice
                 .as_ref()
-                .is_some_and(|n| n.resolved_at(installed))
+                .is_some_and(|n| n.resolved_at(*installed))
             {
                 trust.notice = None;
             }
             trust.last_refusal = None;
-            save(data_dir, &trust);
+            save(data_dir, trust);
             report(
-                &installed,
+                installed,
                 Outcome::UpToDate {
                     version: installed.to_string(),
                 },
@@ -352,10 +839,10 @@ pub async fn run_check(
                 version: manifest.version.to_string(),
             });
             trust.last_refusal = None;
-            save(data_dir, &trust);
+            save(data_dir, trust);
             on_notice(&notice);
             report(
-                &installed,
+                installed,
                 Outcome::NewVersion {
                     version: manifest.version.to_string(),
                     unknown,
@@ -366,14 +853,14 @@ pub async fn run_check(
         Action::AdoptKey => {
             // Verified under the old key + quorum: adopt now. Nothing is
             // loaded (same version), so the trust store is the only write.
-            commit_trust(&mut trust, manifest);
+            commit_trust(trust, manifest);
             trust.last_refusal = None;
-            if let Err(e) = store::save_trust(data_dir, &trust) {
+            if let Err(e) = store::save_trust(data_dir, trust) {
                 store::log_line(
                     data_dir,
                     &format!("could not persist the adopted release key: {e}"),
                 );
-                return report(&installed, Outcome::Failed { detail: e }, None);
+                return report(installed, Outcome::Failed { detail: e }, None);
             }
             store::log_line(
                 data_dir,
@@ -390,7 +877,7 @@ pub async fn run_check(
             };
             on_notice(&notice);
             report(
-                &installed,
+                installed,
                 Outcome::KeyAdopted {
                     version: manifest.version.to_string(),
                 },
@@ -400,7 +887,7 @@ pub async fn run_check(
         Action::Apply => {
             // 3. Stage + gate every file. A failure here leaves the pointer,
             // the key and the roster exactly as they were.
-            let staged = match loader::stage_files(fetcher, &urls, manifest, data_dir).await {
+            let staged = match loader::stage_files(fetcher, urls, manifest, data_dir).await {
                 Ok(s) => s,
                 Err(e) => {
                     store::log_line(
@@ -415,8 +902,8 @@ pub async fn run_check(
                     }
                     return unchanged(
                         data_dir,
-                        &mut trust,
-                        &installed,
+                        trust,
+                        installed,
                         Outcome::Failed { detail: e },
                         None,
                         on_notice,
@@ -435,8 +922,8 @@ pub async fn run_check(
                         );
                         return unchanged(
                             data_dir,
-                            &mut trust,
-                            &installed,
+                            trust,
+                            installed,
                             Outcome::Failed { detail: e },
                             None,
                             on_notice,
@@ -444,10 +931,10 @@ pub async fn run_check(
                     }
                 };
             let rotated = manifest.new_release_key.is_some();
-            commit_trust(&mut trust, manifest);
+            commit_trust(trust, manifest);
             trust.notice = None;
             trust.last_refusal = None;
-            if let Err(e) = store::save_trust(data_dir, &trust) {
+            if let Err(e) = store::save_trust(data_dir, trust) {
                 // Content is live but trust did not advance: the next check
                 // re-verifies the same documents and heals.
                 store::log_line(
@@ -458,7 +945,7 @@ pub async fn run_check(
                     ),
                 );
                 return report(
-                    &installed,
+                    installed,
                     Outcome::Failed {
                         detail: format!("trust store: {e}"),
                     },
@@ -504,7 +991,7 @@ pub async fn run_check(
             };
             on_notice(&notice);
             report(
-                &installed,
+                installed,
                 Outcome::Applied {
                     version: pointer.version.clone(),
                     security: manifest.security,

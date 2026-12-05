@@ -70,7 +70,7 @@ Approvers are contributors with a demonstrated track record of careful, reviewed
 
 ### Key rotation
 
-The release key is replaced only by an announced rotation: the rotation manifest names the next public key, must carry approver approval at quorum, and always triggers the loud security notice — rotations are never silent. Signed rotation records are committed to this repository, so the key history is public and auditable. If your installation has been offline across a rotation and updates stop verifying, reinstalling from the [Releases](https://github.com/Societus/civil-awareness-warrior/releases/latest) page returns you to the current trust baseline.
+The release key is replaced only by an announced rotation: the rotation manifest names the next public key, must carry approver approval at quorum, and always triggers the loud security notice — rotations are never silent. Signed rotation records are committed to this repository, so the key history is public and auditable. An installation that was offline across one or more rotations catches up on its own: the host publishes every rotation as an immutable step, and the app walks those steps in order, verifying each one under the key it holds at that moment, before it applies the latest update. No reinstall, no action.
 
 The app keeps its own trust record — the key it currently holds and the roster it holds — with a backup copy, and never silently starts that record over. If both copies are ever lost, updates stop and the refusal is recorded locally ("trust store lost — reinstall or restore"); a reinstall from the Releases page is the fix. Going back to the first key on its own is exactly what a retired key would want.
 

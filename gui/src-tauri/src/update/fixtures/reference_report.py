@@ -91,3 +91,23 @@ print()
 print(f"float rewrite changes the PYTHON signed string: {orig != tampered}")
 probs = up.validate_manifest_document(m)
 print(f"python structural validation rejects the float: {bool(probs)} -> {probs[:1]}")
+
+# The rotation chain (U3 step bundles, MANIFEST.md §8.2): every committed
+# index must verify at the issuer from the documents beside it, and must
+# satisfy the index's own structural rules — the wrapper applies the same.
+print()
+R1 = (doc("manifest_0.1.11_rotation.json"), doc("roster_v1_k2.json"))
+R2 = (doc("manifest_0.1.13_rotation_k3.json"), doc("roster_v1_k3.json"))
+chains = {
+    "steps_index_one_rotation.json": [R1],
+    "steps_index_two_rotations.json": [R1, R2],
+    "steps_index_rotation_then_replacement.json":
+        [R1, (doc("manifest_0.1.12_k2_v2.json"), doc("roster_v2_five_k2.json"))],
+    "steps_index_rotation_content_two.json":
+        [(doc("manifest_0.1.11_rotation_content.json"), doc("roster_v1_k2.json")), R2],
+}
+for name, chain in chains.items():
+    ok, report, index = up.verify_step_chain(K1, roster, chain)
+    same = index == doc(name)
+    show(f"chain {name}", ok and same and not up.validate_steps_index(doc(name)),
+         [x for x in report if x[0] == "FAIL"] + ([] if same else [("FAIL", "committed index differs")]))

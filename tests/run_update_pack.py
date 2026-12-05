@@ -534,6 +534,170 @@ check("no-op rotation (new key == current key) is flagged at the verifier indepe
       not ok and any("no-op rotation" in t for _, t in report), str(report))
 
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# 8b. step bundles — the rotation chain (MANIFEST.md §8.2, UPD-RT U3)
+# -----------------------------------------------------------------------------
+print("\n== step bundles ==")
+K1_, K2_, K3_ = pub("release1"), pub("release2"), pub("release3")
+anchor = make_roster(["alice", "bob"], release="release1")
+r1 = make_manifest(make_core([], version="0.1.11", rotate_to=K2_), release="release1", approvers=["alice"])
+r2_roster = make_roster(["alice", "bob"], release="release2")
+r2 = make_manifest(make_core([], version="0.1.13", rotate_to=K3_), release="release2", approvers=["bob"])
+r3_roster = make_roster(["alice", "bob"], release="release3")
+ok, report, index = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (r2, r3_roster)])
+check("two-rotation chain K1 -> K2 -> K3 verifies and yields an index", ok, str(report))
+check("index validates against its own structural rules", index is not None and not up.validate_steps_index(index))
+check("index: two contiguous steps from the anchor key to the newest key",
+      index and [s["n"] for s in index["steps"]] == [1, 2]
+      and index["steps"][0]["from_release_key"] == K1_ and index["steps"][1]["to_release_key"] == K3_
+      and index["steps"][0]["to_release_key"] == K2_ == index["steps"][1]["from_release_key"])
+check("index: roster digests are the verified rosters' core digests (anchor core carried across rotations)",
+      index and index["steps"][0]["from_roster_digest"] == up.core_digest(R, up.document_core(anchor))
+      and index["steps"][0]["to_roster_digest"] == up.core_digest(R, up.document_core(r2_roster))
+      and index["steps"][0]["to_roster_digest"] == index["steps"][0]["from_roster_digest"]
+      and index["steps"][1]["to_roster_digest"] == up.core_digest(R, up.document_core(r3_roster)))
+check("index: schema tag + pretty rendering with sorted keys",
+      index and index["schema"] == up.STEPS_SCHEMA
+      and up.render_document(index).startswith('{\n  "schema": "caw-update-steps/v1",\n  "steps": ['))
+stale = make_manifest(make_core([], version="0.1.13", rotate_to=K3_), release="release1", approvers=["alice"])
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (stale, r3_roster)])
+check("step 2 signed by the retired K1 (index would claim K2 -> K3) -> FAIL at step 2",
+      not ok and any("step 2/2: release signature was made by" in t for _, t in report), str(report))
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, r3_roster)])
+check("step 1 roster signed two keys ahead (K3 while adopting K2) -> FAIL (mid-rotation accepts only the new key)",
+      not ok and any("step 1/1: roster was signed by" in t for _, t in report), str(report))
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, anchor)])
+check("step 1 roster still signed by the OLD key -> FAIL (the host must serve the roster re-signed under the new key)",
+      not ok and any("step 1/1: the step's roster is still signed by the retiring key" in t for _, t in report), str(report))
+replaced = make_roster(["alice", "bob", "carol"], seq=2, release="release2", cosigners=["alice"])
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, replaced)])
+check("step 1 replacing the roster -> FAIL (a fresh client holds nothing: only the anchor roster is walkable at step 1)",
+      not ok and any("only if its roster is the anchor" in t for _, t in report), str(report))
+noop = make_manifest(make_core([F_RULES], version="0.1.12"), release="release1", approvers=["alice"])
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(noop, anchor)])
+check("a step that changes neither the key nor the roster -> FAIL", not ok and any("changes neither" in t for _, t in report),
+      str(report))
+low = make_manifest(make_core([], version="0.1.10", rotate_to=K3_), release="release2", approvers=["bob"])
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (low, r3_roster)])
+check("a step older than an earlier step -> FAIL (downgrade refused along the chain)",
+      not ok and any("step 2/2: downgrade refused" in t for _, t in report), str(report))
+unquorum = make_manifest(make_core([], version="0.1.13", rotate_to=K3_), release="release2", approvers=[])
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (unquorum, r3_roster)])
+check("a rotation step without approver quorum -> FAIL (a stolen key cannot rotate through the chain)",
+      not ok and any("step 2/2: quorum NOT met" in t for _, t in report), str(report))
+ok, report, bad = up.verify_step_chain(K2_, anchor, [(r1, r2_roster)])
+check("anchor roster not signed by --anchor-key -> FAIL", not ok and any("roster was signed by" in t for _, t in report),
+      str(report))
+# A roster replacement is a step too: v2 (quorum 2) co-signed by a current member,
+# riding a content manifest signed to v2's quorum; the key does not change.
+five = make_roster(["alice", "bob", "carol", "dave", "erin"], seq=2, release="release2", cosigners=["alice"])
+ride = make_manifest(make_core([F_RULES, F_DATA], version="0.1.12"), release="release2", approvers=["alice", "bob"])
+ok, report, index = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (ride, five)])
+check("roster replacement as step 2 (held v1 -> v2 co-signed by alice) verifies; key unchanged",
+      ok and index["steps"][1]["from_release_key"] == K2_ == index["steps"][1]["to_release_key"]
+      and index["steps"][1]["from_roster_digest"] != index["steps"][1]["to_roster_digest"], str(report))
+unapproved = make_roster(["alice", "bob", "carol", "dave", "erin"], seq=2, release="release2")
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (ride, unapproved)])
+check("replacement step without current-approver co-signatures -> FAIL (release key alone cannot replace the roster)",
+      not ok and any("lacks approver co-signatures" in t for _, t in report), str(report))
+one_sig = make_manifest(make_core([F_RULES, F_DATA], version="0.1.12"), release="release2", approvers=["alice"])
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (one_sig, five)])
+check("replacement step's manifest signed to the OLD quorum -> FAIL (counted against the roster it establishes)",
+      not ok and any("step 2/2: quorum NOT met: 1 valid" in t for _, t in report), str(report))
+# Rotation + replacement in one step: walkable by clients holding a roster, but a build
+# pinned at that step's from-state has fresh installs that hold nothing — refused at
+# step 1 (the ceremony build exists), warned about later.
+both1 = make_manifest(make_core([], version="0.1.11", rotate_to=K2_), release="release1", approvers=["alice", "bob"])
+r2b = make_manifest(make_core([], version="0.1.13", rotate_to=K3_), release="release2", approvers=["alice", "bob"])
+ok, report, bad = up.verify_step_chain(K1_, anchor, [(both1, five)])
+check("rotation + roster replacement combined at step 1 -> FAIL (fresh installs of the ceremony build would be stranded)",
+      not ok and any("step 1/1: a client holding no roster can take this step only if its roster is the anchor" in t
+                     for _, t in report), str(report))
+ok, report, index = up.verify_step_chain(K1_, anchor, [(r1, r2_roster), (r2b, make_roster(
+    ["alice", "bob", "carol", "dave", "erin"], seq=2, release="release3", cosigners=["alice", "bob"]))])
+check("rotation + roster replacement combined at a later step -> verifies with a warn",
+      ok and any(s == "warn" for s, _ in report), str(report))
+# Structural rules of the index itself — the wrapper applies the same ones.
+def broken(mutate):
+    doc = copy.deepcopy(index)
+    mutate(doc)
+    return up.validate_steps_index(doc)
+
+check("index rule: valid index has no problems", not broken(lambda d: None))
+check("index rule: wrong schema", any("schema must be" in p for p in broken(lambda d: d.__setitem__("schema", "caw-update-steps/v2"))))
+check("index rule: unknown member", any("unknown key" in p for p in broken(lambda d: d.__setitem__("note", "x"))))
+check("index rule: entry missing a member", any("missing key" in p for p in broken(lambda d: d["steps"][0].pop("to_roster_digest"))))
+check("index rule: entry with an extra member", any("unknown key" in p for p in broken(lambda d: d["steps"][0].__setitem__("extra", 1))))
+check("index rule: step numbers not contiguous from 1", any("contiguous from 1" in p for p in broken(lambda d: d["steps"][1].__setitem__("n", 4))))
+check("index rule: float step number", any("contiguous from 1" in p for p in broken(lambda d: d["steps"][0].__setitem__("n", 1.0))))
+check("index rule: uppercase hex key", any("64 lowercase hex" in p for p in broken(lambda d: d["steps"][0].__setitem__("to_release_key", K2_.upper()))))
+check("index rule: an entry that changes nothing", any("changes neither" in p for p in broken(
+    lambda d: d["steps"][0].__setitem__("from_release_key", d["steps"][0]["to_release_key"]))))
+check("index rule: chain broken between steps", any("chain broken" in p for p in broken(
+    lambda d: d["steps"][1].__setitem__("from_roster_digest", "0" * 64))))
+# A loop: step 3 rotates back to the anchor's key with the anchor's roster, so step 4 (or a
+# truncated index) would find a client that already went round at the first match again.
+loop = copy.deepcopy(index)
+k1_, d0 = K1_, index["steps"][0]["from_roster_digest"]
+loop["steps"].append({"n": 3, "from_release_key": K3_, "from_roster_digest": index["steps"][1]["to_roster_digest"],
+                      "to_release_key": k1_, "to_roster_digest": d0})
+loop["steps"].append({"n": 4, "from_release_key": k1_, "from_roster_digest": d0,
+                      "to_release_key": K3_, "to_roster_digest": d0})
+check("index rule: a chain that revisits a state (step 4 leaves the state step 1 left) -> problem naming it",
+      any("steps index.steps[3] starts from a state an earlier step already left" in p for p in up.validate_steps_index(loop)),
+      str(up.validate_steps_index(loop)))
+del loop["steps"][3]
+check("index rule: rotating BACK to an earlier state is fine as long as no step leaves it twice",
+      not up.validate_steps_index(loop), str(up.validate_steps_index(loop)))
+check("index rule: steps not a list", any("must be a list" in p for p in broken(lambda d: d.__setitem__("steps", {}))))
+check("index rule: non-object document", up.validate_steps_index([]) == ["steps index must be a JSON object"])
+check("index rule: empty steps list is structurally valid (no rotations published yet)", not up.validate_steps_index(
+    {"schema": up.STEPS_SCHEMA, "steps": []}))
+
+# CLI: steps-emit — verify first, write nothing on failure, byte-exact copies, immutable.
+hist = TMP / "history"
+hist.mkdir(parents=True, exist_ok=True)
+for name, doc in (("anchor.json", anchor), ("r1.json", r1), ("r2-roster.json", r2_roster), ("r2.json", r2),
+                  ("r3-roster.json", r3_roster)):
+    (hist / name).write_text(up.render_document(doc))
+steps_out = TMP / "steps"
+ANCHOR = ["--anchor-key", K1_, "--anchor-roster", hist / "anchor.json"]
+p = cli("steps-emit", *ANCHOR, "--out-dir", steps_out)
+check("steps-emit without --step -> exit 2", p.returncode == 2 and "at least one --step" in p.stderr, p.stderr)
+p = cli("steps-emit", *ANCHOR, "--step", hist / "r1.json", hist / "r3-roster.json", "--out-dir", steps_out)
+check("steps-emit with a broken chain -> exit 2, nothing written",
+      p.returncode == 2 and "nothing written" in p.stderr and not steps_out.exists(), p.stdout + p.stderr)
+p = cli("steps-emit", *ANCHOR,
+        "--step", hist / "r1.json", hist / "r2-roster.json", "--step", hist / "r2.json", hist / "r3-roster.json",
+        "--out-dir", steps_out)
+check("steps-emit -> exit 0, index + 2 step bundles written", p.returncode == 0 and "chain verified: 2 step(s)" in p.stdout
+      and (steps_out / "index.json").is_file() and (steps_out / "1" / "manifest.json").is_file()
+      and (steps_out / "2" / "roster.json").is_file(), p.stdout + p.stderr)
+check("steps-emit: step files are byte-exact copies of the signed documents",
+      (steps_out / "1" / "manifest.json").read_bytes() == (hist / "r1.json").read_bytes()
+      and (steps_out / "2" / "roster.json").read_bytes() == (hist / "r3-roster.json").read_bytes())
+check("steps-emit: index.json parses, validates, and names the walk",
+      not up.validate_steps_index(json.loads((steps_out / "index.json").read_text()))
+      and json.loads((steps_out / "index.json").read_text())["steps"][1]["to_release_key"] == K3_)
+p = cli("steps-emit", *ANCHOR,
+        "--step", hist / "r1.json", hist / "r2-roster.json", "--step", hist / "r2.json", hist / "r3-roster.json",
+        "--out-dir", steps_out)
+check("steps-emit again with the same history -> exit 0 (identical bytes are not a replacement)",
+      p.returncode == 0, p.stdout + p.stderr)
+(steps_out / "1" / "manifest.json").write_text("{}\n")
+p = cli("steps-emit", *ANCHOR,
+        "--step", hist / "r1.json", hist / "r2-roster.json", "--step", hist / "r2.json", hist / "r3-roster.json",
+        "--out-dir", steps_out)
+check("steps-emit over a DIFFERENT published step -> exit 2, immutable (left untouched)",
+      p.returncode == 2 and "immutable" in p.stderr and (steps_out / "1" / "manifest.json").read_text() == "{}\n", p.stderr)
+p = cli("steps-emit", *ANCHOR,
+        "--step", hist / "r1.json", hist / "r2-roster.json", "--step", hist / "r2.json", hist / "r3-roster.json",
+        "--out-dir", steps_out, "--force")
+check("steps-emit --force replaces it -> exit 0, byte-exact again",
+      p.returncode == 0 and (steps_out / "1" / "manifest.json").read_bytes() == (hist / "r1.json").read_bytes(), p.stderr)
+
+# -----------------------------------------------------------------------------
+
 # 9. CLI exit codes + dry-run semantics (subprocess)
 # -----------------------------------------------------------------------------
 print("\n== CLI ==")

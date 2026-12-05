@@ -27,7 +27,9 @@
 //! roster `seq` monotonicity + the co-signature requirement for replacements
 //! (§8.2–8.3), the pinned roster anchor a client with nothing held may
 //! baseline on (§8.2, §9), `version` ordering + no-downgrade (§10), and the
-//! built-in known-category set (plan §3.5).
+//! built-in known-category set (plan §3.5). One hop of the rotation chain
+//! (§8.2 step bundles) is verified here too ([`verify_chain_hop`]): the same
+//! algorithm, under the key and roster the client holds *at that step*.
 
 use std::fmt;
 use std::str::FromStr;
@@ -93,6 +95,11 @@ pub enum Step {
     Approver,
     Quorum,
     Version,
+    /// The rotation chain (§8.2 step bundles): the index, or a hop's
+    /// relation to the key/roster the client holds at that step. The
+    /// reason names the step (`step 2/3: …`) and the refusal that stopped
+    /// it.
+    Chain,
 }
 
 impl Step {
@@ -106,6 +113,7 @@ impl Step {
             Step::Approver => "approver-signature",
             Step::Quorum => "quorum",
             Step::Version => "version",
+            Step::Chain => "chain",
         }
     }
 }
@@ -119,7 +127,7 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(step: Step, reason: impl Into<String>) -> Refusal {
+    pub(crate) fn new(step: Step, reason: impl Into<String>) -> Refusal {
         Refusal {
             step,
             reason: reason.into(),
@@ -1280,11 +1288,26 @@ pub fn verify_manifest(
         required_approvers,
     };
 
-    // Version ordering + no-downgrade (§10; plan §3.5). Older is refused
-    // outright — a rotation included (§8.2). Equal is not an update: the
-    // only thing it may still carry is a rotation, which adopts the key
-    // without touching content (a version label never maps to two content
-    // sets).
+    // Version ordering + no-downgrade (§10; plan §3.5), then the action.
+    let action = action_for(&manifest, installed, known_categories)?;
+
+    // 10. All passed: the core is trusted.
+    Ok(Decision { action, manifest })
+}
+
+/// What the wrapper does with a trusted manifest, given `installed`:
+/// version ordering + no-downgrade (§10; plan §3.5) and the known-category
+/// rule (plan §3.5). Older is refused outright — a rotation included
+/// (§8.2). Equal is not an update: the only thing it may still carry is a
+/// rotation, which adopts the key without touching content (a version
+/// label never maps to two content sets). Shared by the ordinary path and
+/// the last hop of a chain walk, which may have verified the manifest
+/// against the chain's floor rather than the installed version.
+pub fn action_for(
+    manifest: &Manifest,
+    installed: Version,
+    known_categories: &[&str],
+) -> Result<Action, Refusal> {
     if manifest.version < installed {
         return Err(Refusal::new(
             Step::Version,
@@ -1294,7 +1317,7 @@ pub fn verify_manifest(
             ),
         ));
     }
-    let action = if manifest.version == installed {
+    Ok(if manifest.version == installed {
         if manifest.new_release_key.is_some() {
             Action::AdoptKey
         } else {
@@ -1302,21 +1325,242 @@ pub fn verify_manifest(
         }
     } else {
         // 9. Categories must be within the wrapper's built-in set.
-        let unknown: Vec<&str> = manifest
+        let unknown = manifest
             .categories
             .iter()
-            .map(String::as_str)
-            .filter(|c| !known_categories.contains(c))
-            .collect();
-        if unknown.is_empty() {
-            Action::Apply
-        } else {
+            .any(|c| !known_categories.contains(&c.as_str()));
+        if unknown {
             Action::NewVersion
+        } else {
+            Action::Apply
         }
-    };
+    })
+}
 
-    // 10. All passed: the core is trusted.
-    Ok(Decision { action, manifest })
+/// One hop of the rotation chain (MANIFEST.md §8.2, step bundles): a step
+/// bundle's `manifest.json` + `roster.json` verified under the key and
+/// roster the client holds *at that step*, exactly as [`verify_manifest`]
+/// does — with the chain floor (the installed version, raised to each
+/// hop's) in place of `installed`, so a step can never be older than one
+/// before it. `held` is what the previous hop established, or `None` at
+/// the anchor (then only [`RosterAnchor`] may become the baseline, which
+/// is why the first step must carry the anchor's roster).
+///
+/// The rules a hop adds on top of [`verify_manifest`]:
+///
+/// * it must advance trust — a step that rotates nothing and leaves the
+///   roster's core digest as it was is not a step, whatever the index says;
+/// * a rotation's roster must be signed by the **new** key. The ordinary
+///   path accepts the retiring key's roster with a rotation (it is the key
+///   the client holds); a step bundle may not carry one, because the client
+///   leaves the hop holding that roster *and* the new key — a roster that
+///   no longer verifies under the key it holds would refuse every later
+///   document and strand the client (§8.1 step 5: re-sign at rotation).
+pub fn verify_chain_hop(
+    manifest_bytes: &[u8],
+    roster_bytes: &[u8],
+    current_key: &str,
+    held: Option<&Roster>,
+    anchor: Option<&RosterAnchor>,
+    floor: Version,
+    known_categories: &[&str],
+) -> Result<Decision, Refusal> {
+    let manifest = parse_document(manifest_bytes, MANIFEST_SCHEMA)?;
+    let roster = parse_document(roster_bytes, ROSTER_SCHEMA)?;
+    let decision = verify_manifest(
+        &manifest,
+        &roster,
+        current_key,
+        held,
+        anchor,
+        floor,
+        known_categories,
+    )?;
+    let held_digest = held
+        .map(|r| r.core_digest.as_str())
+        .or_else(|| anchor.map(|a| a.core_digest.as_str()));
+    if decision.manifest.new_release_key.is_none()
+        && held_digest == Some(decision.manifest.roster.core_digest.as_str())
+    {
+        return Err(Refusal::new(
+            Step::Chain,
+            "the step changes neither the release key nor the roster — not a step",
+        ));
+    }
+    if let Some(new_key) = &decision.manifest.new_release_key {
+        if decision.manifest.roster.signed_by != *new_key {
+            return Err(Refusal::new(
+                Step::Chain,
+                format!(
+                    "rotation {} names key {new_key}, but its roster is signed by {current_key} — re-sign the roster under the new key (§8.1 step 5), or the client leaves this step with a roster its new key cannot verify",
+                    decision.manifest.version
+                ),
+            ));
+        }
+    }
+    Ok(decision)
+}
+
+/// `schema` of `steps/index.json` — the rotation chain's navigation data
+/// (§8.2 step bundles). Unsigned by design: the index is never trusted for
+/// anything a signature can decide, because the walk verifies every hop
+/// under the client's own held key and roster.
+pub const STEPS_SCHEMA: &str = "caw-update-steps/v1";
+const STEPS_DOCUMENT_KEYS: &[&str] = &["schema", "steps"];
+const STEP_ENTRY_KEYS: &[&str] = &[
+    "n",
+    "from_release_key",
+    "from_roster_digest",
+    "to_release_key",
+    "to_roster_digest",
+];
+
+/// One published trust transition: the key and roster a client must hold
+/// to verify step `n`, and what it holds afterwards. Step 0 is the anchor
+/// (the binary's pins) and is never listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepEntry {
+    pub n: u64,
+    pub from_release_key: String,
+    pub from_roster_digest: String,
+    pub to_release_key: String,
+    pub to_roster_digest: String,
+}
+
+/// A parsed `steps/index.json`: a contiguous chain from step 1.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StepsIndex {
+    pub steps: Vec<StepEntry>,
+}
+
+impl StepsIndex {
+    /// The step a client at `(key, roster digest)` takes next — the one
+    /// whose from-state is that — as an index into [`StepsIndex::steps`].
+    pub fn position(&self, key: &str, roster_digest: &str) -> Option<usize> {
+        self.steps
+            .iter()
+            .position(|s| s.from_release_key == key && s.from_roster_digest == roster_digest)
+    }
+
+    /// Is `(key, roster digest)` the newest step's to-state?
+    pub fn is_final_state(&self, key: &str, roster_digest: &str) -> bool {
+        self.steps
+            .last()
+            .is_some_and(|s| s.to_release_key == key && s.to_roster_digest == roster_digest)
+    }
+}
+
+/// `steps/index.json`, strictly: exact keys, JSON-int step numbers
+/// contiguous from 1, lowercase-hex keys and digests, every entry a real
+/// transition, each entry starting where the previous one ended, and no
+/// state left twice. Nothing here establishes trust — a lying index costs
+/// a client a refusal, never a false acceptance — but an index that
+/// violates its own shape describes a chain the issuer did not publish
+/// (`update_pack.py validate_steps_index` is the same rule on the issuing
+/// side), so it is refused like any other malformed document.
+pub fn parse_steps_index(bytes: &[u8]) -> Result<StepsIndex, Refusal> {
+    let doc = parse_document(bytes, STEPS_SCHEMA)?;
+    let probs = steps_index_problems(&doc);
+    if !probs.is_empty() {
+        return Err(Refusal::new(Step::Structure, probs.join("; ")));
+    }
+    let steps = doc["steps"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|e| StepEntry {
+                    n: e["n"].as_u64().unwrap_or_default(),
+                    from_release_key: text(e, "from_release_key"),
+                    from_roster_digest: text(e, "from_roster_digest"),
+                    to_release_key: text(e, "to_release_key"),
+                    to_roster_digest: text(e, "to_roster_digest"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(StepsIndex { steps })
+}
+
+fn text(entry: &Value, key: &str) -> String {
+    entry[key].as_str().unwrap_or_default().to_string()
+}
+
+fn steps_index_problems(doc: &Value) -> Vec<String> {
+    let mut probs = Vec::new();
+    let Some(obj) = exact_keys(
+        doc,
+        STEPS_DOCUMENT_KEYS,
+        STEPS_DOCUMENT_KEYS,
+        "steps index",
+        &mut probs,
+    ) else {
+        return probs;
+    };
+    if obj.get("schema").and_then(Value::as_str) != Some(STEPS_SCHEMA) {
+        probs.push(format!("steps index.schema must be {STEPS_SCHEMA}"));
+    }
+    let Some(steps) = obj.get("steps").and_then(Value::as_array) else {
+        probs.push("steps index.steps must be a list".to_string());
+        cross_serializer_problems(doc, "steps index", &mut probs);
+        return probs;
+    };
+    let mut previous_to: Option<(&str, &str)> = None;
+    let mut from_states: Vec<(&str, &str)> = Vec::new();
+    for (i, entry) in steps.iter().enumerate() {
+        let where_ = format!("steps index.steps[{i}]");
+        let Some(e) = exact_keys(entry, STEP_ENTRY_KEYS, STEP_ENTRY_KEYS, &where_, &mut probs)
+        else {
+            continue;
+        };
+        let n_ok =
+            is_json_int(e.get("n")) && e.get("n").and_then(Value::as_u64) == Some(i as u64 + 1);
+        if !n_ok {
+            probs.push(format!(
+                "{where_}.n must be the step number {} (steps are contiguous from 1; step 0 is the anchor)",
+                i + 1
+            ));
+        }
+        let hex = |k: &str| e.get(k).and_then(Value::as_str).is_some_and(is_hex64);
+        for key in STEP_ENTRY_KEYS.iter().skip(1) {
+            if !hex(key) {
+                probs.push(format!("{where_}.{key} must be 64 lowercase hex"));
+            }
+        }
+        // `Value` indexing panics on a missing key and this runs *during*
+        // validation, on untrusted shape: every member is read defensively.
+        let member = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default();
+        let from_key = member("from_release_key");
+        let from_digest = member("from_roster_digest");
+        let to_key = member("to_release_key");
+        let to_digest = member("to_roster_digest");
+        if from_key == to_key && from_digest == to_digest {
+            probs.push(format!(
+                "{where_} changes neither the release key nor the roster — not a step"
+            ));
+        }
+        if let Some((prev_key, prev_digest)) = previous_to {
+            if (from_key, from_digest) != (prev_key, prev_digest) {
+                probs.push(format!(
+                    "{where_} starts from a state the previous step does not end at (chain broken between steps {i} and {})",
+                    i + 1
+                ));
+            }
+        }
+        // A client's position in the chain is its (key, roster digest):
+        // that lookup must have exactly one answer, or a hostile index
+        // could send a client that has already been round a loop back
+        // along it — re-adopting keys it had legitimately rotated past.
+        let seen = (from_key, from_digest);
+        if from_states.contains(&seen) {
+            probs.push(format!(
+                "{where_} starts from a state an earlier step already left — a chain never revisits a state"
+            ));
+        }
+        from_states.push(seen);
+        previous_to = Some((to_key, to_digest));
+    }
+    cross_serializer_problems(doc, "steps index", &mut probs);
+    probs
 }
 
 fn string_list(v: &Value) -> Vec<String> {

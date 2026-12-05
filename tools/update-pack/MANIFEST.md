@@ -9,12 +9,13 @@ tool and this document disagree, this document wins and the tool has a bug. The 
 (`tests/run_update_pack.py`) pins every rule below, including two known-answer vectors (§3, §5.4)
 that any independent implementation must reproduce.
 
-Two documents travel the update channel:
+Two **signed** documents travel the update channel, plus one unsigned index that only points at them:
 
 | Document      | Purpose                                                            | Signed by                                   |
 |---------------|--------------------------------------------------------------------|---------------------------------------------|
 | **manifest**  | one update: version, files + hashes, categories, security, rotation | release key **and** approver quorum (§7)    |
 | **roster**    | who the approvers are: key IDs + public keys, monotonic `seq`       | release key (optional approver co-signatures) |
+| **steps index** | where each rotation / roster replacement sits on the chain (§8.2) | nobody — navigation data; every hop it names is verified under the client's own key |
 
 Both are JSON objects made of a **core** plus a `signatures` envelope. The core is what gets
 signed; the envelope carries the signatures over it.
@@ -401,17 +402,56 @@ accept    = valid ≥ required
    itself changed: the core digest covers `issued_at`, and only an unchanged core is still the
    anchor (§8.2) for a client whose first contact is this rotation.
 6. Commit the rotation record (manifest + roster) to the repo — history stays auditable (plan §6).
-7. Publish: rotation manifest, then subsequent manifests signed with the new key.
+7. **Publish the step bundle** (§8.2): `steps-emit --anchor-key <K1 pub> --anchor-roster <the
+   roster the first build pins> --step <rotation manifest> <roster signed by the new key> [--step
+   … for every later transition, oldest first] --out-dir <the host's steps/ directory>`. It
+   verifies the whole history as a chain — each step under the key and roster the previous one
+   established — before writing anything, copies the signed documents byte-exact, and refuses to
+   replace a published step whose bytes differ. Publish the whole `steps/` directory together with
+   the rotation manifest (as `manifest.json`) and the re-signed roster (as `roster.json`); then
+   subsequent manifests signed with the new key. A client that missed earlier rotations walks
+   `steps/` to the newest key on its own.
 
-### 8.2 Chain semantics (wrapper)
+### 8.2 Chain semantics (wrapper) — step bundles
+
+A client's **state** is the pair (release key, roster core digest) it holds. **Step 0 is the
+anchor**: the pinned key with no roster adopted yet. Every trust transition after that — a key
+rotation, or a roster replacement (§8.3) — is a **step**, published once as an immutable *step
+bundle* and never changed.
 
 - A client at K1 verifies rotation R1 (K1→K2) with K1, adopts K2, and from then on verifies the
   manifest **and** the roster with K2. R2 (K2→K3) verifies only under K2. A client that missed R1
-  cannot accept R2 — it must receive rotations in order; the host serves them as versioned
-  updates.
+  therefore cannot accept a K3-signed manifest directly — and does not need to: it **walks the
+  chain**. When the latest `manifest.json` is signed by a key the client does not hold, the wrapper
+  fetches `steps/index.json`, finds its own state in it, and takes the remaining steps in order
+  (UPD-RT U3). Each hop is verified exactly as §6 says — under the key and roster the client holds
+  *at that step*, with the step's manifest as the document and the step's roster as its roster —
+  and what the hop establishes is adopted before the next is fetched. A hop is never content: only
+  the latest manifest is applied.
+- **Each hop is persisted as it verifies.** A walk that stops — network, crash, a refused step —
+  leaves the client on a fully verified state further along the chain, and the next check resumes
+  from there without re-fetching the steps behind it.
+- **The index is navigation data, unsigned.** It can route a walk, never verify one: every hop it
+  names is verified under the client's own key and roster, so a lying index costs a client a
+  refusal, never a false acceptance. An index that violates its own shape (below) is refused like
+  any other malformed document. A manifest signed by a key the client does not hold is refused
+  in the signature's own words whether or not the chain could be walked.
+- **Step rules**, on top of §6 — each a refusal: a hop must change the release key or the roster's
+  core digest; no hop may be older than the one before it (the floor is the installed version,
+  raised to each hop's); a rotation hop's roster MUST be signed by the **new** key (§8.1 step 5) —
+  the client leaves the hop holding that roster *and* that key; and a client holding nothing can
+  take a first step only if its roster is the anchor (the anchor rule below).
 - Rotation manifests carry a `version` and are subject to the same **no-downgrade** rule as any
   manifest (plan §3.5). Serving an old rotation to a client that has already moved past its
   version is refused as a downgrade.
+- When the newest publication is the last step's own manifest — the rotation itself, before any
+  content follows under the new key — the walk ends on it and it is acted on like any trusted
+  manifest. Otherwise the latest `manifest.json` is verified under the key now held, as usual.
+- **Every roster change is a step.** A client's position is its (key, roster digest). A roster
+  published only as `roster.json` puts every client that adopts it beside the chain, where no later
+  rotation can reach it: the wrapper refuses ("the published chain does not pass through this
+  client's state") and the client keeps what it holds. `steps-emit` refuses a history that would
+  publish a replacement off-chain; publish replacements as their own step (§8.3).
 - The binary pins the first key **and** the first roster — its `seq` and core digest, the
   *anchor*: `PINNED_RELEASE_KEY_HEX`, `PINNED_ROSTER_DIGEST_HEX`, `PINNED_ROSTER_SEQ` in
   `gui/src-tauri/src/update/mod.rs`. Storage holds the adopted key and the held roster (plan §6).
@@ -434,6 +474,89 @@ accept    = valid ≥ required
   checklist (`gui/CHANGELOG.md`), §9 for where the digest comes from.
 - A stolen release key alone cannot rotate: the rotation manifest still needs approver quorum.
 
+**Step-bundle layout (host).** Under the update base:
+
+| URL                              | document                                           |
+|----------------------------------|----------------------------------------------------|
+| `{base}/steps/index.json`        | the chain index (format below)                      |
+| `{base}/steps/<n>/manifest.json` | step `n`'s manifest, byte-exact as signed            |
+| `{base}/steps/<n>/roster.json`   | the roster step `n` establishes, byte-exact as signed |
+
+- Step `n` (`n ≥ 1`, decimal, no padding) is the `n`-th trust transition after the anchor; its
+  directory holds exactly those two files. A step bundle is **immutable**: once published its bytes
+  never change. Only the index is rewritten, as steps are appended.
+- A step's `manifest.json` is the manifest that carried the transition: the rotation
+  (`key_rotation` present), or — for a roster replacement — a manifest with no rotation whose
+  approver signatures are counted against the roster the step establishes. Its `roster.json` is the
+  roster the step leaves the client holding: after a rotation, the current roster re-signed under
+  the new key (§8.1 step 5); after a replacement, the new roster.
+- A hop's manifest may carry files (a rotation can ride with a content update); the walk never
+  fetches them. Only the latest manifest's files are downloaded, from `{base}/content/<version>/…`
+  as for any update.
+- `{base}/manifest.json` and `{base}/roster.json` keep their meaning: the latest publication, and
+  the roster signed by the newest key. A client that already holds the newest key never consults
+  `steps/`.
+
+**`steps/index.json`** — a JSON object of exactly two members, written like every other tool output
+(`indent=2`, keys sorted, trailing newline; formatting is not significant):
+
+| member   | type             | rules                                                      |
+|----------|------------------|------------------------------------------------------------|
+| `schema` | string           | Exactly `caw-update-steps/v1`.                              |
+| `steps`  | array of objects | The chain, oldest first. May be empty (nothing published yet). |
+
+Each entry has exactly five members:
+
+| member               | type    | rules                                                                                                                                          |
+|----------------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------|
+| `n`                  | integer | The step number: `i + 1` for `steps[i]` — contiguous from 1 (step 0 is the anchor and is never listed).                                        |
+| `from_release_key`   | string  | 64 lowercase hex — the release key a client must hold to verify step `n`. Equals step `n−1`'s `to_release_key` (the anchor key for `n = 1`).   |
+| `from_roster_digest` | string  | 64 lowercase hex — core digest of the roster a client must hold to verify step `n`. Equals step `n−1`'s `to_roster_digest` (the anchor's for `n = 1`). |
+| `to_release_key`     | string  | 64 lowercase hex — the key step `n` establishes: the rotation's `new_release_key`, else the key it was verified under.                         |
+| `to_roster_digest`   | string  | 64 lowercase hex — core digest of the roster step `n` establishes.                                                                              |
+
+Structural rules — the wrapper refuses the index on any violation, and `validate_steps_index` is
+the same rule on the issuing side: all of §2.4 (JSON integers, no control characters, ASCII keys);
+exact key sets everywhere; `from_*` / `to_*` lowercase hex; every entry a real transition (key and
+roster digest are not both unchanged); the chain unbroken (`steps[i].from_* == steps[i−1].to_*`);
+and **no state left twice** — no two entries share a `from_*` pair, so a client's position names
+exactly one next step and a chain can never lead a client that has already been round a loop back
+along it.
+
+The `to_*` values are what the issuer's chain verifier saw in the *signed documents* —
+`steps-emit` builds the index from what verified, never from what the history claims. At each hop
+the wrapper checks that the verified documents lead exactly to the entry's `to_*` state, so an
+index that disagrees with its own bundles is refused before anything is adopted.
+
+Example (the wrapper's fixture `steps_index_two_rotations.json`: TEST keys, two rotations, roster
+v1 re-signed at each — its core digest is the same before and after both):
+
+```json
+{
+  "schema": "caw-update-steps/v1",
+  "steps": [
+    {
+      "from_release_key": "bcdfdb7a3a54fa4374b2b5ee78395ce0236e88fb4f9fe7eda35c394763673d2e",
+      "from_roster_digest": "2e2f72a953191833e52d9609d570b978e9b82361f479049422264d472c34356e",
+      "n": 1,
+      "to_release_key": "279775e85421c28c01e61513612a21b45fbc4d87a09f2c34faffef223aa1c8f7",
+      "to_roster_digest": "2e2f72a953191833e52d9609d570b978e9b82361f479049422264d472c34356e"
+    },
+    {
+      "from_release_key": "279775e85421c28c01e61513612a21b45fbc4d87a09f2c34faffef223aa1c8f7",
+      "from_roster_digest": "2e2f72a953191833e52d9609d570b978e9b82361f479049422264d472c34356e",
+      "n": 2,
+      "to_release_key": "feb242b9f9d1659830be21da847a381bcf6a955f97986c38c408e6a1f0605578",
+      "to_roster_digest": "2e2f72a953191833e52d9609d570b978e9b82361f479049422264d472c34356e"
+    }
+  ]
+}
+```
+
+Step 1 is `steps/1/manifest.json` (R1, K1→K2) with `steps/1/roster.json` (roster v1 signed by K2);
+step 2 is R2 (K2→K3) with roster v1 signed by K3. A client at the anchor takes both; a client
+holding K2 takes only step 2; a client holding K3 stands at the final state and is never walked.
+
 ### 8.3 Roster replacement — trust note and the stronger policy
 
 Plan §6 specifies that *the release key signs the roster*. Read literally, that means a stolen
@@ -453,6 +576,11 @@ roster-sign --roster v2.json --key <release> --current-roster v1.json \
   A new approver cannot co-sign the roster that adds them — they can co-sign the *next* one.
 - The tool refuses to write a roster that does not meet this when `--current-roster` is given.
 - `verify-roster --current-roster v1.json` evaluates it.
+- **Publishing a replacement is a step** (§8.2). The new roster is emitted as a step bundle with a
+  manifest signed to the NEW roster's quorum — the wrapper counts a step's approver signatures
+  against the roster the step establishes — and the key does not change. Published only as
+  `roster.json`, a replacement strands every client that adopts it off the chain (§8.2). A build
+  re-pinned after the replacement pins the new roster's core digest and `seq` as its anchor.
 
 **Decision for UPD-C (flagged by UPD-B):** the wrapper SHOULD require roster co-signatures at
 the current roster's quorum for any roster with `seq > 1` (the first roster is established at
@@ -509,9 +637,11 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | `version` ordering + no-downgrade                           | **wrapper**  | plan §3.5; triple compare      |
 | Roster `seq` monotonicity                                   | **wrapper**  | §5.1, §8.2                     |
 | Roster anchor (first roster = pinned `seq` + core digest); lost-store refusal; `trust.json.bak` | **wrapper** | §8.2, §9 |
+| Step bundles: index shape, one hop verified under the key + roster held at that step, resume from the last adopted hop | **wrapper** | §8.2 (`parse_steps_index`, `verify_chain_hop`, `walk_chain`) |
 | Built-in known-category set; refusing unknown categories    | **wrapper**  | plan §3.5; §6 step 9           |
 | Download + per-file `sha256`/`size` verification, atomic switch, delete-after-clean-run | **wrapper** | plan §3.6–3.7 |
-| Persisting the adopted release key; serving rotations in order | **wrapper** / host | §8.2                    |
+| Persisting the adopted release key, hop by hop        | **wrapper**  | §8.2                            |
+| Publishing the chain: `steps/<n>/{manifest,roster}.json` + `steps/index.json`, immutable | host / `steps-emit` | §8.1 step 7, §8.2 |
 | Notices (silent / badge / loud security modal)              | **wrapper**  | plan §5; `security` flag       |
 | Where files are downloaded from (URL layout)                | host (UPD-F) | manifest is location-independent; files are identified by `path` |
 
@@ -533,6 +663,9 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | Roster rules incl. release-key-not-approver (§5.3) | `verify_roster`, `_check_roster_release`         | roster §5                             |
 | Rotation: no-op refused, security forced (§4.3, §8) | `add_release_signature`, `build_manifest_core` | rotation §8                     |
 | Roster replacement policy (§8.3)            | `cmd_roster_sign --current-roster`, `verify_roster(current_roster=…)` | roster §5, CLI §9     |
+| Step-bundle index rules (§8.2)              | `validate_steps_index`                                  | step bundles §8b: index rules |
+| Chain walk on the issuing side (§8.2)       | `verify_step_chain` (each step under the previous step's key + roster; step 1 = anchor roster) | step bundles §8b: chain |
+| `steps-emit`: verify first, byte-exact copies, immutable steps (§8.1 step 7) | `cmd_steps_emit`, `atomic_write_bytes` | step bundles §8b: CLI |
 | Dry-run default, `--yes`                    | `cmd_sign`, `cmd_cosign`, `cmd_roster_sign`, `cmd_keygen` | CLI §9                       |
 | TEST keys only (§9)                         | `is_test_dir`, `cmd_keygen`                             | keygen §3, CLI §9                     |
 

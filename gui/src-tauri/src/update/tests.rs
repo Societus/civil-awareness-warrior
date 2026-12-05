@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::update::loader::MapFetcher;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 
 const BASE: &str = "https://updates.example.test/updates";
@@ -24,6 +24,25 @@ fn fixture(name: &str) -> &'static str {
         "manifest_0.1.10_security.json" => include_str!("fixtures/manifest_0.1.10_security.json"),
         "manifest_0.1.11_rotation.json" => include_str!("fixtures/manifest_0.1.11_rotation.json"),
         "manifest_0.1.12_k2.json" => include_str!("fixtures/manifest_0.1.12_k2.json"),
+        // The rotation chain (UPD-RT U3, MANIFEST.md §8.2 step bundles).
+        "roster_v1_k3.json" => include_str!("fixtures/roster_v1_k3.json"),
+        "roster_v2_five_k2.json" => include_str!("fixtures/roster_v2_five_k2.json"),
+        "manifest_0.1.13_rotation_k3.json" => {
+            include_str!("fixtures/manifest_0.1.13_rotation_k3.json")
+        }
+        "manifest_0.1.14_k3.json" => include_str!("fixtures/manifest_0.1.14_k3.json"),
+        "manifest_0.1.12_k2_v2.json" => include_str!("fixtures/manifest_0.1.12_k2_v2.json"),
+        "manifest_0.1.11_rotation_content.json" => {
+            include_str!("fixtures/manifest_0.1.11_rotation_content.json")
+        }
+        "steps_index_one_rotation.json" => include_str!("fixtures/steps_index_one_rotation.json"),
+        "steps_index_two_rotations.json" => include_str!("fixtures/steps_index_two_rotations.json"),
+        "steps_index_rotation_then_replacement.json" => {
+            include_str!("fixtures/steps_index_rotation_then_replacement.json")
+        }
+        "steps_index_rotation_content_two.json" => {
+            include_str!("fixtures/steps_index_rotation_content_two.json")
+        }
         "manifest_0.1.13_one_sig.json" => include_str!("fixtures/manifest_0.1.13_one_sig.json"),
         "manifest_0.1.13_two_sigs.json" => include_str!("fixtures/manifest_0.1.13_two_sigs.json"),
         "manifest_0.1.13_unknown_category.json" => {
@@ -45,6 +64,10 @@ fn k1() -> String {
 
 fn k2() -> String {
     keys()["release2"].as_str().unwrap().to_string()
+}
+
+fn k3() -> String {
+    keys()["release3"].as_str().unwrap().to_string()
 }
 
 /// The content files the manifests reference, as bytes.
@@ -136,6 +159,40 @@ impl Host {
         let last = body.last_mut().expect("non-empty fixture");
         *last = if *last == b'x' { b'y' } else { b'x' };
         self
+    }
+
+    /// Serve raw bytes at `url` (replacing what was there): the unsigned
+    /// chain index, or a damaged document.
+    fn at(mut self, url: String, body: impl Into<Vec<u8>>) -> Host {
+        self.files.retain(|(u, _)| *u != url);
+        self.files.push((url, body.into()));
+        self
+    }
+
+    /// Serve fixture `name` as the rotation-chain index.
+    fn steps_index(self, name: &str) -> Host {
+        let url = self.urls.steps_index_url();
+        self.at(url, fixture(name).as_bytes().to_vec())
+    }
+
+    /// Serve step `n`'s bundle: the manifest that carried the transition
+    /// and the roster it establishes.
+    fn step(self, n: u64, manifest: &str, roster: &str) -> Host {
+        let (manifest_url, roster_url) =
+            (self.urls.step_manifest_url(n), self.urls.step_roster_url(n));
+        self.at(manifest_url, fixture(manifest).as_bytes().to_vec())
+            .at(roster_url, fixture(roster).as_bytes().to_vec())
+    }
+
+    /// Replace what step `n`'s `which` document (`manifest` / `roster`)
+    /// serves with raw bytes.
+    fn damage_step(self, n: u64, which: &str, body: impl Into<Vec<u8>>) -> Host {
+        let url = match which {
+            "manifest" => self.urls.step_manifest_url(n),
+            "roster" => self.urls.step_roster_url(n),
+            other => panic!("no step document {other}"),
+        };
+        self.at(url, body)
     }
 
     fn build(self) -> MapFetcher {
@@ -791,15 +848,827 @@ async fn rotation_chain_adopts_the_new_key_and_retires_the_old_one() {
     let (report, _) = run(&dir, host, &k1()).await;
     assert_eq!(applied(&report), ("0.1.12", false, false, 2, 13));
 
-    // The retired key is refused from here on.
+    // The retired key is refused from here on. The host publishes the
+    // one-step chain, in which this client already stands at the newest
+    // step: a manifest signed by K1 is a document from outside the chain.
     let host = Host::new()
         .manifest(&Version::new(0, 1, 12), "manifest_0.1.13_one_sig.json")
-        .roster("roster_v1_k2.json");
+        .roster("roster_v1_k2.json")
+        .steps_index("steps_index_one_rotation.json");
     let (report, _) = run(&dir, host, &k1()).await;
     assert!(
-        matches!(&report.outcome, Outcome::Refused { detail } if detail.contains("not the held key")),
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("chain: the held key ") && detail.contains("is already the newest step's key")
+                && detail.contains("outside the chain")
+                && detail.contains(&format!("signed by {}, not the held key", k1()))),
         "{:?}",
         report.outcome
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().release_key.as_deref(),
+        Some(k2().as_str()),
+        "a document from outside the chain moves nothing"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// UPD-RT U3 — rotation step bundles: the chain walk (MANIFEST.md §8.2)
+// ---------------------------------------------------------------------------
+
+/// A check that keeps the fetcher, so a test can read the request order.
+async fn run_observed(
+    dir: &Path,
+    host: Host,
+    pin: &str,
+) -> (CheckReport, Vec<NoticeOut>, Vec<String>) {
+    let fetcher = host.build();
+    let mut notices = Vec::new();
+    let report = run_check(dir, BASE, pin, Some(&anchor()), &fetcher, &mut |n| {
+        notices.push(n.clone())
+    })
+    .await;
+    let requested = fetcher.requested.lock().unwrap().clone();
+    (report, notices, requested)
+}
+
+/// The host two rotations ahead of a K1 build: R1 and R2 published as step
+/// bundles — each with the roster re-signed under the new key, §8.1 step 5
+/// — and the latest content update signed by K3.
+fn host_at_k3(installed: &Version) -> Host {
+    Host::new()
+        .manifest(installed, "manifest_0.1.14_k3.json")
+        .roster("roster_v1_k3.json")
+        .steps_index("steps_index_two_rotations.json")
+        .step(1, "manifest_0.1.11_rotation.json", "roster_v1_k2.json")
+        .step(2, "manifest_0.1.13_rotation_k3.json", "roster_v1_k3.json")
+        .content_of("0.1.14", "manifest_0.1.14_k3.json")
+}
+
+fn urls() -> UpdateUrls {
+    UpdateUrls::new(BASE).unwrap()
+}
+
+/// The URLs a check fetched under `…/steps/`, in order.
+fn chain_requests(requested: &[String]) -> Vec<String> {
+    requested
+        .iter()
+        .filter(|u| u.contains("/steps/"))
+        .cloned()
+        .collect()
+}
+
+fn refused_detail(report: &CheckReport) -> &str {
+    match &report.outcome {
+        Outcome::Refused { detail } => detail,
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+fn v(version: &str) -> Version {
+    Version::parse(version).unwrap()
+}
+
+/// UPD-RT U3, the gate case: a client holding K1 — here a FRESH install,
+/// which pins K1 and the roster anchor and holds nothing else — against a
+/// host two rotations ahead. It walks the published chain: R1 under K1,
+/// then R2 under K2, each with the roster re-signed under the new key
+/// (§8.1 step 5), every hop verified and persisted the moment it verifies;
+/// then it applies the latest manifest under K3. Before step bundles this
+/// client was refused ("signed by K3, not the held key K1") and stranded.
+#[tokio::test]
+async fn a_client_two_rotations_behind_walks_the_published_chain_and_applies_the_latest() {
+    let dir = temp_dir("chain-two");
+    // No pointer, no store: installed is the built-in version, nothing held.
+    let (report, notices, requested) = run_observed(&dir, host_at_k3(&V_0_1_9), &k1()).await;
+    assert_eq!(applied(&report), ("0.1.14", false, false, 2, 13));
+    assert_eq!(report.installed, "0.1.9");
+    // Loud once for the rotation the walk adopted; then the silent content update.
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.13".to_string(),
+                applied: true
+            },
+            NoticeOut::ContentApplied {
+                version: "0.1.14".to_string()
+            },
+        ]
+    );
+    assert_eq!(report.notice, notices.last().cloned());
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(
+        trust.release_key.as_deref(),
+        Some(k3().as_str()),
+        "two hops, two adoptions"
+    );
+    assert_eq!(
+        trust.roster,
+        Some(serde_json::from_str::<Value>(fixture("roster_v1_k3.json")).unwrap()),
+        "the roster of the last step is held"
+    );
+    assert!(trust.notice.is_none() && trust.last_refusal.is_none());
+    assert!(
+        store::baseline_path(&dir).exists(),
+        "baselined by the first hop"
+    );
+    assert_eq!(store::installed_version(&dir), v("0.1.14"));
+
+    // In order: the latest documents, the index, then each bundle in step
+    // order — nothing fetched twice, nothing skipped.
+    let u = urls();
+    assert_eq!(requested[0], u.manifest_url(&V_0_1_9));
+    assert_eq!(requested[1], u.roster_url());
+    assert_eq!(
+        chain_requests(&requested),
+        vec![
+            u.steps_index_url(),
+            u.step_manifest_url(1),
+            u.step_roster_url(1),
+            u.step_manifest_url(2),
+            u.step_roster_url(2),
+        ]
+    );
+
+    // Every hop is on the record: verified under the key held at that step,
+    // roster under the new one.
+    let (d, log) = (anchor().core_digest, log(&dir));
+    assert!(
+        log.contains(&format!(
+            "CHAIN: latest manifest is signed by {}, not the held key {} — walking the rotation chain from (key {}, roster {d})",
+            k3(),
+            k1(),
+            k1()
+        )) && log.contains("] CHAIN: 2 step(s) published\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "HOP 1/2: rotation 0.1.11 verified under {} (approvers alice (1 required); core ",
+            k1()
+        )) && log.contains(&format!(
+            "; ADOPTED release key {}; roster seq 1 (core {d}) verified under {}",
+            k2(),
+            k2()
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("HOP 2/2: rotation 0.1.13 verified under {}", k2()))
+            && log.contains(&format!(
+                "; ADOPTED release key {}; roster seq 1 (core {d}) verified under {}",
+                k3(),
+                k3()
+            )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "CHAIN: walked 2 hop(s) (2 rotation(s)); now at key {} (roster seq 1, core {d}); proceeding to the latest manifest",
+            k3()
+        )) && log.contains("APPLIED 0.1.14 (2 file(s), 13 bytes;"),
+        "{log}"
+    );
+    assert!(!log.contains("REFUSED"), "{log}");
+
+    // Caught up: the next check never looks at the chain.
+    let (report, notices, requested) = run_observed(&dir, host_at_k3(&v("0.1.14")), &k1()).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::UpToDate {
+            version: "0.1.14".to_string()
+        }
+    );
+    assert!(notices.is_empty());
+    assert!(chain_requests(&requested).is_empty(), "{requested:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A client that is only ONE rotation behind starts at its own position:
+/// step 1 is already behind it and is never fetched.
+#[tokio::test]
+async fn a_client_one_rotation_behind_walks_only_the_steps_it_is_missing() {
+    let dir = temp_dir("chain-one");
+    seed_installed(&dir, "0.1.9");
+    // First contact while R1 is the newest publication: the ordinary path.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.11_rotation.json")
+        .roster("roster_v1_k2.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert_eq!(applied(&report), ("0.1.11", true, true, 0, 0));
+
+    // The host rotates again while the client is away.
+    let (report, notices, requested) = run_observed(&dir, host_at_k3(&v("0.1.11")), &k1()).await;
+    assert_eq!(applied(&report), ("0.1.14", false, false, 2, 13));
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.13".to_string(),
+                applied: true
+            },
+            NoticeOut::ContentApplied {
+                version: "0.1.14".to_string()
+            },
+        ]
+    );
+    let u = urls();
+    assert_eq!(
+        chain_requests(&requested),
+        vec![
+            u.steps_index_url(),
+            u.step_manifest_url(2),
+            u.step_roster_url(2),
+        ]
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().release_key.as_deref(),
+        Some(k3().as_str())
+    );
+    let log = log(&dir);
+    assert!(
+        log.contains("HOP 2/2: rotation 0.1.13 verified under")
+            && log.contains("CHAIN: walked 1 hop(s) (1 rotation(s))")
+            && !log.contains("HOP 1/2:"),
+        "{log}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// When the newest thing the host published is the last step itself
+/// (§8.1 step 7: the next manifest follows under the new key), the walk
+/// ends on it and it is acted on like any trusted manifest — content and
+/// notice included — against the installed version, not the chain floor.
+#[tokio::test]
+async fn when_the_latest_manifest_is_the_last_step_itself_the_walk_acts_on_it() {
+    let dir = temp_dir("chain-latest-is-step");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.13_rotation_k3.json")
+        .roster("roster_v1_k3.json")
+        .steps_index("steps_index_two_rotations.json")
+        .step(1, "manifest_0.1.11_rotation.json", "roster_v1_k2.json")
+        .step(2, "manifest_0.1.13_rotation_k3.json", "roster_v1_k3.json");
+    let (report, notices, requested) = run_observed(&dir, host, &k1()).await;
+    assert_eq!(
+        applied(&report),
+        ("0.1.13", true, true, 0, 0),
+        "rotation-only, loud"
+    );
+    // Each rotation is announced exactly once: the walk's for R1, the
+    // action's for R2.
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.11".to_string(),
+                applied: true
+            },
+            NoticeOut::SecurityRequired {
+                version: "0.1.13".to_string(),
+                applied: true
+            },
+        ]
+    );
+    assert_eq!(report.notice, notices.last().cloned());
+    assert_eq!(
+        store::load_trust(&dir).unwrap().release_key.as_deref(),
+        Some(k3().as_str())
+    );
+    assert_eq!(store::installed_version(&dir), v("0.1.13"));
+    assert!(
+        log(&dir).contains(
+            "CHAIN: walked 2 hop(s); the latest manifest IS step 2 (0.1.13); acting on it"
+        ),
+        "{}",
+        log(&dir)
+    );
+    assert!(
+        requested.iter().all(|u| !u.contains("/content/")),
+        "a rotation-only manifest fetches no content: {requested:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An index that is garbage, out of order, or does not describe a chain
+/// this client can stand on is refused as a document — before any step
+/// bundle is fetched, with nothing adopted.
+#[tokio::test]
+async fn a_garbage_or_out_of_order_index_is_refused_and_nothing_is_adopted() {
+    let good: Value = serde_json::from_str(fixture("steps_index_two_rotations.json")).unwrap();
+    let mut swapped = good.clone();
+    swapped["steps"].as_array_mut().unwrap().swap(0, 1);
+    let (d, u) = (anchor().core_digest, urls());
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "not JSON",
+            b"<html>404 Not Found</html>".to_vec(),
+            "parse: invalid JSON",
+        ),
+        (
+            "a signed manifest at the index URL",
+            fixture("manifest_0.1.11_rotation.json").as_bytes().to_vec(),
+            "parse: schema must be caw-update-steps/v1, found caw-update-manifest/v1",
+        ),
+        (
+            "steps out of order",
+            serde_json::to_vec(&swapped).unwrap(),
+            "steps index.steps[1] starts from a state the previous step does not end at (chain broken between steps 1 and 2)",
+        ),
+        (
+            "no steps published",
+            br#"{"schema":"caw-update-steps/v1","steps":[]}"#.to_vec(),
+            "chain: the host publishes no steps, yet the latest manifest is signed by",
+        ),
+        (
+            "a chain that does not pass through this client",
+            serde_json::to_vec(&json!({"schema": "caw-update-steps/v1", "steps": [
+                {"n": 1, "from_release_key": k3(), "from_roster_digest": d, "to_release_key": k2(), "to_roster_digest": d}
+            ]}))
+            .unwrap(),
+            "chain: no step starts from the held key",
+        ),
+    ];
+    for (label, index, needle) in cases {
+        let dir = temp_dir(&format!("chain-bad-{}", label.replace(' ', "-")));
+        seed_installed(&dir, "0.1.9");
+        let host = host_at_k3(&V_0_1_9).at(u.steps_index_url(), index);
+        let (report, notices, requested) = run_observed(&dir, host, &k1()).await;
+        let detail = refused_detail(&report);
+        assert!(detail.contains(needle), "{label}: {detail}");
+        assert!(
+            detail.ends_with(&format!(
+                "; the latest manifest is signed by {}, not the held key {}",
+                k3(),
+                k1()
+            )),
+            "{label}: the refusal says what was signed by whom: {detail}"
+        );
+        assert!(notices.is_empty(), "{label}");
+        assert_eq!(report.notice, None, "{label}");
+        let trust = store::load_trust(&dir).unwrap();
+        assert!(
+            trust.release_key.is_none() && trust.roster.is_none(),
+            "{label}: nothing adopted"
+        );
+        assert_eq!(
+            trust.last_refusal.as_deref(),
+            Some(detail),
+            "{label}: the refusal is on record"
+        );
+        assert!(!store::baseline_path(&dir).exists(), "{label}");
+        assert_eq!(store::installed_version(&dir), V_0_1_9, "{label}");
+        assert_eq!(
+            chain_requests(&requested),
+            vec![u.steps_index_url()],
+            "{label}: refused at the index — no step bundle is fetched"
+        );
+        let log = log(&dir);
+        assert!(
+            log.contains("CHAIN: latest manifest is signed by")
+                && log.contains(&format!("REFUSED {detail}; keeping")),
+            "{label}: {log}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// The index is unsigned navigation data: it can route a walk, never
+/// verify one. A lying index, a swapped bundle, a truncated chain — each
+/// is stopped by a signature or by the client's own position, and nothing
+/// false is ever adopted.
+#[tokio::test]
+async fn a_lying_index_or_a_swapped_bundle_never_gets_a_signature_verified() {
+    let dir = temp_dir("chain-lying");
+    seed_installed(&dir, "0.1.9");
+    let (d, u) = (anchor().core_digest, urls());
+    let adopted = store::load_trust(&dir).map(|t| (t.release_key, t.roster));
+
+    // (a) The index claims step 1 leads straight to K3. The bundle is the
+    //     real R1: it verifies under K1 and leads to K2 — not what the index
+    //     says. Refused before the hop is adopted.
+    let lying = json!({"schema": "caw-update-steps/v1", "steps": [
+        {"n": 1, "from_release_key": k1(), "from_roster_digest": d, "to_release_key": k3(), "to_roster_digest": d}
+    ]});
+    let host = host_at_k3(&V_0_1_9).at(u.steps_index_url(), serde_json::to_vec(&lying).unwrap());
+    let (report, notices, _) = run_observed(&dir, host, &k1()).await;
+    let detail = refused_detail(&report);
+    assert!(
+        detail.contains(&format!(
+            "chain: step 1/1: the index says this step adopts key {} and roster {d}, but its signed documents lead to key {} and roster {d}",
+            k3(),
+            k2()
+        )),
+        "{detail}"
+    );
+    assert!(notices.is_empty() && report.notice.is_none());
+    assert_eq!(
+        store::load_trust(&dir).map(|t| (t.release_key, t.roster)),
+        adopted,
+        "(a)"
+    );
+
+    // (b) Bundle swapped: step 1's URL serves R2's documents, signed by K2.
+    //     Refused by the signature under the key the client holds.
+    let host =
+        host_at_k3(&V_0_1_9).step(1, "manifest_0.1.13_rotation_k3.json", "roster_v1_k3.json");
+    let (report, notices, _) = run_observed(&dir, host, &k1()).await;
+    let detail = refused_detail(&report);
+    assert!(
+        detail.contains(&format!(
+            "chain: step 1/2: release-signature: release signature was made by {}, not the held key {}",
+            k2(),
+            k1()
+        )),
+        "{detail}"
+    );
+    assert!(notices.is_empty() && report.notice.is_none());
+    assert_eq!(
+        store::load_trust(&dir).map(|t| (t.release_key, t.roster)),
+        adopted,
+        "(b)"
+    );
+
+    // (c) A truncated index: the chain stops at K2 while the latest manifest
+    //     is signed by K3. The one published step is genuine — verified,
+    //     adopted, announced — and the latest manifest is refused.
+    let mut truncated: Value =
+        serde_json::from_str(fixture("steps_index_two_rotations.json")).unwrap();
+    truncated["steps"].as_array_mut().unwrap().truncate(1);
+    let host =
+        host_at_k3(&V_0_1_9).at(u.steps_index_url(), serde_json::to_vec(&truncated).unwrap());
+    let (report, notices, _) = run_observed(&dir, host, &k1()).await;
+    let detail = refused_detail(&report);
+    assert!(
+        detail.contains(&format!(
+            "chain: walked 1 hop(s) to key {}, but the latest manifest is signed by {} — neither the key now held nor the last step's document",
+            k2(),
+            k3()
+        )),
+        "{detail}"
+    );
+    assert_eq!(
+        notices,
+        vec![NoticeOut::SecurityRequired {
+            version: "0.1.11".to_string(),
+            applied: true
+        }],
+        "the rotation that WAS adopted is announced"
+    );
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(
+        trust.release_key.as_deref(),
+        Some(k2().as_str()),
+        "(c) the genuine hop stands"
+    );
+    assert_eq!(
+        trust.roster,
+        Some(serde_json::from_str::<Value>(fixture("roster_v1_k2.json")).unwrap())
+    );
+    assert_eq!(
+        store::installed_version(&dir),
+        V_0_1_9,
+        "(c) nothing applied"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Every hop is persisted as it verifies. A walk that is stopped by a
+/// refused step keeps the trust of the last verified hop, says so, and the
+/// next check resumes from there — the verified hops are never re-fetched.
+#[tokio::test]
+async fn a_refused_hop_keeps_the_last_verified_hop_and_the_next_check_resumes_from_it() {
+    let dir = temp_dir("chain-resume");
+    seed_installed(&dir, "0.1.9");
+    let u = urls();
+
+    let host = host_at_k3(&V_0_1_9).damage_step(2, "roster", b"{not json");
+    let (report, notices, _) = run_observed(&dir, host, &k1()).await;
+    let detail = refused_detail(&report);
+    assert!(
+        detail.starts_with("chain: step 2/2: parse: invalid JSON")
+            && detail.contains("not the held key"),
+        "{detail}"
+    );
+    assert_eq!(
+        notices,
+        vec![NoticeOut::SecurityRequired {
+            version: "0.1.11".to_string(),
+            applied: true
+        }]
+    );
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(
+        trust.release_key.as_deref(),
+        Some(k2().as_str()),
+        "hop 1 was adopted and saved"
+    );
+    assert_eq!(
+        trust.roster,
+        Some(serde_json::from_str::<Value>(fixture("roster_v1_k2.json")).unwrap())
+    );
+    assert!(store::baseline_path(&dir).exists());
+    assert_eq!(store::installed_version(&dir), V_0_1_9);
+    let log = log(&dir);
+    assert!(
+        log.contains("HOP 1/2: rotation 0.1.11 verified under")
+            && log.contains(&format!(
+                "CHAIN: stopped after 1 verified hop(s); now at key {}",
+                k2()
+            ))
+            && !log.contains("HOP 2/2"),
+        "{log}"
+    );
+
+    // The host repairs step 2. The client is at (K2, roster v1): it fetches
+    // only the step it is missing and reaches the latest manifest.
+    let (report, notices, requested) = run_observed(&dir, host_at_k3(&V_0_1_9), &k1()).await;
+    assert_eq!(applied(&report), ("0.1.14", false, false, 2, 13));
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.13".to_string(),
+                applied: true
+            },
+            NoticeOut::ContentApplied {
+                version: "0.1.14".to_string()
+            },
+        ]
+    );
+    assert_eq!(
+        chain_requests(&requested),
+        vec![
+            u.steps_index_url(),
+            u.step_manifest_url(2),
+            u.step_roster_url(2)
+        ]
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().release_key.as_deref(),
+        Some(k3().as_str())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A hop loads nothing. A security hop whose files the walk verified but
+/// never reached — the next step is refused — is outstanding, and stays
+/// loud at every start until content lands, like any pending security
+/// update.
+#[tokio::test]
+async fn a_security_hop_whose_content_the_walk_never_reaches_stays_loud() {
+    let dir = temp_dir("chain-security-pending");
+    seed_installed(&dir, "0.1.9");
+    let pending = NoticeOut::SecurityRequired {
+        version: "0.1.11".to_string(),
+        applied: false,
+    };
+    // Step 1 = R1 carrying a content update; step 2's roster is damaged.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.14_k3.json")
+        .roster("roster_v1_k3.json")
+        .steps_index("steps_index_rotation_content_two.json")
+        .step(
+            1,
+            "manifest_0.1.11_rotation_content.json",
+            "roster_v1_k2.json",
+        )
+        .step(2, "manifest_0.1.13_rotation_k3.json", "roster_v1_k3.json")
+        .content_of("0.1.14", "manifest_0.1.14_k3.json")
+        .damage_step(2, "roster", b"{}");
+    let (report, notices, requested) = run_observed(&dir, host, &k1()).await;
+    assert!(
+        refused_detail(&report)
+            .starts_with("chain: step 2/2: parse: missing or non-string schema member"),
+        "{:?}",
+        report.outcome
+    );
+    // The adopted rotation is announced (applied); its content is pending.
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.11".to_string(),
+                applied: true
+            },
+            pending.clone(),
+        ]
+    );
+    assert_eq!(report.notice, Some(pending.clone()));
+    assert_eq!(
+        store::load_trust(&dir).unwrap().notice,
+        Some(Notice::SecurityRequired {
+            version: "0.1.11".to_string()
+        })
+    );
+    assert_eq!(
+        store::installed_version(&dir),
+        V_0_1_9,
+        "no hop content is loaded by the walk"
+    );
+    assert!(
+        requested.iter().all(|u| !u.contains("/content/")),
+        "{requested:?}"
+    );
+
+    // Still loud on the next start while the chain is broken: the client is
+    // at (K2, v1), so step 1 is behind it and nothing new is adopted — only
+    // the pending notice is re-emitted, until content lands.
+    let host = host_at_k3(&V_0_1_9).damage_step(2, "roster", b"{}");
+    let (report, notices, requested) = run_observed(&dir, host, &k1()).await;
+    assert!(
+        refused_detail(&report)
+            .starts_with("chain: step 2/2: parse: missing or non-string schema member"),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(notices, vec![pending.clone()]);
+    assert_eq!(
+        chain_requests(&requested),
+        vec![
+            urls().steps_index_url(),
+            urls().step_manifest_url(2),
+            urls().step_roster_url(2)
+        ],
+        "the index, then only the step it is still missing"
+    );
+
+    // …and resolved when the latest content lands.
+    let (report, notices, _) = run_observed(&dir, host_at_k3(&V_0_1_9), &k1()).await;
+    assert_eq!(applied(&report).0, "0.1.14");
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.13".to_string(),
+                applied: true
+            },
+            NoticeOut::ContentApplied {
+                version: "0.1.14".to_string()
+            },
+        ]
+    );
+    assert!(store::load_trust(&dir).unwrap().notice.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A roster replacement is published as a step too (the key stays, the
+/// roster moves): the walk takes it like any hop, and the quorum is the
+/// new roster's from then on.
+#[tokio::test]
+async fn a_roster_replacement_step_raises_the_quorum_along_the_chain() {
+    let dir = temp_dir("chain-replacement");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.12_k2_v2.json")
+        .roster("roster_v2_five_k2.json")
+        .steps_index("steps_index_rotation_then_replacement.json")
+        .step(1, "manifest_0.1.11_rotation.json", "roster_v1_k2.json")
+        .step(2, "manifest_0.1.12_k2_v2.json", "roster_v2_five_k2.json")
+        .content_of("0.1.12", "manifest_0.1.12_k2_v2.json");
+    let (report, notices, _) = run_observed(&dir, host, &k1()).await;
+    assert_eq!(applied(&report), ("0.1.12", false, false, 2, 13));
+    assert_eq!(
+        notices,
+        vec![
+            NoticeOut::SecurityRequired {
+                version: "0.1.11".to_string(),
+                applied: true
+            },
+            NoticeOut::ContentApplied {
+                version: "0.1.12".to_string()
+            },
+        ]
+    );
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(
+        trust.release_key.as_deref(),
+        Some(k2().as_str()),
+        "R1 adopted; the replacement keeps the key"
+    );
+    assert_eq!(
+        trust.roster.as_ref().and_then(|r| r["seq"].as_u64()),
+        Some(2),
+        "v2 is held"
+    );
+    let (v2, log) = (
+        verify::Roster::from_stored(
+            &serde_json::from_str::<Value>(fixture("roster_v2_five_k2.json")).unwrap(),
+        )
+        .unwrap()
+        .core_digest,
+        log(&dir),
+    );
+    assert!(
+        log.contains(&format!(
+            "HOP 2/2: roster seq 1 -> 2 (core {v2}) verified under {} (co-signed by alice) riding manifest 0.1.12 (approvers alice,bob (2 required); core ",
+            k2()
+        )) && log.contains("; release key unchanged") && log.contains(&format!("baseline now roster seq 2 (core {v2})")),
+        "{log}"
+    );
+
+    // From now on one signature is not enough, under either path.
+    let host = Host::new()
+        .manifest(&v("0.1.12"), "manifest_0.1.12_k2.json")
+        .roster("roster_v2_five_k2.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail } if detail.contains("quorum: quorum NOT met: 1 valid approver signature(s), 2 required")),
+        "{:?}",
+        report.outcome
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The host must publish every roster change as a step. A client whose
+/// (key, roster) stands nowhere on the published chain cannot be walked —
+/// it is told so, keeps what it holds, and accepts nothing from the
+/// latest manifest.
+#[tokio::test]
+async fn a_client_whose_roster_is_not_on_the_chain_is_refused_not_rebaselined() {
+    let dir = temp_dir("chain-off-chain");
+    seed_installed(&dir, "0.1.9");
+    // The client takes R1 and the replacement (above), so it holds (K2, v2)…
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.12_k2_v2.json")
+        .roster("roster_v2_five_k2.json")
+        .steps_index("steps_index_rotation_then_replacement.json")
+        .step(1, "manifest_0.1.11_rotation.json", "roster_v1_k2.json")
+        .step(2, "manifest_0.1.12_k2_v2.json", "roster_v2_five_k2.json")
+        .content_of("0.1.12", "manifest_0.1.12_k2_v2.json");
+    let (report, _, _) = run_observed(&dir, host, &k1()).await;
+    assert_eq!(applied(&report).0, "0.1.12");
+    let before = store::load_trust(&dir).unwrap();
+
+    // …and the host then publishes a rotation whose steps still speak of
+    // roster v1 — a chain that does not pass through this client's state.
+    let host = host_at_k3(&v("0.1.12"));
+    let (report, notices, requested) = run_observed(&dir, host, &k1()).await;
+    let detail = refused_detail(&report);
+    let v2 = verify::Roster::from_stored(before.roster.as_ref().unwrap())
+        .unwrap()
+        .core_digest;
+    assert!(
+        detail.contains(&format!(
+            "chain: no step starts from the held key {} (roster {v2}): the published chain (2 step(s)) does not pass through this client's state",
+            k2()
+        )),
+        "{detail}"
+    );
+    assert!(notices.is_empty());
+    assert_eq!(
+        chain_requests(&requested),
+        vec![urls().steps_index_url()],
+        "no bundle can help: none is fetched"
+    );
+    let after = store::load_trust(&dir).unwrap();
+    assert_eq!(
+        (after.release_key, after.roster),
+        (before.release_key, before.roster),
+        "trust unchanged"
+    );
+    assert_eq!(store::installed_version(&dir), v("0.1.12"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// With no index on the host at all, a manifest signed by a key the client
+/// does not hold is still a refusal of that manifest — in the words of the
+/// signature — with the reason recovery could not even start beside it.
+#[tokio::test]
+async fn without_a_published_chain_a_manifest_from_another_key_is_refused_with_the_chain_reason() {
+    let dir = temp_dir("chain-no-index");
+    seed_installed(&dir, "0.1.9");
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.1.14_k3.json")
+        .roster("roster_v1_k3.json");
+    let (report, notices, _) = run_observed(&dir, host, &k1()).await;
+    let detail = refused_detail(&report);
+    assert!(
+        detail.contains(&format!(
+            "release-signature: release signature was made by {}, not the held key {}; the published rotation chain could not be walked ({}: ",
+            k3(),
+            k1(),
+            urls().steps_index_url()
+        )),
+        "{detail}"
+    );
+    assert!(detail.contains("404"), "{detail}");
+    assert!(notices.is_empty());
+    assert!(
+        store::load_trust(&dir).unwrap().roster.is_none(),
+        "nothing adopted"
+    );
+    assert_eq!(
+        store::load_trust(&dir).unwrap().last_refusal.as_deref(),
+        Some(detail),
+        "on record like any refusal"
+    );
+    let log = log(&dir);
+    assert!(
+        log.contains("CHAIN: could not fetch the rotation chain index (")
+            && log.contains("REFUSED release-signature"),
+        "{log}"
     );
     let _ = fs::remove_dir_all(&dir);
 }

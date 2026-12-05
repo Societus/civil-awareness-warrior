@@ -92,27 +92,33 @@ The full contributor train, packaged for the first time:
    rotated-away key or an old approver set (`tools/update-pack/MANIFEST.md`
    §8.2, §9). Either pin empty keeps the update channel `not_configured`
    on every install of that build.
-5. **Gates green before tagging** (repo convention):
-   `cargo test` in `src-tauri/` (218/220 as of UPD-K; 2 ignored),
+5. **A rotation or a roster change is published as a step** —
+   `update-pack steps-emit` (MANIFEST.md §8.1 step 7, §8.2) verifies the
+   whole history as a chain, writes `steps/<n>/{manifest,roster}.json` +
+   `steps/index.json`, and refuses to replace a published step whose bytes
+   differ. Publish the whole `steps/` directory with the rotation: clients
+   that missed earlier rotations walk it to the newest key on their own.
+6. **Gates green before tagging** (repo convention):
+   `cargo test` in `src-tauri/` (234/236 as of UPD-K2; 2 ignored),
    `cargo build`, `cargo check --target x86_64-pc-windows-gnu`, and at
    the repo root `npm run build` + `npm run check`. Optional but
    recommended locally: `npx tauri build --bundles deb,appimage`.
-6. **Tag and push** (this is the operator's push — workers never push):
+7. **Tag and push** (this is the operator's push — workers never push):
    `git tag -a v0.1.0 -m "v0.1.0"` then `git push origin main v0.1.0`.
    The tag push IS the release trigger.
-7. **Watch the Actions tab** → `Release` workflow: linux / windows /
+8. **Watch the Actions tab** → `Release` workflow: linux / windows /
    macos-universal build legs, then the release job (runs only after all
    three legs pass). On a leg failure, fix or re-run just that leg.
-8. **Verify the Release page carries all five artifact kinds**:
+9. **Verify the Release page carries all five artifact kinds**:
    `.deb`, `.AppImage` (+ `.zsync`), NSIS `*_x64-setup.exe`,
    `lh-contributor-gui-portable.zip`, and the universal `.dmg`. A tag
    push publishes a full (non-prerelease) release; a
    `workflow_dispatch` dry-run publishes a prerelease — delete the
    throwaway afterward.
-9. **Smoke-test the volunteer path** on at least one machine per
+10. **Smoke-test the volunteer path** on at least one machine per
    platform: install → first run → tray present → Settings dialog opens
    → a dry run starts → launch-at-login (if ticked) survives a logout/
    login cycle.
-10. When signing credentials exist, add the signing hooks (README ▸
+11. When signing credentials exist, add the signing hooks (README ▸
    Releasing) and retire the Gatekeeper/SmartScreen paragraph from
    *Installing*.

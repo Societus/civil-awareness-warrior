@@ -1,0 +1,37 @@
+{
+  "categories": [
+    "data",
+    "rules"
+  ],
+  "files": [
+    {
+      "category": "data",
+      "path": "data/notes.txt",
+      "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+      "size": 6
+    },
+    {
+      "category": "rules",
+      "path": "rules/us-az/rules.json",
+      "sha256": "9d80fd5b8b1e66e0eb1a8f15644749bbdcb6304691b9d3de20aa4010cdac2bc1",
+      "size": 7
+    }
+  ],
+  "issued_at": 1764900000000,
+  "schema": "caw-update-manifest/v1",
+  "security": false,
+  "signatures": {
+    "approvers": [
+      {
+        "key": "15e3229949c1b752f653f810db2e47269dac302a331fdf0af8fa3634290155d1",
+        "key_id": "alice",
+        "signature": "b13c9cba98f11facb2a3c1db7142cee0508e54ae15d9c9678ec86eadb7fc56a705aebfa556acaa3b65c508362f2d943fccf94e69a5b7608f9da9496656761d01"
+      }
+    ],
+    "release": {
+      "key": "feb242b9f9d1659830be21da847a381bcf6a955f97986c38c408e6a1f0605578",
+      "signature": "597252eae2559173faaddacefc3666a4a4cbc38da88791d47a526a93b06b46e66ac51ec903cd395ac449dc4e9a2f09a924122cacdb42c727a046f04ff40c880c"
+    }
+  },
+  "version": "0.1.14"
+}

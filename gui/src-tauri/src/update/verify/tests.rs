@@ -67,9 +67,42 @@ fn doc(name: &str) -> Value {
             fixture!("manifest_0.1.13_categories_mismatch.json")
         }
         "manifest_0.1.13_traversal.json" => fixture!("manifest_0.1.13_traversal.json"),
+        // Rotation chain (§8.2 step bundles): R2, the content update after
+        // it under K3, a roster replacement riding a K2 manifest, R1 with content.
+        "manifest_0.1.13_rotation_k3.json" => fixture!("manifest_0.1.13_rotation_k3.json"),
+        "manifest_0.1.14_k3.json" => fixture!("manifest_0.1.14_k3.json"),
+        "manifest_0.1.12_k2_v2.json" => fixture!("manifest_0.1.12_k2_v2.json"),
+        "manifest_0.1.11_rotation_content.json" => {
+            fixture!("manifest_0.1.11_rotation_content.json")
+        }
+        "roster_v1_k3.json" => fixture!("roster_v1_k3.json"),
+        "roster_v2_five_k2.json" => fixture!("roster_v2_five_k2.json"),
         other => panic!("no fixture {other}"),
     })
     .expect("fixture parses as JSON")
+}
+
+/// Raw bytes of a fixture — for documents the verifier must parse itself.
+fn raw(name: &str) -> &'static [u8] {
+    match name {
+        "manifest_0.1.11_rotation.json" => fixture!("manifest_0.1.11_rotation.json"),
+        "manifest_0.1.13_rotation_k3.json" => fixture!("manifest_0.1.13_rotation_k3.json"),
+        "manifest_0.1.11_rotation_content.json" => {
+            fixture!("manifest_0.1.11_rotation_content.json")
+        }
+        "manifest_0.1.12_k2.json" => fixture!("manifest_0.1.12_k2.json"),
+        "manifest_0.1.12_k2_v2.json" => fixture!("manifest_0.1.12_k2_v2.json"),
+        "manifest_0.1.13_two_sigs.json" => fixture!("manifest_0.1.13_two_sigs.json"),
+        "manifest_0.1.10.json" => fixture!("manifest_0.1.10.json"),
+        "roster_v1_k1.json" => fixture!("roster_v1_k1.json"),
+        "roster_v1_k2.json" => fixture!("roster_v1_k2.json"),
+        "roster_v1_k3.json" => fixture!("roster_v1_k3.json"),
+        "roster_v2_five.json" => fixture!("roster_v2_five.json"),
+        "roster_v2_five_k2.json" => fixture!("roster_v2_five_k2.json"),
+        "roster_v2_five_nocosig.json" => fixture!("roster_v2_five_nocosig.json"),
+        other => panic!("no fixture {other}"),
+    }
+    .as_bytes()
 }
 
 fn held(name: &str) -> Roster {
@@ -1071,4 +1104,484 @@ fn refusal_display_names_the_step() {
     let r = Refusal::new(Step::Quorum, "quorum NOT met");
     assert_eq!(r.to_string(), "quorum: quorum NOT met");
     assert_eq!(Step::ReleaseSignature.as_str(), "release-signature");
+    assert_eq!(Step::Chain.as_str(), "chain");
+}
+
+// ---------------------------------------------------------------------------
+// §8.2 — step bundles: the rotation chain's index, and one hop of the walk
+// (UPD-RT U3). Indexes are emitted by the issuer's own chain verifier
+// (`fixtures/gen_fixtures.py`), never written by hand.
+// ---------------------------------------------------------------------------
+
+const R1: &str = "manifest_0.1.11_rotation.json";
+const R2: &str = "manifest_0.1.13_rotation_k3.json";
+
+fn k3() -> String {
+    key("release3")
+}
+
+/// One hop: step bundle `manifest` + `roster` (raw bytes, as fetched) under
+/// `current_key` with `held`, no step older than `floor`; the build pins
+/// roster v1.
+fn hop(
+    manifest: &str,
+    roster: &str,
+    current_key: &str,
+    held: Option<&Roster>,
+    floor: Version,
+) -> Result<Decision, Refusal> {
+    verify_chain_hop(
+        raw(manifest),
+        raw(roster),
+        current_key,
+        held,
+        Some(&anchor()),
+        floor,
+        KNOWN,
+    )
+}
+
+#[test]
+fn steps_index_names_each_transition_and_locates_a_client() {
+    let (k1, k2) = (key("release"), key("release2"));
+    // The anchor roster's core digest: re-signed at each rotation, never
+    // replaced, so it is the roster state of every hop in this chain.
+    let d = anchor().core_digest;
+
+    let index = parse_steps_index(fixture!("steps_index_two_rotations.json").as_bytes())
+        .expect("the issuer's two-rotation index");
+    assert_eq!(
+        index.steps,
+        vec![
+            StepEntry {
+                n: 1,
+                from_release_key: k1.clone(),
+                from_roster_digest: d.clone(),
+                to_release_key: k2.clone(),
+                to_roster_digest: d.clone(),
+            },
+            StepEntry {
+                n: 2,
+                from_release_key: k2.clone(),
+                from_roster_digest: d.clone(),
+                to_release_key: k3(),
+                to_roster_digest: d.clone(),
+            },
+        ]
+    );
+    // A client's position is (key, roster digest). A fresh install holds
+    // nothing and stands on the anchor: that is step 1's from-state.
+    assert_eq!(index.position(&k1, &d), Some(0));
+    assert_eq!(index.position(&k2, &d), Some(1), "a client that took R1");
+    assert_eq!(
+        index.position(&k3(), &d),
+        None,
+        "the newest key has no next step"
+    );
+    assert!(index.is_final_state(&k3(), &d));
+    assert!(!index.is_final_state(&k2, &d));
+    // A roster that is not on the chain is no position at all — the host
+    // must publish every roster change as a step (§8.2).
+    assert_eq!(
+        index.position(&k2, &held("roster_v2_five_k2.json").core_digest),
+        None
+    );
+    assert_eq!(index.position(&k1, &"ab".repeat(32)), None);
+
+    // A roster replacement is a step too: the key stays, the digest moves.
+    let index =
+        parse_steps_index(fixture!("steps_index_rotation_then_replacement.json").as_bytes())
+            .expect("the issuer's rotation-then-replacement index");
+    let v2 = held("roster_v2_five_k2.json").core_digest;
+    assert_eq!(index.steps.len(), 2);
+    assert_eq!(index.steps[1].from_release_key, k2);
+    assert_eq!(index.steps[1].to_release_key, k2, "the key does not change");
+    assert_eq!(index.steps[1].from_roster_digest, d);
+    assert_eq!(index.steps[1].to_roster_digest, v2);
+    assert!(index.is_final_state(&k2, &v2));
+
+    // Nothing published yet is a valid index: no steps, no positions.
+    let empty = parse_steps_index(br#"{"schema":"caw-update-steps/v1","steps":[]}"#).unwrap();
+    assert!(empty.steps.is_empty());
+    assert_eq!(empty.position(&k1, &d), None);
+    assert!(!empty.is_final_state(&k1, &d));
+}
+
+#[test]
+fn steps_index_refuses_garbage_out_of_order_and_loops() {
+    let (k1, k2) = (key("release"), key("release2"));
+    let d = anchor().core_digest;
+    let good: Value = serde_json::from_str(fixture!("steps_index_two_rotations.json")).unwrap();
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut v = good.clone();
+        f(&mut v);
+        serde_json::to_vec(&v).unwrap()
+    };
+    let swapped = edit(&|v| v["steps"].as_array_mut().unwrap().swap(0, 1));
+    let renumbered = edit(&|v| {
+        v["steps"][0]["n"] = json!(2);
+        v["steps"][1]["n"] = json!(3);
+    });
+    let float_n = edit(&|v| v["steps"][0]["n"] = json!(1.0));
+    // Round a loop and back: step 4 leaves the very state step 1 left, so a
+    // client that already went round would be found at the first match and
+    // walked again — re-adopting keys it had rotated past.
+    let looped = edit(&|v| {
+        let steps = v["steps"].as_array_mut().unwrap();
+        steps.push(
+            json!({"n": 3, "from_release_key": k3(), "from_roster_digest": d,
+                          "to_release_key": k1, "to_roster_digest": d}),
+        );
+        steps.push(
+            json!({"n": 4, "from_release_key": k1, "from_roster_digest": d,
+                          "to_release_key": k3(), "to_roster_digest": d}),
+        );
+    });
+    let noop = edit(&|v| {
+        let s = v["steps"].as_array_mut().unwrap();
+        let to = s[0]["to_release_key"].clone();
+        s[0]["from_release_key"] = to;
+    });
+    let upper = edit(&|v| {
+        v["steps"][0]["to_release_key"] = json!(k2.to_uppercase());
+    });
+    let not_a_list = edit(&|v| v["steps"] = json!({}));
+    let unknown = edit(&|v| v["note"] = json!("x"));
+    let missing = edit(&|v| {
+        v["steps"].as_array_mut().unwrap()[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("to_roster_digest");
+    });
+    let cases: Vec<(&str, Step, &str, Vec<u8>)> = vec![
+        (
+            "not JSON",
+            Step::Parse,
+            "invalid JSON",
+            b"<html>404 Not Found</html>".to_vec(),
+        ),
+        (
+            "a signed manifest served at the index URL",
+            Step::Parse,
+            "schema must be caw-update-steps/v1, found caw-update-manifest/v1",
+            raw(R1).to_vec(),
+        ),
+        (
+            "steps out of order",
+            Step::Structure,
+            "steps index.steps[1] starts from a state the previous step does not end at (chain broken between steps 1 and 2)",
+            swapped,
+        ),
+        (
+            "step numbers not starting at 1",
+            Step::Structure,
+            "steps index.steps[0].n must be the step number 1",
+            renumbered,
+        ),
+        (
+            "float step number",
+            Step::Structure,
+            "steps index.steps[0].n must be the step number 1",
+            float_n,
+        ),
+        (
+            "a chain that revisits a state",
+            Step::Structure,
+            "steps index.steps[3] starts from a state an earlier step already left",
+            looped,
+        ),
+        (
+            "an entry that changes nothing",
+            Step::Structure,
+            "changes neither the release key nor the roster",
+            noop,
+        ),
+        (
+            "uppercase hex key",
+            Step::Structure,
+            "to_release_key must be 64 lowercase hex",
+            upper,
+        ),
+        ("steps not a list", Step::Structure, "steps must be a list", not_a_list),
+        ("unknown member", Step::Structure, "unknown key(s)", unknown),
+        ("an entry missing a member", Step::Structure, "missing key(s)", missing),
+    ];
+    for (label, step, needle, bytes) in cases {
+        let refusal = parse_steps_index(&bytes).expect_err(label);
+        assert_eq!(refusal.step, step, "{label}: {refusal}");
+        assert!(
+            refusal.reason.contains(needle),
+            "{label}: reason should mention {needle:?}: {refusal}"
+        );
+    }
+    // Refused as a document, like every other malformed publication — and
+    // nothing about the refusal depends on what the client holds.
+    assert_eq!(
+        parse_steps_index(&k1.clone().into_bytes())
+            .unwrap_err()
+            .step,
+        Step::Parse
+    );
+}
+
+/// The walk verifies each hop under the key and roster the client holds at
+/// that step. Step 1 starts from the anchor (nothing held); its roster is
+/// the anchor re-signed under the NEW key — the mid-rotation roster of
+/// MANIFEST.md §8.1 step 5 — accepted in exactly the step that adopts it.
+#[test]
+fn chain_hops_verify_under_the_key_and_roster_held_at_that_step() {
+    let (k1, k2) = (key("release"), key("release2"));
+    let floor = Version::new(0, 1, 10);
+
+    // Step 1 from the anchor.
+    let first = hop(R1, "roster_v1_k2.json", &k1, None, floor).expect("R1 under K1");
+    assert_eq!(first.action, Action::Apply);
+    assert_eq!(first.manifest.version, Version::new(0, 1, 11));
+    assert_eq!(first.manifest.new_release_key.as_deref(), Some(k2.as_str()));
+    assert_eq!(
+        first.manifest.roster.signed_by, k2,
+        "re-signed under the new key"
+    );
+    assert_eq!(first.manifest.roster.seq, 1);
+    assert_eq!(
+        first.manifest.roster.core_digest,
+        anchor().core_digest,
+        "same core: only the release signature changed"
+    );
+
+    // Step 2 under K2, with the roster step 1 established, floor raised.
+    let taken = first.manifest.roster.clone();
+    let second = hop(
+        R2,
+        "roster_v1_k3.json",
+        &k2,
+        Some(&taken),
+        first.manifest.version,
+    )
+    .expect("R2 under K2");
+    assert_eq!(
+        second.manifest.new_release_key.as_deref(),
+        Some(k3().as_str())
+    );
+    assert_eq!(second.manifest.roster.signed_by, k3());
+    assert_eq!(second.manifest.version, Version::new(0, 1, 13));
+
+    // The same step for a client that holds the roster already (it took R1
+    // on the ordinary path, or the walk was interrupted after step 1).
+    let current = held("roster_v1_k2.json");
+    assert!(hop(R2, "roster_v1_k3.json", &k2, Some(&current), floor).is_ok());
+
+    // Out of order is refused by the signature, never by the index: R2
+    // offered to a client still at K1.
+    let r = hop(R2, "roster_v1_k3.json", &k1, None, floor);
+    refused(r, Step::ReleaseSignature, "not the held key");
+    let r = hop(
+        R2,
+        "roster_v1_k3.json",
+        &k1,
+        Some(&held("roster_v1_k1.json")),
+        floor,
+    );
+    refused(r, Step::ReleaseSignature, "not the held key");
+    // R1 re-offered under K2 is refused before its signature is even looked
+    // at: its rotation target is the key the client already holds.
+    let r = hop(
+        R1,
+        "roster_v1_k2.json",
+        &k2,
+        Some(&current),
+        Version::new(0, 1, 11),
+    );
+    refused(r, Step::Rotation, "no-op rotation");
+
+    // Quorum counts as a hop too: R2 with its approver signature stripped
+    // (release signature intact) is refused — a stolen key cannot rotate
+    // through the chain any more than it can on the ordinary path.
+    let mut stripped: Value = serde_json::from_slice(raw(R2)).unwrap();
+    stripped["signatures"]["approvers"] = json!([]);
+    let r = verify_chain_hop(
+        &serde_json::to_vec(&stripped).unwrap(),
+        raw("roster_v1_k3.json"),
+        &k2,
+        Some(&current),
+        Some(&anchor()),
+        Version::new(0, 1, 11),
+        KNOWN,
+    );
+    refused(
+        r,
+        Step::Quorum,
+        "quorum NOT met: 0 valid approver signature(s), 1 required",
+    );
+}
+
+/// A rotation hop must leave the client with a roster its NEW key verifies.
+/// The ordinary path accepts the retiring key's roster alongside a rotation
+/// (it is the key the client holds); a step bundle may not carry one: the
+/// client leaves the hop holding that roster and the new key, and every
+/// later document would be refused — stranded, by the issuer's own bundle.
+#[test]
+fn a_rotation_hop_must_leave_a_roster_its_new_key_verifies() {
+    let (k1, k2) = (key("release"), key("release2"));
+    let floor = Version::new(0, 1, 10);
+
+    // Positive control: the ordinary path takes the K1-signed roster with R1.
+    assert!(verify(
+        R1,
+        "roster_v1_k1.json",
+        &k1,
+        Some(&held("roster_v1_k1.json")),
+        floor
+    )
+    .is_ok());
+
+    // As a hop: refused, nothing adopted.
+    let r = hop(R1, "roster_v1_k1.json", &k1, None, floor);
+    refused(r, Step::Chain, "but its roster is signed by");
+    let r = hop(
+        R1,
+        "roster_v1_k1.json",
+        &k1,
+        Some(&held("roster_v1_k1.json")),
+        floor,
+    );
+    refused(
+        r,
+        Step::Chain,
+        &format!("rotation 0.1.11 names key {k2}, but its roster is signed by {k1}"),
+    );
+    let r = hop(
+        R2,
+        "roster_v1_k2.json",
+        &k2,
+        Some(&held("roster_v1_k2.json")),
+        Version::new(0, 1, 11),
+    );
+    refused(r, Step::Chain, "but its roster is signed by");
+
+    // Signed by neither the held key nor the new one: the roster step.
+    let r = hop(R1, "roster_v1_k3.json", &k1, None, floor);
+    refused(r, Step::Roster, "not the held release key");
+}
+
+/// A hop must be a trust transition and must not go backwards.
+#[test]
+fn a_hop_must_advance_trust_and_never_go_backwards() {
+    let k1 = key("release");
+    let current = held("roster_v1_k1.json");
+
+    // A plain content update with the roster already held: not a step,
+    // however valid — the index would be lying about it.
+    let r = hop(
+        "manifest_0.1.10.json",
+        "roster_v1_k1.json",
+        &k1,
+        Some(&current),
+        INSTALLED,
+    );
+    refused(
+        r,
+        Step::Chain,
+        "changes neither the release key nor the roster",
+    );
+
+    // Older than an earlier step: a downgrade along the chain.
+    let r = hop(
+        R1,
+        "roster_v1_k2.json",
+        &k1,
+        Some(&current),
+        Version::new(0, 1, 12),
+    );
+    refused(r, Step::Version, "downgrade refused");
+
+    // The first step cannot replace the roster: a client holding nothing
+    // may baseline only on the anchor, whatever co-signatures it carries.
+    let r = hop(
+        "manifest_0.1.13_two_sigs.json",
+        "roster_v2_five.json",
+        &k1,
+        None,
+        INSTALLED,
+    );
+    refused(
+        r,
+        Step::Roster,
+        "first roster has seq 2, but this build pins seq 1",
+    );
+}
+
+/// A roster replacement is a hop too: it rides a manifest signed to the
+/// NEW roster's quorum, needs co-signatures from the current one, keeps the
+/// key, and from then on the quorum is the new roster's.
+#[test]
+fn a_roster_replacement_is_a_hop_that_keeps_the_key_and_raises_the_quorum() {
+    let k2 = key("release2");
+    let current = held("roster_v1_k2.json");
+    let floor = Version::new(0, 1, 11);
+
+    let step = hop(
+        "manifest_0.1.12_k2_v2.json",
+        "roster_v2_five_k2.json",
+        &k2,
+        Some(&current),
+        floor,
+    )
+    .expect("replacement hop under K2");
+    assert!(
+        step.manifest.new_release_key.is_none(),
+        "the key does not change"
+    );
+    assert_eq!(step.manifest.roster.seq, 2);
+    assert_eq!(step.manifest.roster.required_signatures(), 2);
+    assert_eq!(
+        step.action,
+        Action::Apply,
+        "its content is the latest → applied"
+    );
+
+    // Signed to the OLD quorum: the signatures count against the roster the
+    // step establishes, so one is no longer enough.
+    let r = hop(
+        "manifest_0.1.12_k2.json",
+        "roster_v2_five_k2.json",
+        &k2,
+        Some(&current),
+        floor,
+    );
+    refused(
+        r,
+        Step::Quorum,
+        "quorum NOT met: 1 valid approver signature(s), 2 required",
+    );
+
+    // The same manifest with the roster unchanged is not a step at all.
+    let r = hop(
+        "manifest_0.1.12_k2.json",
+        "roster_v1_k2.json",
+        &k2,
+        Some(&current),
+        floor,
+    );
+    refused(
+        r,
+        Step::Chain,
+        "changes neither the release key nor the roster",
+    );
+
+    // A replacement the current approvers did not co-sign: refused at the
+    // roster step, as everywhere else — the release key alone cannot
+    // choose the approvers through the chain either.
+    let r = hop(
+        "manifest_0.1.13_two_sigs.json",
+        "roster_v2_five_nocosig.json",
+        &key("release"),
+        Some(&held("roster_v1_k1.json")),
+        floor,
+    );
+    refused(
+        r,
+        Step::Roster,
+        "lacks approver co-signatures from the current roster",
+    );
 }

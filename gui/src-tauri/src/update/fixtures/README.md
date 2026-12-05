@@ -9,6 +9,7 @@ cross-checks the Rust verifier against the Python side of the scheme on every ru
 |----------------------|----------------------------------------------------------------------------|
 | `manifest_*.json`    | update manifests — valid updates, plus every refusal case the tests pin   |
 | `roster_*.json`      | approver rosters — the baseline (the pinned anchor), the mid-rotation re-sign, replacements, the release-key-only attacker roster (`_swapped`), a seq-poison |
+| `steps_index_*.json` | rotation-chain indexes (UPD-RT U3, MANIFEST.md §8.2) — **unsigned** navigation data, each emitted by the issuer's own chain verifier (`verify_step_chain`) from the signed documents beside it; never written by hand |
 | `keys.json`          | the TEST **public** keys (never private material)                          |
 | `content.json`       | the exact bytes each manifest's files hash to (served by the in-memory host) |
 | `gen_fixtures.py`    | regenerates everything above (run on purpose — every key and signature changes) |

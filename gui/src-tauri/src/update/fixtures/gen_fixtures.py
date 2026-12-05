@@ -48,7 +48,9 @@ assert up.is_test_dir(KEYS), "TEST keys must live under a test/tmp path"
 
 # --- keys -------------------------------------------------------------------
 KEYS.mkdir(parents=True, exist_ok=True)
-NAMES = ["release", "release2", "alice", "bob", "carol", "dave", "erin", "mallory"]
+# release / release2 / release3: three release keys, so a client can sit two
+# rotations behind the host (K1 held, K3 latest) — the U3 chain-walk case.
+NAMES = ["release", "release2", "release3", "alice", "bob", "carol", "dave", "erin", "mallory"]
 for n in NAMES:
     if not (KEYS / f"{n}.pem").exists():
         up.generate_test_key(KEYS / f"{n}.pem")  # refuses to overwrite on its own
@@ -64,6 +66,7 @@ def pub(n):
 
 
 K1, K2 = pub("release"), pub("release2")
+K3 = pub("release3")
 
 # --- content fixtures (bytes hashed into the manifests) --------------------
 CONTENT = {
@@ -131,6 +134,11 @@ written = []
 written.append(write("roster_v1_k1.json", roster(["alice", "bob"], 1, "release")))
 # v1 re-signed under K2 after the rotation (§8.1 step 5): same seq, same approvers.
 written.append(write("roster_v1_k2.json", roster(["alice", "bob"], 1, "release2")))
+# v1 re-signed under K3: the second rotation's step bundle carries it (U3).
+written.append(write("roster_v1_k3.json", roster(["alice", "bob"], 1, "release3")))
+# v2 (five approvers, quorum 2) under K2, co-signed by alice (a current v1
+# member at v1's quorum): a roster REPLACEMENT delivered as a chain step.
+written.append(write("roster_v2_five_k2.json", roster(["alice", "bob", "carol", "dave", "erin"], 2, "release2", ["alice"])))
 # v2: five approvers (quorum 2), co-signed by alice — a CURRENT v1 member at
 # v1's quorum (1). This is what a legitimate replacement looks like.
 written.append(write("roster_v2_five.json", roster(["alice", "bob", "carol", "dave", "erin"], 2, "release", ["alice"])))
@@ -161,6 +169,20 @@ written.append(write("manifest_0.1.11_rotation.json",
                      manifest(core([], version="0.1.11", rotate_to=K2), "release", ["alice"])))
 # the next content update, signed by the ADOPTED key K2.
 written.append(write("manifest_0.1.12_k2.json", manifest(core(BOTH, version="0.1.12"), "release2", ["alice"])))
+# --- rotation chain (U3 step bundles) ----------------------------------------
+# R2 (K2 -> K3), the second rotation: what steps/2/manifest.json holds.
+written.append(write("manifest_0.1.13_rotation_k3.json",
+                     manifest(core([], version="0.1.13", rotate_to=K3), "release2", ["alice"])))
+# R1 carrying a content update as well (§8.1 step 2: a rotation can ride
+# with one): a hop whose files the chain walk itself never loads.
+written.append(write("manifest_0.1.11_rotation_content.json",
+                     manifest(core(BOTH, version="0.1.11", rotate_to=K2), "release", ["alice"])))
+# the content update after it, signed by K3 — the "latest" a K1 client must
+# still be able to reach by walking R1 then R2.
+written.append(write("manifest_0.1.14_k3.json", manifest(core(BOTH, version="0.1.14"), "release3", ["alice"])))
+# a roster replacement riding a content update under K2, signed to v2's
+# quorum (alice + bob): steps/<n>/manifest.json for a replacement step.
+written.append(write("manifest_0.1.12_k2_v2.json", manifest(core(BOTH, version="0.1.12"), "release2", ["alice", "bob"])))
 # quorum: one valid approver signature (passes v1's quorum of 1, fails v2's 2)
 written.append(write("manifest_0.1.13_one_sig.json", manifest(core(BOTH, version="0.1.13"), "release", ["alice"])))
 written.append(write("manifest_0.1.13_two_sigs.json", manifest(core(BOTH, version="0.1.13"), "release", ["alice", "bob"])))
@@ -244,6 +266,35 @@ written.append(write("manifest_0.1.13_traversal.json", m))
     up.render_document({rel: {"sha256": hashlib.sha256(b).hexdigest(), "size": len(b),
                               "content_utf8": b.decode("utf-8")}
                         for rel, b in CONTENT.items()}), encoding="utf-8")
+
+# --- steps/index.json fixtures (U3 step bundles) ----------------------------
+# Every index is emitted by the issuer's own chain verifier from the signed
+# documents beside it, so the wrapper's parser and walk are cross-checked
+# against the tool that publishes the index. Step 1 is always R1 with the
+# roster re-signed under K2 (§8.1 step 5: mid-rotation, same core).
+def load(name):
+    return json.loads((OUT / name).read_text(encoding="utf-8"))
+
+
+def emit_index(name, chain):
+    ok, report, index = up.verify_step_chain(K1, load("roster_v1_k1.json"), chain)
+    assert ok, f"{name} must verify at the issuer:\n" + "\n".join(f"[{s}] {t}" for s, t in report)
+    (OUT / name).write_text(up.render_document(index), encoding="utf-8")
+    written.append(name)
+
+
+R1 = (load("manifest_0.1.11_rotation.json"), load("roster_v1_k2.json"))
+R2 = (load("manifest_0.1.13_rotation_k3.json"), load("roster_v1_k3.json"))
+emit_index("steps_index_one_rotation.json", [R1])
+emit_index("steps_index_two_rotations.json", [R1, R2])
+# R1, then a roster REPLACEMENT riding a content manifest under K2 (the key
+# does not change): what every roster change must be published as.
+emit_index("steps_index_rotation_then_replacement.json",
+           [R1, (load("manifest_0.1.12_k2_v2.json"), load("roster_v2_five_k2.json"))])
+# R1 carrying content, then R2: a security hop whose files the walk itself
+# never loads.
+emit_index("steps_index_rotation_content_two.json",
+           [(load("manifest_0.1.11_rotation_content.json"), load("roster_v1_k2.json")), R2])
 
 print(f"wrote {len(written)} documents + keys.json + content.json to {OUT}")
 for w in written:
