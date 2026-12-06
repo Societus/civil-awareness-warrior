@@ -258,6 +258,10 @@ jobs:
 
       - name: Build bundles
         working-directory: gui
+        # bash on every leg: the aarch64-only PKG_CONFIG_LIBDIR export below is
+        # POSIX shell, and the windows leg's default (pwsh) cannot run it
+        # (first real run 2026-12-06: ParserError on the if statement).
+        shell: bash
         env:
           # Cross knobs only bite on the linux-aarch64 leg: point the linker
           # at the GNU cross toolchain and pkg-config at the foreign-arch .pc
