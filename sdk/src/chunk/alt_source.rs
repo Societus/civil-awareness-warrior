@@ -63,24 +63,58 @@ pub(crate) async fn execute(
     let mut source_urls = Vec::new();
     let mut hashes = Vec::new();
     let mut reachable = 0usize;
+    // Fetcher mix for the probe_summary rollup (verification can see at a
+    // glance whether this chunk's findings came through browser-TLS or the
+    // plain client).
+    let mut impersonated_count = 0usize;
+    let mut plain_count = 0usize;
+    // 200-answered bodies that are bot-CHALLENGE pages (per-request nonce
+    // HTML): kept out of page_sha256, counted here for the rollup.
+    let mut challenge_count = 0usize;
 
     for (i, url) in payload.candidate_urls.iter().enumerate() {
         match fetch_page(ctx, reqwest::Method::GET, url, &[], None, None).await {
             Ok(page) => {
                 reachable += 1;
+                let challenge = page.served_challenge;
                 let hash = hex::encode(Sha256::digest(&page.bytes));
-                hashes.push(hash.clone());
+                if challenge {
+                    challenge_count += 1;
+                } else {
+                    // Only reproducible bodies enter the manifest's
+                    // page_sha256 evidence set; a challenge page's
+                    // per-request nonce hash would make two honest probes
+                    // of the same URL disagree forever.
+                    hashes.push(hash.clone());
+                }
                 source_urls.push(page.final_url.clone());
-                probes.push(serde_json::json!({
+                let mut probe = serde_json::json!({
                     "candidate": i,
                     "url": url,
                     "final_url": page.final_url,
                     "reachable": true,
-                    "status": 200,
+                    "status": page.status,
                     "content_type": page.content_type,
                     "bytes": page.bytes.len(),
                     "sha256_raw": hash,
-                }));
+                    // Which fetch lane answered (additive key): the browser-
+                    // TLS lane, or the plain client after an impersonation
+                    // transport error / opt-out.
+                    "fetcher": page.fetcher.label(),
+                });
+                if let Some(emulation) = page.fetcher.emulation() {
+                    probe["emulation"] = serde_json::json!(emulation);
+                    impersonated_count += 1;
+                } else {
+                    plain_count += 1;
+                }
+                if challenge {
+                    // 200 with a bot-challenge page (per-request nonce):
+                    // explicitly recorded so verification reads the probe
+                    // as "reachable but challenged", not as source content.
+                    probe["served_challenge"] = serde_json::json!(true);
+                }
+                probes.push(probe);
             }
             Err(failure) => {
                 // A candidate that ANSWERS with any status (4xx/5xx/bot wall)
@@ -94,13 +128,31 @@ pub(crate) async fn execute(
                 if !transport_level {
                     reachable += 1;
                 }
-                probes.push(serde_json::json!({
+                // Fetcher honesty: status-derived failures carry the lane
+                // that got the answer (set by fetch_page); transport-level
+                // failures are the plain fallback client's error — the
+                // impersonated attempt already failed and was retried.
+                let mut probe = serde_json::json!({
                     "candidate": i,
                     "url": url,
                     "reachable": !transport_level,
                     "failure_type": failure.failure_type.to_string(),
                     "note": failure.details,
-                }));
+                    "fetcher": failure.fetcher.unwrap_or("plain"),
+                });
+                if let Some(status) = failure.http_status {
+                    probe["status"] = serde_json::json!(status);
+                }
+                match failure.fetcher {
+                    Some("impersonated") => impersonated_count += 1,
+                    Some(_) => plain_count += 1,
+                    // Transport-level: the plain fallback client's error is
+                    // what this entry reports (the impersonated attempt
+                    // already failed and was retried).
+                    None if transport_level => plain_count += 1,
+                    None => {}
+                }
+                probes.push(probe);
             }
         }
     }
@@ -147,6 +199,16 @@ pub(crate) async fn execute(
         serde_json::json!({
             "candidates": payload.candidate_urls.len(),
             "reachable": reachable,
+            // 200-answered bodies that were bot-challenge pages (kept out
+            // of page_sha256; see the per-probe `served_challenge` keys).
+            "challenge_pages": challenge_count,
+            // Fetch-lane rollup: how many probes were answered through the
+            // browser-TLS impersonation lane vs the plain client (per-entry
+            // `fetcher` keys below carry the same facts).
+            "fetchers": {
+                "impersonated": impersonated_count,
+                "plain": plain_count,
+            },
             "probe_results": probes,
         }),
     );

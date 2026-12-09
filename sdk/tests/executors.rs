@@ -42,11 +42,13 @@ fn exec_ctx_with_prefix(
 ) -> ExecContext {
     let (lost_tx, lost_rx) = watch::channel(false);
     std::mem::forget(lost_tx); // never lost in these tests
+    let plain = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
     ExecContext {
-        http: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap(),
+        http: plain.clone(),
+        source_fetch: lh_contributor_client::chunk::fetch::SourceFetch::plain_only(plain),
         limiter: Arc::new(RateLimiter::new(10_000, 1_000_000_000)),
         stager: Arc::new(LocalStager::new(staging_root)),
         lease: LeaseContext {
@@ -293,6 +295,63 @@ async fn alt_source_probes_candidates_and_records_findings() {
         Some("probe_report.zst")
     );
     assert_eq!(outcome.evidence_blobs, vec!["probe_report.zst"]);
+    let _ = std::fs::remove_dir_all(staging_root);
+}
+
+/// A 200-answered bot-CHALLENGE page is a finding, not evidence: its
+/// per-request nonce hash must stay OUT of page_sha256 (two probes of the
+/// same URL would honestly disagree forever) while the probe entry records
+/// it explicitly (`served_challenge: true`). The clean candidate still
+/// contributes normally.
+#[tokio::test]
+async fn alt_source_challenge_page_hash_stays_out_of_evidence() {
+    let source = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/walled"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            br#"<html><head><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/h/b/orchestrate"></script></head><body></body></html>"#,
+            "text/html",
+        ))
+        .mount(&source)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gis/parcels"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/json")
+                .set_body_string(r#"{"features": []}"#),
+        )
+        .mount(&source)
+        .await;
+
+    let staging_root =
+        std::env::temp_dir().join(format!("lh-exec-alt-chal-{}", std::process::id()));
+    let uri = source.uri();
+    let contract = contract_value(
+        "alt_source",
+        json!({
+            "candidate_urls": [
+                format!("{uri}/walled"),
+                format!("{uri}/gis/parcels"),
+            ],
+            "probe_plan": {"enum_services": false, "count_groupby": false, "null_count": false, "pagination_test": false, "return_centroid_test": false},
+        }),
+    );
+
+    let ctx = exec_ctx(&source, &staging_root);
+    let outcome = execute(&ctx, &parse_contract(contract))
+        .await
+        .expect("challenge pages are findings, not chunk failures");
+    let summary = &outcome.manifest.extra["probe_summary"];
+    assert_eq!(summary["reachable"], json!(2));
+    assert_eq!(summary["challenge_pages"], json!(1));
+    assert_eq!(summary["probe_results"][0]["served_challenge"], json!(true));
+    assert_eq!(summary["probe_results"][0]["status"], json!(200));
+    assert_eq!(summary["probe_results"][1]["served_challenge"], json!(null));
+    // The bite: WITHOUT the exclusion both 200 bodies would land in
+    // page_sha256 and the nonce page would poison the evidence set.
+    assert_eq!(outcome.manifest.page_count, 1);
+    assert_eq!(outcome.manifest.page_sha256.len(), 1);
     let _ = std::fs::remove_dir_all(staging_root);
 }
 

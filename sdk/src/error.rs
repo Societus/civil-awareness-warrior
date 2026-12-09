@@ -136,6 +136,17 @@ impl From<reqwest::Error> for LlmError {
 pub struct ChunkFailure {
     pub failure_type: FailureType,
     pub details: String,
+    /// The HTTP status that produced this failure when it came from an
+    /// ANSWERED request (4xx/5xx through either fetch lane), `None` for
+    /// transport-level trouble and client-side refusals. alt_source
+    /// surfaces it verbatim in probe_summary — a 403 bot wall is a finding
+    /// with a status, not a mystery.
+    pub http_status: Option<u16>,
+    /// Which fetch lane answered, when the failure is an answered status
+    /// (`fetch_page` sets it; `None` for transport-level failures, where
+    /// the plain fallback client is always the last attempt). In-process
+    /// probe metadata only — /v1/fail reports failure_type + details.
+    pub fetcher: Option<&'static str>,
 }
 
 impl ChunkFailure {
@@ -143,6 +154,8 @@ impl ChunkFailure {
         Self {
             failure_type,
             details: details.into(),
+            http_status: None,
+            fetcher: None,
         }
     }
 }

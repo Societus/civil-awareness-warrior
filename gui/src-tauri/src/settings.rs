@@ -369,6 +369,12 @@ pub struct GuiSettings {
     /// shipped keep autostart off.
     #[serde(default)]
     pub autostart: bool,
+    /// Browser-TLS impersonation for source fetches (default ON — honest
+    /// browser TLS on the probe lane). Opt-out for volunteers who care;
+    /// serde(default): settings.json files written before this field keep
+    /// the ON default.
+    #[serde(default = "default_true")]
+    pub impersonate: bool,
     /// Web dashboard listener (WD-1): serve the SPA + read routes + ONE
     /// operational write (run/pause) from the same binary on 127.0.0.1.
     /// Default OFF — a stock install has no listening socket at all.
@@ -391,6 +397,11 @@ pub struct GuiSettings {
 
 pub fn default_web_dashboard_port() -> u16 {
     8420
+}
+
+/// serde default for boolean fields whose shipped default is ON.
+fn default_true() -> bool {
+    true
 }
 
 impl GuiSettings {
@@ -462,6 +473,15 @@ impl GuiSettings {
             // a per-user OS login entry is a human action (the Settings
             // checkbox), same doctrine as Auto model mode being UI-only.
             autostart: false,
+            // Impersonation IS env-seedable (LH_IMPERSONATE) — it is a
+            // fetch-lane behavior, not an OS-level side effect. Seeding is
+            // deliberately LENIENT (0/false → off, anything else → on);
+            // the CLI's Config::from_env is the strict one (invalid values
+            // error there, they are not silently upgraded to ON here).
+            impersonate: match std::env::var("LH_IMPERSONATE") {
+                Ok(v) => !(v.trim() == "0" || v.trim().eq_ignore_ascii_case("false")),
+                Err(_) => true,
+            },
             // Web dashboard (WD-1) is likewise not env-seedable: opening a
             // listener on a volunteer's machine is a deliberate opt-in.
             // Port/host changes take effect at the next app launch.
@@ -905,6 +925,7 @@ mod tests {
             web_dashboard_enabled: true,
             web_dashboard_port: 8421,
             web_dashboard_host: "box.example.test".to_string(),
+            impersonate: true,
         };
         write(&dir, &s).expect("write settings");
         let loaded = load_or_create(&dir).expect("load");
@@ -1092,6 +1113,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         assert!(base.clone().validate().is_ok());
 
@@ -1223,6 +1245,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
 
         // Custom mode without an endpoint is refused.
@@ -1531,6 +1554,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
 
         // Chain end: nothing stored, nothing in the env → the compile-time
@@ -1599,6 +1623,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         let with_url = |url: &str| GuiSettings {
             coordinator_url: url.to_string(),

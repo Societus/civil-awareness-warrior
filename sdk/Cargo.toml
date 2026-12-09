@@ -2,7 +2,7 @@
 name = "lh-contributor-client"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.98"
 description = "LandHunter contributor client SDK: lease chunks from the lh-tracker coordinator, execute them, stage blobs to R2, submit results."
 license = "MIT"
 
@@ -34,9 +34,33 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 zstd = "0.13"
+# Browser-TLS impersonation lane (source fetches only — coordinator/staging
+# traffic stays plain reqwest). wreq is the maintained line of the rquest
+# project (every rquest version on crates.io is yanked); it is a hard fork
+# of reqwest with BoringSSL TLS + HTTP/2 fingerprint emulation profiles
+# (wreq-util). Optional behind the `impersonation` feature so a
+# `--no-default-features` build skips the BoringSSL C toolchain entirely.
+# Build prerequisites for this feature: cmake + perl (musl-tools for musl).
+wreq = { version = "0.16", default-features = false, features = [
+    "webpki-roots",
+    "tokio-rt",
+    "gzip",
+    "brotli",
+    "zstd",
+    "deflate",
+    "stream",
+], optional = true }
+wreq-util = { version = "0.2", optional = true }
 
 [dev-dependencies]
 wiremock = "0.6"
+
+[features]
+default = ["impersonation"]
+# Default ON: source fetches impersonate a browser TLS/H2 fingerprint with
+# per-request plain fallback (runtime opt-out: LH_IMPERSONATE=0). Compile
+# out with --no-default-features for a reqwest-only binary.
+impersonation = ["dep:wreq", "dep:wreq-util"]
 
 [profile.release]
 lto = "thin"

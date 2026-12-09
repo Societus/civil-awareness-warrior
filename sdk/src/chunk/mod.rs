@@ -9,6 +9,7 @@
 pub mod alt_source;
 pub mod classify;
 pub mod examination;
+pub mod fetch;
 pub mod ingest;
 pub mod search;
 pub mod state_walk;
@@ -20,7 +21,6 @@ use crate::error::ChunkFailure;
 use crate::llm::LlmLane;
 use crate::rate::RateLimiter;
 use crate::staging::BlobStager;
-use futures_util::{stream::Stream, StreamExt as _};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -47,6 +47,10 @@ impl LeaseContext {
 /// Everything an executor needs besides the contract payload.
 pub struct ExecContext {
     pub http: reqwest::Client,
+    /// Source-page fetch lane (browser-TLS impersonation with per-request
+    /// plain fallback). `fetch_page` runs on this; `http` stays for
+    /// first-party calls that must NOT impersonate (search backends).
+    pub source_fetch: crate::chunk::fetch::SourceFetch,
     /// Politeness limiter for SOURCE hosts (contract budget ∩ client cap).
     pub limiter: Arc<RateLimiter>,
     pub stager: Arc<dyn BlobStager>,
@@ -161,43 +165,24 @@ pub(crate) struct FetchedPage {
     pub final_url: String,
     pub content_type: Option<String>,
     pub bytes: Vec<u8>,
-}
-
-/// Hard cap on a single fetched page body: never buffer unbounded.
-/// 16 MiB is ample for any source page (GIS parcel HTML, CSVs, rosters);
-/// anything larger is a misconfigured contract or an abuse attempt, so we
-/// reject it with a clear error instead of allocating without limit.
-pub(crate) const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Read a response body stream, enforcing [`MAX_BODY_BYTES`] so a malicious
-/// or broken source can never make us buffer an unbounded body in memory.
-/// Returns a clear [`FailureType::ClientError`] when the source exceeds the
-/// cap. Transport errors mid-stream map to the usual transport failure.
-async fn read_capped_body<B, S>(mut stream: S, url: &str) -> Result<Vec<u8>, ChunkFailure>
-where
-    S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
-    B: AsRef<[u8]>,
-{
-    let mut buf = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| failure_for_transport(&e, url))?;
-        let chunk_len = chunk.as_ref().len();
-        let remaining = MAX_BODY_BYTES as usize - buf.len();
-        if chunk_len > remaining {
-            return Err(ChunkFailure::new(
-                FailureType::ClientError,
-                format!(
-                    "response body exceeds {MAX_BODY_BYTES} byte cap at {url}; \
-                     refusing to buffer unbounded"
-                ),
-            ));
-        }
-        buf.extend_from_slice(chunk.as_ref());
-    }
-    Ok(buf)
+    /// HTTP status the source answered with (always 2xx here — fetch_page
+    /// errors on anything else). alt_source surfaces it verbatim in
+    /// probe_summary instead of assuming 200.
+    pub(crate) status: u16,
+    /// True when the 2xx body is a bot-challenge page (narrow detection in
+    /// [`crate::chunk::fetch`]) — its hash must stay out of evidence sets.
+    pub(crate) served_challenge: bool,
+    /// Which fetch lane actually answered (impersonated profile or plain).
+    /// alt_source surfaces this in probe_summary; other executors ignore it.
+    pub(crate) fetcher: crate::chunk::fetch::Fetcher,
 }
 
 /// Polite fetch with rate limiting, status mapping and content-type checks.
+/// The transport runs on [`ExecContext::source_fetch`] (browser-TLS
+/// impersonation, per-request plain fallback); everything above the
+/// transport — politeness budget, lease-liveness, status classification,
+/// content-type validation, the 16 MiB body cap — is identical for both
+/// lanes, so the executor contract is unchanged.
 pub(crate) async fn fetch_page(
     ctx: &ExecContext,
     method: reqwest::Method,
@@ -218,39 +203,29 @@ pub(crate) async fn fetch_page(
         ChunkFailure::new(FailureType::SchemaDrift, format!("bad url {url:?}: {e}"))
     })?;
 
-    let mut req = ctx.http.request(method, parsed_url);
-    for (name, value) in extra_headers {
-        let lower = name.to_ascii_lowercase();
-        // Never let a contract override transport-critical headers.
-        if matches!(lower.as_str(), "host" | "content-length") {
-            continue;
-        }
-        req = req.header(name, value);
-    }
-    req = req.header(reqwest::header::USER_AGENT, &ctx.user_agent);
-    if let Some(b) = body {
-        req = req.body(b.to_string());
-    }
-
-    let resp = req
-        // Redirect policy (Policy::none) is pinned on the http client at
-        // construction (runner.rs `source_http`): any 3xx is rejected rather
-        // than followed, so a compromised source can never redirect the
-        // client off-host (SSRF / host-drift). The contracted URL is the
-        // final destination; operators must put final URLs in contracts.
-        .send()
+    let fetched = ctx
+        .source_fetch
+        .fetch(crate::chunk::fetch::FetchRequest {
+            method,
+            url: parsed_url,
+            extra_headers,
+            body,
+            plain_user_agent: &ctx.user_agent,
+        })
         .await
-        .map_err(|e| failure_for_transport(&e, url))?;
-    let status = resp.status().as_u16();
+        .map_err(|e| e.into_chunk_failure(url))?;
+
+    let status = fetched.status;
     if !(200..300).contains(&status) {
-        return Err(failure_for_status(status, url));
+        // An answered non-2xx: the status class maps exactly as before
+        // (403/429 bot wall → retryable; other 4xx terminal; 5xx server).
+        // The lane that got the answer rides along for probe metadata.
+        let mut failure = failure_for_status(status, url);
+        failure.http_status = Some(status);
+        failure.fetcher = Some(fetched.fetcher.label());
+        return Err(failure);
     }
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    if let (Some(expect), Some(actual)) = (expect_content_type, content_type.as_deref()) {
+    if let (Some(expect), Some(actual)) = (expect_content_type, fetched.content_type.as_deref()) {
         if !actual.starts_with(expect) {
             return Err(ChunkFailure::new(
                 FailureType::SchemaDrift,
@@ -258,14 +233,19 @@ pub(crate) async fn fetch_page(
             ));
         }
     }
-    let final_url = resp.url().to_string();
-    let bytes = read_capped_body(resp.bytes_stream(), url).await?;
-    ctx.limiter.record_bytes(bytes.len() as u64).await;
+    // Redirect policy is Policy::none on BOTH lanes (pinned at client
+    // construction), so the client-resolved URL is the contracted URL;
+    // recorded as `final_url` exactly as before.
+    let final_url = fetched.final_url;
+    ctx.limiter.record_bytes(fetched.bytes.len() as u64).await;
     Ok(FetchedPage {
         requested_url: url.to_string(),
         final_url,
-        content_type,
-        bytes,
+        content_type: fetched.content_type,
+        bytes: fetched.bytes,
+        status: fetched.status,
+        served_challenge: fetched.served_challenge,
+        fetcher: fetched.fetcher,
     })
 }
 
@@ -316,6 +296,7 @@ mod tests {
         assert!(failure_for_status(403, "u").failure_type.is_retryable());
     }
 
+    use crate::chunk::fetch::MAX_BODY_BYTES;
     use crate::staging::LocalStager;
     use reqwest::redirect::Policy;
     use wiremock::matchers::{method, path};
@@ -324,12 +305,14 @@ mod tests {
     fn test_ctx() -> ExecContext {
         let (lost_tx, lost_rx) = watch::channel(false);
         std::mem::forget(lost_tx); // never lost in these tests
+        let plain = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(Policy::none()) // contracted URL is the final destination
+            .build()
+            .unwrap();
         ExecContext {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .redirect(Policy::none()) // contracted URL is the final destination
-                .build()
-                .unwrap(),
+            http: plain.clone(),
+            source_fetch: crate::chunk::fetch::SourceFetch::plain_only(plain),
             limiter: Arc::new(RateLimiter::new(10_000, 1_000_000_000)),
             stager: Arc::new(LocalStager::new(
                 std::env::temp_dir().join("lhc-chunk-fetch-test"),

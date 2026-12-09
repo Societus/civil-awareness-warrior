@@ -127,6 +127,25 @@ fn env_nonempty(var: &'static str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Browser-TLS impersonation opt-out (LH_IMPERSONATE). Default ON — the
+/// fingerprint is just honest browser TLS; the opt-out exists for
+/// volunteers whose networks or convictions require the plain client.
+/// Unset/empty = ON; strict boolean vocabulary otherwise (invalid explicit
+/// values are errors, not silent fallbacks, matching this file's discipline).
+fn impersonate_from_env() -> Result<bool, ConfigError> {
+    match std::env::var("LH_IMPERSONATE") {
+        Ok(v) if !v.trim().is_empty() => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError::BadEnv {
+                var: "LH_IMPERSONATE",
+                problem: format!("{v:?} is not a boolean (1/true/yes/on or 0/false/no/off)"),
+            }),
+        },
+        _ => Ok(true),
+    }
+}
+
 /// Where uploaded blobs go.
 ///
 /// `R2::secret_access_key` is a credential: `Debug` is deliberately NOT
@@ -188,6 +207,10 @@ pub struct Config {
     pub brave_api_key: Option<String>,
     /// Per-request timeout for coordinator + source HTTP calls.
     pub http_timeout_secs: u64,
+    /// Browser-TLS impersonation for SOURCE fetches (default ON). The
+    /// coordinator/staging/search-API traffic never impersonates regardless.
+    /// Opt-out: LH_IMPERSONATE=0/false/no/off (volunteers who care).
+    pub impersonate: bool,
     /// Local-LLM grading lane; None = no llm capability, no classify work.
     pub llm: Option<LlmConfig>,
 }
@@ -263,6 +286,7 @@ impl Config {
             .filter(|v| *v > 0)
             .unwrap_or(60);
         let llm = llm_from_env()?;
+        let impersonate = impersonate_from_env()?;
 
         Ok(Config {
             coordinator_url,
@@ -275,6 +299,7 @@ impl Config {
             staging,
             brave_api_key,
             http_timeout_secs,
+            impersonate,
             llm,
         })
     }

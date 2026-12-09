@@ -51,6 +51,7 @@
 			public_key_hex: '',
 			concurrency: v?.concurrency ?? 2,
 			dry_run: v?.dry_run ?? true,
+			impersonate: v?.impersonate ?? true,
 			capabilities: {
 				examination: c.examination ?? true,
 				ingest: c.ingest ?? true,
@@ -162,6 +163,7 @@
 			),
 			concurrency: Number(draft.concurrency),
 			dry_run: draft.dry_run,
+			impersonate: draft.impersonate,
 			capabilities: {
 				examination: draft.capabilities.examination,
 				ingest: draft.capabilities.ingest,
@@ -199,6 +201,7 @@
 				public_key_hex: '',
 				concurrency: next.concurrency,
 				dry_run: next.dry_run,
+				impersonate: next.impersonate ?? true,
 				capabilities: { ...next.capabilities },
 				schedule: { ...next.schedule },
 				autostart: next.autostart,
@@ -678,6 +681,21 @@
 				<input id="dlg-dryrun" type="checkbox" bind:checked={draft.dry_run} />
 			</div>
 			<p class="fine">{status?.staging ?? view?.staging_mode ?? '—'}</p>
+			<div class="toggle-row">
+				<label for="dlg-impersonate">Browser TLS for source fetches</label>
+				<input
+					id="dlg-impersonate"
+					type="checkbox"
+					bind:checked={draft.impersonate}
+					aria-describedby="dlg-impersonate-desc"
+				/>
+			</div>
+			<p class="fine" id="dlg-impersonate-desc">
+				Probes and page fetches present a real browser TLS/HTTP2 fingerprint (rotating recent
+				Chrome profiles) so bot-walled public records answer like they would to a browser. Any
+				fetch the browser lane cannot complete falls back to the plain client and the result
+				records which lane answered. Off sends every request with the plain client.
+			</p>
 		</section>
 
 		<section class="settings-section" aria-labelledby="coord-title">

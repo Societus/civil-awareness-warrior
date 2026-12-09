@@ -883,6 +883,10 @@ impl AppState {
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
             http_timeout_secs: 60,
+            // Browser-TLS impersonation for source fetches (Settings toggle,
+            // default ON). Coordinator/staging/search-API traffic never
+            // impersonates regardless of this flag.
+            impersonate: s.impersonate,
             // Local Model lane: Some only when ensure_llm_ready found the
             // mode enabled AND the lane healthy — the capability declaration
             // and classify leases follow exactly that health. Mode None
@@ -1721,6 +1725,8 @@ pub struct SettingsView {
     /// entry the moment this flips, and main.rs re-points it at every
     /// startup, so the checkbox reflects what the next login will do.
     pub autostart: bool,
+    /// Browser-TLS impersonation flag for source fetches (default ON).
+    pub impersonate: bool,
     pub staging_mode: &'static str,
     pub public_key_configured: bool,
     /// Last 6 hex chars of the configured PUBLIC key (not a secret, but we
@@ -1819,6 +1825,9 @@ pub struct SettingsInput {
     /// Launch-at-login: Some replaces the stored intent (save_settings then
     /// writes/removes the OS entry BEFORE persisting); None keeps it.
     pub autostart: Option<bool>,
+    /// Browser-TLS impersonation for source fetches: Some replaces, None
+    /// keeps the stored flag (default ON).
+    pub impersonate: Option<bool>,
     /// Some replaces/deletes the stored API key (empty string = delete);
     /// None leaves it untouched. The value goes straight to
     /// llm_api_key.json (0600, same protection class as credentials.json) —
@@ -1893,6 +1902,10 @@ fn merge_settings(current: &GuiSettings, input: &SettingsInput) -> GuiSettings {
     // present replaces it.
     if let Some(a) = input.autostart {
         s.autostart = a;
+    }
+    // Impersonation: absent keeps the stored flag; present replaces.
+    if let Some(v) = input.impersonate {
+        s.impersonate = v;
     }
     // Web dashboard persisted config (WD-1): absent keeps whatever is
     // stored (a partial save from a dialog that never rendered the section
@@ -2006,6 +2019,7 @@ pub(crate) fn settings_view(st: &AppState) -> SettingsView {
         capabilities: s.capabilities.clone(),
         schedule: s.schedule.clone(),
         autostart: s.autostart,
+        impersonate: s.impersonate,
         // WD-1 mirror of the persisted dashboard config. Same wire contract
         // as every other view field: flat snake_case keys, exactly what the
         // webview JS reads (grep both sides — settings-util.js consumes the
@@ -2880,6 +2894,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         let input = SettingsInput {
             coordinator_url: None,
@@ -2905,6 +2920,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            impersonate: None,
         };
         let merged = merge_settings(&current, &input);
         assert!(merged.validate().is_ok());
@@ -2937,6 +2953,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            impersonate: None,
         };
         let merged_off = merge_settings(&current, &off);
         assert_eq!(merged_off.validate().unwrap_err().field, "capabilities");
@@ -3015,6 +3032,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         assert_eq!(
             AppState::staging_mode(&base),
@@ -3040,6 +3058,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         let input_for = |model_id: &str| SettingsInput {
             coordinator_url: None,
@@ -3063,6 +3082,7 @@ mod tests {
             web_dashboard_port: None,
             web_dashboard_host: None,
             autostart: None,
+            impersonate: None,
         };
         // The 9B opt-in id survives the merge exactly.
         let merged = merge_settings(&base, &input_for(sidecar::LARGE_MODEL.id));
@@ -3109,6 +3129,7 @@ mod tests {
                 web_dashboard_port: None,
                 web_dashboard_host: None,
                 autostart: None,
+                impersonate: None,
             },
         );
         assert_eq!(untouched.local_model.model_id, sidecar::LARGE_MODEL.id);
@@ -3131,6 +3152,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         let input = |autostart: Option<bool>| SettingsInput {
             coordinator_url: None,
@@ -3146,6 +3168,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            impersonate: None,
         };
         assert!(
             merge_settings(&base, &input(None)).autostart,
@@ -3157,6 +3180,59 @@ mod tests {
             ..base.clone()
         };
         assert!(merge_settings(&off_base, &input(Some(true))).autostart);
+    }
+
+    #[test]
+    fn merge_impersonate_absent_keeps_present_replaces_it() {
+        // Fetch-lane toggle follows the same merge discipline as autostart:
+        // a partial save from a dialog that never rendered the toggle must
+        // not silently flip the stored lane; Some replaces it.
+        let base = GuiSettings {
+            coordinator_url: "https://coordinator.test".to_string(),
+            public_key_hex: String::new(),
+            concurrency: 2,
+            dry_run: true,
+            capabilities: Capabilities::default(),
+            schedule: ScheduleCfg::default(),
+            local_model: settings::LocalModelCfg::default(),
+            autostart: false,
+            impersonate: true,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
+        };
+        let input = |v: Option<bool>| SettingsInput {
+            coordinator_url: None,
+            public_key_hex: None,
+            concurrency: None,
+            dry_run: None,
+            capabilities: None,
+            schedule: None,
+            local_model: None,
+            autostart: None,
+            impersonate: v,
+            llm_api_key: None,
+            web_dashboard_password: None,
+            web_dashboard_enabled: None,
+            web_dashboard_port: None,
+            web_dashboard_host: None,
+        };
+        assert!(
+            merge_settings(&base, &input(None)).impersonate,
+            "absent keeps stored ON"
+        );
+        assert!(!merge_settings(&base, &input(Some(false))).impersonate);
+        let off = GuiSettings {
+            impersonate: false,
+            ..base.clone()
+        };
+        assert!(
+            !merge_settings(&off, &input(None)).impersonate,
+            "absent keeps stored OFF"
+        );
+        let back_on = merge_settings(&off, &input(Some(true)));
+        assert!(back_on.impersonate);
+        assert!(back_on.validate().is_ok());
     }
 
     #[test]
@@ -3180,6 +3256,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         let input = |enabled: Option<bool>, port: Option<u16>, host: Option<&str>| SettingsInput {
             coordinator_url: None,
@@ -3195,6 +3272,7 @@ mod tests {
             web_dashboard_enabled: enabled,
             web_dashboard_port: port,
             web_dashboard_host: host.map(|h| h.to_string()),
+            impersonate: None,
         };
 
         // Absent fields keep the persisted config exactly.
@@ -3352,6 +3430,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         let st = Arc::new(AppState::new(dir.clone(), settings, None));
 
@@ -3486,6 +3565,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            impersonate: true,
         };
         let input = |key: Option<&str>| SettingsInput {
             coordinator_url: None,
@@ -3501,6 +3581,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            impersonate: None,
         };
 
         // None (untouched field): the stored override survives.

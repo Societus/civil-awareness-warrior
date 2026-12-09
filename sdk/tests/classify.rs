@@ -117,11 +117,13 @@ impl Harness {
             Duration::from_secs(10),
         )
         .unwrap();
+        let plain = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
         ExecContext {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap(),
+            http: plain.clone(),
+            source_fetch: lh_contributor_client::chunk::fetch::SourceFetch::plain_only(plain),
             limiter: Arc::new(RateLimiter::new(10_000, 1_000_000_000)),
             stager: Arc::new(LocalStager::new(&self.staging_root)),
             lease: LeaseContext {

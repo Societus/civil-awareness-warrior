@@ -41,6 +41,10 @@ enum Cmd {
         /// Stage blobs locally and print manifests; never submit results.
         #[arg(long)]
         dry_run: bool,
+        /// Disable browser-TLS impersonation for source fetches (same as
+        /// LH_IMPERSONATE=0). Default is impersonation ON.
+        #[arg(long)]
+        no_impersonation: bool,
     },
 }
 
@@ -61,7 +65,8 @@ async fn main() -> Result<()> {
             concurrency,
             capabilities,
             dry_run,
-        } => cmd_run(once, concurrency, capabilities, dry_run).await,
+            no_impersonation,
+        } => cmd_run(once, concurrency, capabilities, dry_run, no_impersonation).await,
     }
 }
 
@@ -90,8 +95,12 @@ async fn cmd_run(
     concurrency: Option<u32>,
     capabilities: Option<String>,
     dry_run: bool,
+    no_impersonation: bool,
 ) -> Result<()> {
-    let cfg = Config::from_env().context("config")?;
+    let mut cfg = Config::from_env().context("config")?;
+    if no_impersonation {
+        cfg.impersonate = false;
+    }
     let caps = match &capabilities {
         Some(csv) => {
             let mut out = Vec::new();

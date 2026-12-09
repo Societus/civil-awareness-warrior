@@ -55,6 +55,7 @@
 	</div>
 	<div class="meta-row"><span>Launch at login</span><b>{view?.autostart ? 'on' : 'off'}</b></div>
 	<div class="meta-row"><span>Dry run</span><b>{view?.dry_run ? 'on — staged locally, nothing submitted' : 'off (live run)'}</b></div>
+	<div class="meta-row"><span>Browser TLS fetches</span><b>{(view?.impersonate ?? true) ? 'on — browser fingerprint with plain fallback' : 'off (plain client only)'}</b></div>
 	<p class="fine">{status?.staging ?? view?.staging_mode ?? '—'}</p>
 </section>
 

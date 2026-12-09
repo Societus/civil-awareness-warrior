@@ -231,11 +231,50 @@ impl Runner {
             .redirect(Policy::none())
             .build()
             .context("source http client")?;
+        // Source fetch lane: browser-TLS impersonation (default ON) with the
+        // plain client as the per-request fallback. A wreq/BoringSSL build
+        // failure degrades to plain-with-a-log, never a run failure —
+        // impersonation is best-effort everywhere.
+        let source_fetch = if cfg.impersonate {
+            #[cfg(feature = "impersonation")]
+            {
+                match crate::chunk::fetch::SourceFetch::with_impersonation(
+                    source_http.clone(),
+                    Duration::from_secs(cfg.http_timeout_secs),
+                ) {
+                    Ok(lane) => {
+                        tracing::info!(
+                            profiles = "chrome_139,chrome_143,chrome_147",
+                            "source fetch lane: browser-TLS impersonation ON"
+                        );
+                        lane
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "impersonation lane unavailable; source fetches stay plain"
+                        );
+                        crate::chunk::fetch::SourceFetch::plain_only(source_http.clone())
+                    }
+                }
+            }
+            #[cfg(not(feature = "impersonation"))]
+            {
+                tracing::info!(
+                    "source fetch lane: built without the impersonation feature; fetches plain"
+                );
+                crate::chunk::fetch::SourceFetch::plain_only(source_http.clone())
+            }
+        } else {
+            tracing::info!("source fetch lane: impersonation disabled (LH_IMPERSONATE)");
+            crate::chunk::fetch::SourceFetch::plain_only(source_http.clone())
+        };
         let state = Arc::new(RunState {
             api,
             cfg,
             creds: RwLock::new(creds),
             source_http,
+            source_fetch,
             capabilities,
             dry_run,
             llm_lane,
@@ -308,8 +347,11 @@ struct RunState {
     /// RwLock: the emergency re-register path replaces the identity once.
     creds: RwLock<Credentials>,
     /// Pre-built reqwest client for SOURCE fetches (county GIS etc.), so the
-    /// coordinator connection pool stays separate.
+    /// coordinator connection pool stays separate. Staging uploads ride this
+    /// client too; `source_fetch` is what `fetch_page` runs on.
     source_http: reqwest::Client,
+    /// Browser-TLS impersonation lane over `source_http` (plain fallback).
+    source_fetch: crate::chunk::fetch::SourceFetch,
     capabilities: Vec<ChunkType>,
     dry_run: bool,
     /// Local-LLM grading lane (classify chunks); None = not configured.
@@ -538,6 +580,7 @@ async fn lease_round(
 
     let exec_ctx = ExecContext {
         http: state.source_http.clone(),
+        source_fetch: state.source_fetch.clone(),
         limiter,
         stager,
         lease: LeaseContext::from_lease(&lease),
@@ -713,6 +756,7 @@ mod tests {
             staging,
             brave_api_key: None,
             http_timeout_secs: 60,
+            impersonate: true,
             llm: None,
         }
     }

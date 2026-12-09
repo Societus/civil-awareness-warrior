@@ -30,6 +30,38 @@ register → poll /v1/lease → verify ed25519 contract → execute chunk
       lh-contributor:latest run
   ```
 
+## Source fetch lane: browser-TLS impersonation (default ON)
+
+Public county sources increasingly gate on TLS/HTTP2 fingerprints (the
+`library.municode.com` bot wall answers plain clients with rotating 403s).
+Source fetches (`alt_source` probes, `ingest` pages, `state_walk` rosters)
+therefore default to **wreq** — a BoringSSL reqwest fork — driving three
+rotating recent-Chrome profiles (`chrome_139`, `chrome_143`, `chrome_147`):
+real ClientHello (JA3/JA4), H2 settings, header order, sec-ch-ua set. The
+profile is picked per request as `(process seed + host fingerprint) % 3`, so
+one run keeps one fingerprint per source host (session-realistic) while two
+volunteers never share a fleet-wide fingerprint.
+
+- **Honest fallback**: HTTP statuses are findings, never fallback triggers;
+  only a transport-level failure of the impersonated client retries the same
+  request on the plain reqwest client, and the probe summary records
+  `fetcher: "impersonated" | "plain"` (+ `emulation`, + answered `status`)
+  per candidate so verification sees exactly which lane produced each
+  finding.
+- **Challenge pages are findings, not evidence**: a 200 that is actually a
+  bot-challenge interstitial (narrow HTML+marker detection in the first
+  4 KiB) is recorded with `served_challenge: true` in the probe summary and
+  its per-request-nonce hash stays OUT of `page_sha256` — verification
+  never sees honest-but-random hash disagreement from challenge HTML.
+- **Never impersonated**: coordinator API calls, evidence staging, search
+  backends (Brave API), and the classify proxy stay on the plain client.
+- **Opt-out**: `LH_IMPERSONATE=0` (or `run --no-impersonation`, or the GUI
+  Settings toggle) sends everything plain. `--no-default-features` compiles
+  the wreq stack out entirely.
+- **Build prerequisites** (BoringSSL): `cmake`, `perl`, a C/C++ toolchain —
+  `musl-tools` for the musl static binary. The SDK MSRV rises to **1.98**
+  with this change.
+
 ## Configuration (env)
 
 | Variable | Meaning | Default |
@@ -44,6 +76,7 @@ register → poll /v1/lease → verify ed25519 contract → execute chunk
 | `LH_R2_BUCKET` + `LH_R2_ACCESS_KEY_ID` + `LH_R2_SECRET_ACCESS_KEY` + (`LH_R2_ENDPOINT` or `LH_R2_ACCOUNT_ID`) | Direct R2 upload via the S3 API (SigV4, region `auto`) | — |
 | `LH_BRAVE_API_KEY` | Brave Search API key for `search` chunks (backend=brave) | — |
 | `LH_HTTP_TIMEOUT_SEC` | Per-request timeout for coordinator + sources | 60 |
+| `LH_IMPERSONATE` | Browser-TLS impersonation for source fetches (`0/false` = plain client) | on |
 
 Staging precedence: presign template → direct R2 → local (dry-run only).
 Real (non-dry) runs refuse local staging: submitted blob keys must exist in
