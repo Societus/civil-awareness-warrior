@@ -247,11 +247,28 @@ async fn run_anchored(
     anchor: Option<&verify::RosterAnchor>,
 ) -> (CheckReport, Vec<NoticeOut>) {
     let mut notices = Vec::new();
-    let report = run_check(dir, BASE, pin, anchor, &fetcher, &mut |n| {
+    let report = run_check_pinned(dir, BASE, pin, anchor, &fetcher, &mut |n| {
         notices.push(n.clone())
     })
     .await;
     (report, notices)
+}
+
+/// Every e2e check runs with the built-in floor pinned to `V_0_1_9`: the
+/// fixture stories (content versions, "previous kept" dirs, refusal
+/// messages) are written against that era, and the real built-in version
+/// moves with every release bump. Production keeps the compiled floor —
+/// the override is cfg(test)-only (store::pin_built_in_floor_for_tests).
+async fn run_check_pinned(
+    data_dir: &Path,
+    base_url: &str,
+    pin: &str,
+    anchor: Option<&verify::RosterAnchor>,
+    fetcher: &dyn Fetcher,
+    on_notice: &mut (dyn FnMut(&NoticeOut) + Send),
+) -> CheckReport {
+    store::pin_built_in_floor_for_tests(V_0_1_9);
+    run_check(data_dir, base_url, pin, anchor, fetcher, on_notice).await
 }
 
 /// The roster anchor the build under test pins: roster v1 as issued.
@@ -648,7 +665,7 @@ async fn a_lost_trust_store_is_refused_never_rebaselined_and_never_falls_back_to
         .content_of("0.1.13", "manifest_0.1.13_outsider.json")
         .build();
     let mut notices = Vec::new();
-    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |n| {
+    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |n| {
         notices.push(n.clone())
     })
     .await;
@@ -1131,6 +1148,9 @@ async fn a_corrupt_pointer_cannot_lower_the_floor_below_what_was_verified() {
 #[tokio::test]
 async fn a_wrapper_newer_than_the_pointer_refuses_pointer_era_manifests() {
     let dir = temp_dir("floor-wrapper");
+    // The floor this suite is written against (see run_check_pinned) —
+    // pinned here too: this test asserts the floor BEFORE any check runs.
+    store::pin_built_in_floor_for_tests(V_0_1_9);
     // The pointer an older wrapper left: 0.1.8, below this wrapper's
     // built-in 0.1.9.
     seed_installed(&dir, "0.1.8");
@@ -1307,7 +1327,7 @@ async fn run_observed(
 ) -> (CheckReport, Vec<NoticeOut>, Vec<String>) {
     let fetcher = host.build();
     let mut notices = Vec::new();
-    let report = run_check(dir, BASE, pin, Some(&anchor()), &fetcher, &mut |n| {
+    let report = run_check_pinned(dir, BASE, pin, Some(&anchor()), &fetcher, &mut |n| {
         notices.push(n.clone())
     })
     .await;
@@ -2175,7 +2195,7 @@ async fn an_applied_security_notice_survives_no_listener_until_acked() {
         .content_of("0.1.10", "manifest_0.1.10_security.json");
     // The check runs with NO listener: every emission dies in the void.
     let fetcher = host.build();
-    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
     assert_eq!(applied(&report), ("0.1.10", true, false, 2, 13));
     assert_eq!(
         report.notice,
@@ -2251,7 +2271,7 @@ async fn a_rotation_adopted_with_no_listener_is_shown_by_a_late_mount() {
         .manifest(&Version::new(0, 1, 11), "manifest_0.1.11_rotation.json")
         .roster("roster_v1_k1.json");
     let fetcher = host.build();
-    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
     assert_eq!(
         report.outcome,
         Outcome::KeyAdopted {
@@ -2293,7 +2313,7 @@ async fn a_chain_walk_rotation_notice_survives_no_listener_and_the_quiet_apply_u
     // ahead with quiet 0.1.14 content on top. The check runs with NO
     // listener: every emission dies in the void.
     let fetcher = host_at_k3(&V_0_1_9).build();
-    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
     assert_eq!(applied(&report), ("0.1.14", false, false, 2, 13));
     assert_eq!(
         store::load_trust(&dir).unwrap().notice,
@@ -2365,7 +2385,7 @@ async fn a_trust_lost_client_refuses_loud_until_the_store_is_restored() {
         .manifest(&V_0_1_9, "manifest_0.1.10.json")
         .roster("roster_v1_k1.json");
     let fetcher = host.build();
-    let report = run_check(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
     assert!(
         matches!(&report.outcome, Outcome::Refused { detail }
             if detail.contains("trust store lost — reinstall or restore")),
@@ -2485,7 +2505,7 @@ async fn a_bad_update_url_fails_without_touching_anything() {
     let dir = temp_dir("bad-url");
     seed_installed(&dir, "0.1.9");
     let fetcher = Host::new().build();
-    let report = run_check(
+    let report = run_check_pinned(
         &dir,
         "http://mirror.example.org/updates",
         &k1(),
