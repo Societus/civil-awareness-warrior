@@ -1,0 +1,1 @@
+caw canary anchor v1 | 2026-12-09 | fixed bytes — supersede via canary-anchor-v2 tag, never rewrite this tag
