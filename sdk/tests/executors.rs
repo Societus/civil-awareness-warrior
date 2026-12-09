@@ -32,6 +32,14 @@ fn contract_value(chunk_type: &str, payload: Value) -> Value {
 }
 
 fn exec_ctx(_server: &MockServer, staging_root: &std::path::Path) -> ExecContext {
+    exec_ctx_with_prefix(_server, staging_root, "stage/raw/test/wi/55011/lease-1/")
+}
+
+fn exec_ctx_with_prefix(
+    _server: &MockServer,
+    staging_root: &std::path::Path,
+    staging_upload_prefix: &str,
+) -> ExecContext {
     let (lost_tx, lost_rx) = watch::channel(false);
     std::mem::forget(lost_tx); // never lost in these tests
     ExecContext {
@@ -45,7 +53,7 @@ fn exec_ctx(_server: &MockServer, staging_root: &std::path::Path) -> ExecContext
             lease_id: "lease-1".to_string(),
             chunk_id: "chunk-1".to_string(),
             target_key: "WI/55011".to_string(),
-            staging_upload_prefix: "stage/raw/test/wi/55011/lease-1/".to_string(),
+            staging_upload_prefix: staging_upload_prefix.to_string(),
         },
         user_agent: "lh-contributor/test".to_string(),
         brave_api_key: None,
@@ -131,7 +139,7 @@ async fn ingest_fetches_pages_hashes_and_stages() {
     );
     assert_eq!(
         m.raw_pages_blob_prefix.as_deref(),
-        Some("stage/raw/test/wi/55011/lease-1/")
+        Some("page-")
     );
     assert_eq!(m.extra["blob_encoding"], json!("zstd"));
     // Reconciliation evaluated + passed.
@@ -144,15 +152,18 @@ async fn ingest_fetches_pages_hashes_and_stages() {
         json!(true)
     );
 
-    // Blobs actually staged as zstd under the lease prefix.
-    for (i, key) in outcome.evidence_blobs.iter().enumerate() {
-        let expected = format!("stage/raw/test/wi/55011/lease-1/pages/{i:04}.zst");
-        assert_eq!(key, &expected);
+    // Manifest evidence declares flat BASENAMES; the LocalStager (which
+    // mirrors the composed key as a path) holds the zstd bytes at
+    // {prefix}{name}.zst — the same name a WorkerStager would send.
+    for (i, name) in outcome.evidence_blobs.iter().enumerate() {
+        let expected_name = format!("page-{i:04}.zst");
+        assert_eq!(name, &expected_name);
         let raw = match i {
             0 => page1_body.as_bytes(),
             _ => page2_body.as_bytes(),
         };
-        let stored = std::fs::read(staging_root.join(&expected)).expect("blob staged");
+        let stored = std::fs::read(staging_root.join("stage/raw/test/wi/55011/lease-1").join(&expected_name))
+            .expect("blob staged");
         let decompressed = zstd::bulk::decompress(&stored, raw.len() * 4).unwrap();
         assert_eq!(decompressed, raw);
     }
@@ -272,6 +283,15 @@ async fn alt_source_probes_candidates_and_records_findings() {
         summary["probe_results"][1]["failure_type"],
         json!("http_4xx")
     );
+    // Manifest blob fields declare the uploaded BASENAME — the storage key
+    // is derived server-side from the lease binding (decision A1), so any
+    // path the client composes is fiction that can never match the promoted
+    // tree (the live 2026-12-08 prod failure).
+    assert_eq!(
+        outcome.manifest.staged_features_blob.as_deref(),
+        Some("probe_report.zst")
+    );
+    assert_eq!(outcome.evidence_blobs, vec!["probe_report.zst"]);
     let _ = std::fs::remove_dir_all(staging_root);
 }
 
@@ -293,6 +313,65 @@ async fn alt_source_extended_probe_flags_fail_fast_without_requests() {
         .expect_err("must fail fast");
     assert_eq!(err.failure_type, FailureType::ContractUnknownParser);
     assert!(err.details.contains("enum_services"));
+    let _ = std::fs::remove_dir_all(staging_root);
+}
+
+// The exact zor failure (prod D1, 2026-12-08): the operator-signed contract
+// prefix "stage/raw/altsource/tn/47001" — wrong type-dir spelling, lowercase
+// target, NO lease segment, NO trailing slash — was folded straight onto the
+// blob name ("...47001probe_report.zst"). The manifest must still declare the
+// BASENAME the client actually uploaded ("probe_report.zst", what the
+// WorkerStager sends and what the server stores under its own lease prefix),
+// never the composed path.
+#[tokio::test]
+async fn alt_source_manifest_declares_uploaded_basename_not_composed_path() {
+    let source = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gis/parcels"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/json")
+                .set_body_string(r#"{"features": []}"#),
+        )
+        .mount(&source)
+        .await;
+
+    let staging_root = std::env::temp_dir().join(format!("lh-exec-alt-zor-{}", std::process::id()));
+    let uri = source.uri();
+    let contract = contract_value(
+        "alt_source",
+        json!({
+            "candidate_urls": [format!("{uri}/gis/parcels")],
+            "probe_plan": {"enum_services": false, "count_groupby": false, "null_count": false, "pagination_test": false, "return_centroid_test": false},
+        }),
+    );
+
+    // zor's contract prefix, verbatim.
+    let ctx = exec_ctx_with_prefix(&source, &staging_root, "stage/raw/altsource/tn/47001");
+    let outcome = execute(&ctx, &parse_contract(contract))
+        .await
+        .expect("probe succeeds");
+
+    // Manifest composition returns the uploaded basename, never a
+    // client-composed path — even when the composed key is a mangled
+    // no-separator concat.
+    assert_eq!(
+        outcome.manifest.staged_features_blob.as_deref(),
+        Some("probe_report.zst")
+    );
+    assert_eq!(outcome.evidence_blobs, vec!["probe_report.zst"]);
+
+    // The LocalStager mirrors the composed key (the mangling is real client
+    // behavior); the basename of that stored key is what the manifest names.
+    let composed = staging_root.join("stage/raw/altsource/tn/47001probe_report.zst");
+    assert!(composed.exists(), "blob staged at the composed path");
+    let stored = std::fs::read(&composed).unwrap();
+    let decompressed = zstd::bulk::decompress(&stored, 1 << 20).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&decompressed)
+        .unwrap()
+        .get("probes")
+        .is_some());
+
     let _ = std::fs::remove_dir_all(staging_root);
 }
 
@@ -384,10 +463,13 @@ async fn state_walk_fetches_roster_and_stages_features() {
         .await
         .expect("walk succeeds");
     assert_eq!(outcome.manifest.page_count, 1);
+    // Manifest blob fields declare the uploaded BASENAME — never a
+    // client-composed path (server-derived storage keys, decision A1).
     assert_eq!(
         outcome.manifest.staged_features_blob.as_deref(),
-        Some("stage/raw/test/wi/55011/lease-1/features.zst")
+        Some("features.zst")
     );
+    assert_eq!(outcome.evidence_blobs, vec!["features.zst"]);
     let blob_path = staging_root.join("stage/raw/test/wi/55011/lease-1/features.zst");
     assert!(blob_path.exists(), "features blob must be staged");
     let _ = std::fs::remove_dir_all(staging_root);

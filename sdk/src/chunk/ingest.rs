@@ -67,10 +67,14 @@ pub(crate) async fn execute(
         .await?;
 
         let raw_hash = hex::encode(Sha256::digest(&fetched.bytes));
+        // Flat blob name: the coordinator's upload contract only accepts a
+        // single path segment (BLOB_NAME_PATTERN), so page blobs must NOT
+        // compose a "pages/" subdirectory — a WorkerStager would send a name
+        // the tracker rejects.
         let blob = put_zstd(
             &*ctx.stager,
             prefix,
-            &format!("pages/{i:04}"),
+            &format!("page-{i:04}"),
             &fetched.bytes,
         )
         .await
@@ -80,7 +84,9 @@ pub(crate) async fn execute(
                 format!("staging page {i} failed: {e}"),
             )
         })?;
-        evidence.push(blob.key.clone());
+        // Basenames only: manifest blob fields declare the uploaded blob
+        // NAME, never a client-composed path (server-derived keys, A1).
+        evidence.push(blob.blob_name().to_string());
 
         page_hashes.push(raw_hash);
         source_urls.push(fetched.final_url.clone());
@@ -91,7 +97,7 @@ pub(crate) async fn execute(
             "status": 200,
             "content_type": fetched.content_type,
             "raw_bytes": fetched.bytes.len(),
-            "blob_key": blob.key,
+            "blob_key": blob.blob_name(),
         }));
     }
 
@@ -175,7 +181,12 @@ pub(crate) async fn execute(
     manifest.reconciliation = Some(serde_json::json!({
         "rules": rules_report,
     }));
-    manifest.raw_pages_blob_prefix = Some(prefix.to_string());
+    // The raw pages' shared blob-name family prefix. Flat names (page-NNNN)
+    // cannot be reassembled into a storage path client-side — storage keys
+    // are server-derived (decision A1) — so this field records the NAME
+    // family, not a path; each page's exact blob name rides in
+    // evidence_blobs / pages[].blob_key.
+    manifest.raw_pages_blob_prefix = Some("page-".to_string());
     manifest
         .extra
         .insert("blob_encoding".into(), serde_json::json!("zstd"));

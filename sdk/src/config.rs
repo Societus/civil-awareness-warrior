@@ -699,10 +699,17 @@ mod tests {
     // Staging config selection order
     // ---------------------------------------------------------------------------
 
+    // The three staging_from_env tests mutate PROCESS-GLOBAL env vars, which
+    // is not thread-safe — run them serially or their set/remove race
+    // flakily cross-contaminates the resolved config (observed as
+    // presign_template_wins seeing LH_R2_BUCKET mid-flight).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// With no LH_UPLOAD_PRESIGN_TEMPLATE or LH_R2_* env vars, staging defaults
     /// to Worker via the configured coordinator — no storage credentials needed.
     #[test]
     fn staging_from_env_defaults_to_worker() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
         std::env::remove_var("LH_R2_BUCKET");
         std::env::remove_var("LH_R2_ACCESS_KEY_ID");
@@ -724,6 +731,7 @@ mod tests {
     /// LH_UPLOAD_PRESIGN_TEMPLATE is an operator override that wins over the Worker default.
     #[test]
     fn staging_from_env_presign_template_wins() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var(
             "LH_UPLOAD_PRESIGN_TEMPLATE",
             "https://presign.example.org/upload/{key}",
@@ -747,6 +755,7 @@ mod tests {
     /// LH_R2_* env vars are an operator override that wins over the Worker default.
     #[test]
     fn staging_from_env_r2_wins() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("LH_R2_BUCKET", "my-bucket");
         std::env::set_var("LH_R2_ACCESS_KEY_ID", "access-key");
         std::env::set_var("LH_R2_SECRET_ACCESS_KEY", "secret-key");

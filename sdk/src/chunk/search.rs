@@ -166,7 +166,9 @@ pub(crate) async fn execute(
                     format!("staging response failed: {e}"),
                 )
             })?;
-        evidence_keys.push(blob.key.clone());
+        // Basenames only: manifest blob fields declare the uploaded blob
+        // NAME, never a client-composed path (server-derived keys, A1).
+        evidence_keys.push(blob.blob_name().to_string());
 
         let parsed_body: serde_json::Value =
             serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -181,7 +183,7 @@ pub(crate) async fn execute(
             "result_urls": urls,
             "bytes": body.len(),
             "sha256_raw": hashes.last(),
-            "blob_key": blob.key,
+            "blob_key": blob.blob_name(),
         }));
     }
 

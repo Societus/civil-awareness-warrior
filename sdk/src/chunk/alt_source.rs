@@ -136,7 +136,9 @@ pub(crate) async fn execute(
     })?;
 
     let mut manifest = manifest_scaffold(contract, source_urls, hashes);
-    manifest.staged_features_blob = Some(report_blob.key.clone());
+    // Basenames only: the composed key is a client-side fiction (the storage
+    // key is derived server-side from the lease binding).
+    manifest.staged_features_blob = Some(report_blob.blob_name().to_string());
     manifest
         .extra
         .insert("blob_encoding".into(), serde_json::json!("zstd"));
@@ -151,6 +153,6 @@ pub(crate) async fn execute(
 
     Ok(Outcome {
         manifest,
-        evidence_blobs: vec![report_blob.key],
+        evidence_blobs: vec![report_blob.blob_name().to_string()],
     })
 }
