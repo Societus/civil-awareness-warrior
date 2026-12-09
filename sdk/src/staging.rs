@@ -937,9 +937,14 @@ mod tests {
 
         // zor's contract prefix verbatim: wrong spelling, lowercase target,
         // no lease segment, no trailing slash.
-        let blob = put_zstd(&stager, "stage/raw/altsource/tn/47001", "probe_report", b"x")
-            .await
-            .unwrap();
+        let blob = put_zstd(
+            &stager,
+            "stage/raw/altsource/tn/47001",
+            "probe_report",
+            b"x",
+        )
+        .await
+        .unwrap();
         assert_eq!(blob.key, "stage/raw/altsource/tn/47001probe_report.zst");
         assert_eq!(blob.blob_name(), "probe_report.zst");
 
@@ -947,14 +952,9 @@ mod tests {
         // alnum/hyphen/slash — note `alt_source`/`TN` shapes can never be
         // issued, which is why zor's contract spelled the type dir
         // "altsource"): same declared name, clean key.
-        let blob2 = put_zstd(
-            &stager,
-            "stage/raw/tn/47001/lease-1/",
-            "probe_report",
-            b"x",
-        )
-        .await
-        .unwrap();
+        let blob2 = put_zstd(&stager, "stage/raw/tn/47001/lease-1/", "probe_report", b"x")
+            .await
+            .unwrap();
         assert_eq!(blob2.key, "stage/raw/tn/47001/lease-1/probe_report.zst");
         assert_eq!(blob2.blob_name(), "probe_report.zst");
         let _ = std::fs::remove_dir_all(dir);
