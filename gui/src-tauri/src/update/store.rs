@@ -28,6 +28,8 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -498,7 +500,26 @@ pub fn installed_version(data_dir: &Path) -> Version {
 /// The content version this wrapper ships as. The floor for no-downgrade:
 /// never below it ([`installed_version`], [`downgrade_floor`]).
 pub fn built_in_version() -> Version {
+    #[cfg(test)]
+    if let Some(v) = BUILT_IN_FLOOR_FOR_TESTS.get() {
+        return *v;
+    }
     Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo.toml version is strict X.Y.Z")
+}
+
+/// Test-only floor override (see [`pin_built_in_floor_for_tests`]).
+#[cfg(test)]
+static BUILT_IN_FLOOR_FOR_TESTS: OnceLock<Version> = OnceLock::new();
+
+/// Test-only: pin the built-in floor to a fixed version. The update e2e
+/// suite's fixture stories are keyed to the content versions they were
+/// written against ("previous kept" dirs, refusal messages, chain steps),
+/// while the real built-in version moves with every release bump — without
+/// this pin a release train re-keys every chain-walk test. Production
+/// builds never compile this; [`built_in_version`] reads the Cargo version.
+#[cfg(test)]
+pub fn pin_built_in_floor_for_tests(v: Version) {
+    let _ = BUILT_IN_FLOOR_FOR_TESTS.set(v);
 }
 
 /// The live content directory, when one has been applied. `None` on a stock
