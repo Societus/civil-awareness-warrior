@@ -90,12 +90,23 @@ jobs:
             v*) VERSION="${TAG#v}" ;;
             *) echo "::error::tag $TAG does not start with v"; exit 1 ;;
           esac
+          # rc rehearsal tags (standing rc-tag rule: a release tag is never
+          # the release workflow's first real run) build the exact release
+          # tree under vX.Y.Z-rcN and publish the artifacts as a prerelease.
+          # Only -rc<N> is admitted; any other suffix still fails the guard,
+          # and the base still has to equal tauri.conf.json exactly.
+          BASE="${VERSION%%-*}"
+          SUFFIX="${VERSION#"$BASE"}"
+          if [ -n "$SUFFIX" ] && ! printf '%s' "$SUFFIX" | grep -Eq '^-rc[0-9]+$'; then
+            echo "::error::tag $TAG carries unsupported suffix '$SUFFIX' — only -rc<N> rehearsal tags are allowed"
+            exit 1
+          fi
           CONF_VERSION="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' gui/src-tauri/tauri.conf.json | head -1)"
-          if [ "$VERSION" != "$CONF_VERSION" ]; then
+          if [ "$BASE" != "$CONF_VERSION" ]; then
             echo "::error::tag $TAG vs tauri.conf.json version $CONF_VERSION — bump the version surfaces and retag"
             exit 1
           fi
-          echo "tag $TAG matches version $CONF_VERSION"
+          echo "tag $TAG matches version $CONF_VERSION${SUFFIX:+ (rehearsal suffix $SUFFIX)}"
       # RT2 F1: PUBLIC_KEY_HEX_DEFAULT starts life as a placeholder that
       # release prep swaps BY HAND for the operator's ed25519 key (the value
       # never travels through chat — see the settings.rs doc comment). A
@@ -382,5 +393,5 @@ jobs:
           tag_name: ${{ inputs.tag_name || github.ref_name }}
           name: Civil Awareness Warrior ${{ inputs.tag_name || github.ref_name }}
           files: dist/**
-          prerelease: ${{ inputs.prerelease == true }}
+          prerelease: ${{ inputs.prerelease == true || contains(github.ref_name, '-rc') }}
           generate_release_notes: true
