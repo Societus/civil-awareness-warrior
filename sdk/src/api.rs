@@ -171,6 +171,14 @@ pub struct AltSourcePayload {
     pub candidate_urls: Vec<String>,
     #[serde(default)]
     pub probe_plan: Option<ProbePlan>,
+    /// Operator-declared markers identifying the real (non-challenge) page
+    /// body. For each 2xx real page the probe reports which of these the
+    /// fetched body contained (`markers_present`, additive key) — the
+    /// tracker's input leg for stability-dimension consensus on hash-
+    /// unstable sources. Workers never invent names; the key is absent
+    /// when the contract declares none (old contracts unaffected).
+    #[serde(default)]
+    pub real_page_markers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

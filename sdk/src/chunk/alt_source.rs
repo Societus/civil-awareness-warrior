@@ -71,6 +71,15 @@ pub(crate) async fn execute(
     // 200-answered bodies that are bot-CHALLENGE pages (per-request nonce
     // HTML): kept out of page_sha256, counted here for the rollup.
     let mut challenge_count = 0usize;
+    // Operator-declared real-page markers (additive key, t_d9e62629): for
+    // each REAL (non-challenge) 2xx body, `markers_present` reports which
+    // declared markers the body contained — exact, case-sensitive byte
+    // substring, the same discipline the tracker applies when it re-filters
+    // reports down to the declared list. Workers never invent names. The
+    // key is absent entirely when the contract declares no markers, so
+    // pre-marker contract entries stay byte-identical.
+    let declared_markers: &[String] = payload.real_page_markers.as_deref().unwrap_or(&[]);
+    let report_markers = !declared_markers.is_empty();
 
     for (i, url) in payload.candidate_urls.iter().enumerate() {
         match fetch_page(ctx, reqwest::Method::GET, url, &[], None, None).await {
@@ -113,6 +122,17 @@ pub(crate) async fn execute(
                     // explicitly recorded so verification reads the probe
                     // as "reachable but challenged", not as source content.
                     probe["served_challenge"] = serde_json::json!(true);
+                } else if report_markers {
+                    // Real page with declared markers: report which ones
+                    // the body contained (each judged independently, in
+                    // declared order). Challenge pages need no marker read
+                    // — they are excluded from the evidence set regardless.
+                    let present: Vec<&str> = declared_markers
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|m| bytes_contain(&page.bytes, m))
+                        .collect();
+                    probe["markers_present"] = serde_json::json!(present);
                 }
                 probes.push(probe);
             }
@@ -217,4 +237,22 @@ pub(crate) async fn execute(
         manifest,
         evidence_blobs: vec![report_blob.blob_name().to_string()],
     })
+}
+
+/// Exact, case-sensitive substring test for a declared marker against the
+/// fetched body bytes. UTF-8 bodies go through `str::contains` (memchr-
+/// accelerated); non-UTF-8 bodies fall back to a byte-window scan — for a
+/// `&str` needle the semantics are identical either way. An empty needle
+/// matches nothing: an empty declared marker would otherwise count as
+/// present in every body.
+fn bytes_contain(haystack: &[u8], needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    match std::str::from_utf8(haystack) {
+        Ok(text) => text.contains(needle),
+        Err(_) => haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes()),
+    }
 }

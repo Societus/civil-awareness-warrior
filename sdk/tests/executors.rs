@@ -355,6 +355,136 @@ async fn alt_source_challenge_page_hash_stays_out_of_evidence() {
     let _ = std::fs::remove_dir_all(staging_root);
 }
 
+/// Declared-marker presence (t_d9e62629): each REAL 2xx body reports which
+/// operator-declared `real_page_markers` it contained (`markers_present`,
+/// additive key) with every marker judged independently; a challenge page
+/// needs no marker read (excluded from the evidence set regardless) so its
+/// entry carries no key even when markers are declared. The tracker
+/// re-filters reports to the declared list — workers never invent names.
+#[tokio::test]
+async fn alt_source_reports_declared_marker_presence_per_real_page() {
+    let source = MockServer::start().await;
+    // Real page carrying the FIRST declared marker only.
+    Mock::given(method("GET"))
+        .and(path("/gis/parcels"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/json")
+                .set_body_string(r#"{"features": [], "title": "Shelby County GIS"}"#),
+        )
+        .mount(&source)
+        .await;
+    // Challenge page whose nonce HTML carries BOTH markers: still no
+    // marker read.
+    Mock::given(method("GET"))
+        .and(path("/walled"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            br#"<html><head><title>Just a moment...Shelby County GIS Register of Deeds</title><script src="/cdn-cgi/challenge-platform/h/b/orchestrate"></script></head><body></body></html>"#,
+            "text/html",
+        ))
+        .mount(&source)
+        .await;
+
+    let staging_root =
+        std::env::temp_dir().join(format!("lh-exec-alt-markers-{}", std::process::id()));
+    let uri = source.uri();
+    let contract = contract_value(
+        "alt_source",
+        json!({
+            "candidate_urls": [
+                format!("{uri}/gis/parcels"),
+                format!("{uri}/walled"),
+            ],
+            "probe_plan": {"enum_services": false, "count_groupby": false, "null_count": false, "pagination_test": false, "return_centroid_test": false},
+            "real_page_markers": ["Shelby County GIS", "Register of Deeds", ""],
+        }),
+    );
+
+    let ctx = exec_ctx(&source, &staging_root);
+    let outcome = execute(&ctx, &parse_contract(contract))
+        .await
+        .expect("probe succeeds");
+    let summary = &outcome.manifest.extra["probe_summary"];
+    // Real page: first marker present, second absent — judged
+    // independently, in declared order. The empty declared marker matches
+    // nothing (an empty needle is present in every body by definition).
+    assert_eq!(
+        summary["probe_results"][0]["markers_present"],
+        json!(["Shelby County GIS"])
+    );
+    // Challenge page: reachable + recorded, but NO marker read — key
+    // absent even though the nonce HTML carries both real markers.
+    assert_eq!(summary["probe_results"][1]["served_challenge"], json!(true));
+    assert_eq!(summary["probe_results"][1]["markers_present"], json!(null));
+    let _ = std::fs::remove_dir_all(staging_root);
+}
+
+/// Contracts without `real_page_markers` (serde default — every pre-marker
+/// contract) and contracts declaring an explicitly EMPTY list both produce
+/// entries WITHOUT the key: the probe entry carries exactly the pre-marker
+/// key set, byte-identical behavior.
+#[tokio::test]
+async fn alt_source_without_declared_markers_omits_markers_present_key() {
+    for declared in [None, Some(json!([]))] {
+        let source = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/gis/parcels"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "application/json")
+                    .set_body_string(r#"{"features": []}"#),
+            )
+            .mount(&source)
+            .await;
+
+        let staging_root = std::env::temp_dir().join(format!(
+            "lh-exec-alt-nomarkers-{}-{}",
+            declared.is_some(),
+            std::process::id()
+        ));
+        let uri = source.uri();
+        let mut payload = json!({
+            "candidate_urls": [format!("{uri}/gis/parcels")],
+            "probe_plan": {"enum_services": false, "count_groupby": false, "null_count": false, "pagination_test": false, "return_centroid_test": false},
+        });
+        if let Some(markers) = declared {
+            payload["real_page_markers"] = markers;
+        }
+        let contract = contract_value("alt_source", payload);
+
+        let ctx = exec_ctx(&source, &staging_root);
+        let outcome = execute(&ctx, &parse_contract(contract))
+            .await
+            .expect("probe succeeds");
+        let entry = &outcome.manifest.extra["probe_summary"]["probe_results"][0];
+        assert_eq!(entry["markers_present"], json!(null));
+        // Exactly the pre-marker key set: the additive key must not leak
+        // into entries for marker-less contracts.
+        let mut keys: Vec<String> = entry
+            .as_object()
+            .expect("probe entry is an object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "bytes",
+                "candidate",
+                "content_type",
+                "fetcher",
+                "final_url",
+                "reachable",
+                "sha256_raw",
+                "status",
+                "url",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(staging_root);
+    }
+}
+
 #[tokio::test]
 async fn alt_source_extended_probe_flags_fail_fast_without_requests() {
     let source = MockServer::start().await;
