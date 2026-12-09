@@ -137,10 +137,7 @@ async fn ingest_fetches_pages_hashes_and_stages() {
             format!("{source_uri}/v2/parcels?page=2"),
         ]
     );
-    assert_eq!(
-        m.raw_pages_blob_prefix.as_deref(),
-        Some("page-")
-    );
+    assert_eq!(m.raw_pages_blob_prefix.as_deref(), Some("page-"));
     assert_eq!(m.extra["blob_encoding"], json!("zstd"));
     // Reconciliation evaluated + passed.
     assert_eq!(
@@ -162,8 +159,12 @@ async fn ingest_fetches_pages_hashes_and_stages() {
             0 => page1_body.as_bytes(),
             _ => page2_body.as_bytes(),
         };
-        let stored = std::fs::read(staging_root.join("stage/raw/test/wi/55011/lease-1").join(&expected_name))
-            .expect("blob staged");
+        let stored = std::fs::read(
+            staging_root
+                .join("stage/raw/test/wi/55011/lease-1")
+                .join(&expected_name),
+        )
+        .expect("blob staged");
         let decompressed = zstd::bulk::decompress(&stored, raw.len() * 4).unwrap();
         assert_eq!(decompressed, raw);
     }
