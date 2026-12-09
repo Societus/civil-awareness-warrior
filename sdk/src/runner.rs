@@ -236,7 +236,7 @@ impl Runner {
         // failure degrades to plain-with-a-log, never a run failure —
         // impersonation is best-effort everywhere.
         let source_fetch = if cfg.impersonate {
-            #[cfg(feature = "impersonation")]
+            #[cfg(all(feature = "impersonation", impersonation_available))]
             {
                 match crate::chunk::fetch::SourceFetch::with_impersonation(
                     source_http.clone(),
@@ -258,11 +258,9 @@ impl Runner {
                     }
                 }
             }
-            #[cfg(not(feature = "impersonation"))]
+            #[cfg(any(not(feature = "impersonation"), not(impersonation_available)))]
             {
-                tracing::info!(
-                    "source fetch lane: built without the impersonation feature; fetches plain"
-                );
+                tracing::info!("source fetch lane: no impersonation on this target; fetches plain");
                 crate::chunk::fetch::SourceFetch::plain_only(source_http.clone())
             }
         } else {

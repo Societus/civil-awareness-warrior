@@ -41,6 +41,13 @@ zstd = "0.13"
 # (wreq-util). Optional behind the `impersonation` feature so a
 # `--no-default-features` build skips the BoringSSL C toolchain entirely.
 # Build prerequisites for this feature: cmake + perl (musl-tools for musl).
+#
+# TARGET SCOPE: wreq/btls-sys (BoringSSL) cannot cross-compile for
+# aarch64-unknown-linux-gnu — its build script emits host-arch objects and
+# the final aarch64 link fails with 'file in wrong format' (v0.1.10 CI,
+# Dec 9). That target compiles the plain-reqwest fallback lane only; every
+# other target keeps the impersonation lane. See sdk/build.rs.
+[target.'cfg(not(all(target_arch = "aarch64", target_os = "linux")))'.dependencies]
 wreq = { version = "0.16", default-features = false, features = [
     "webpki-roots",
     "tokio-rt",

@@ -143,7 +143,7 @@ fn reqwest_failure(err: &reqwest::Error) -> FetchFailure {
     }
 }
 
-#[cfg(feature = "impersonation")]
+#[cfg(all(feature = "impersonation", impersonation_available))]
 fn wreq_failure(err: &wreq::Error) -> FetchFailure {
     let message = err.to_string();
     if err.is_timeout() {
@@ -198,14 +198,14 @@ pub struct FetchRequest<'a> {
 #[derive(Clone)]
 pub struct SourceFetch {
     plain: reqwest::Client,
-    #[cfg(feature = "impersonation")]
+    #[cfg(all(feature = "impersonation", impersonation_available))]
     impersonate: Option<wreq::Client>,
 }
 
 /// Recent Chrome stable profiles, round-robin per request. Three spaced
 /// versions inside the current stable window: no single fleet-wide
 /// fingerprint, and every profile is one real sites see every day.
-#[cfg(feature = "impersonation")]
+#[cfg(all(feature = "impersonation", impersonation_available))]
 const IMPERSONATION_PROFILES: [wreq_util::Profile; 3] = [
     wreq_util::Profile::Chrome139,
     wreq_util::Profile::Chrome143,
@@ -215,7 +215,7 @@ const IMPERSONATION_PROFILES: [wreq_util::Profile; 3] = [
 /// Serialized names for [`IMPERSONATION_PROFILES`] (probe_summary
 /// `emulation` labels; hand-written so the enum's serde feature stays
 /// optional). MUST stay index-aligned with the profile list.
-#[cfg(feature = "impersonation")]
+#[cfg(all(feature = "impersonation", impersonation_available))]
 const IMPERSONATION_PROFILE_NAMES: [&str; 3] = ["chrome_139", "chrome_143", "chrome_147"];
 
 impl SourceFetch {
@@ -223,7 +223,7 @@ impl SourceFetch {
     pub fn plain_only(plain: reqwest::Client) -> Self {
         Self {
             plain,
-            #[cfg(feature = "impersonation")]
+            #[cfg(all(feature = "impersonation", impersonation_available))]
             impersonate: None,
         }
     }
@@ -232,7 +232,7 @@ impl SourceFetch {
     /// `Err` means the wreq client could not be constructed on this
     /// machine — callers degrade to plain and say so in the logs rather
     /// than failing the run (impersonation is best-effort everywhere).
-    #[cfg(feature = "impersonation")]
+    #[cfg(all(feature = "impersonation", impersonation_available))]
     pub fn with_impersonation(
         plain: reqwest::Client,
         timeout: std::time::Duration,
@@ -255,7 +255,7 @@ impl SourceFetch {
     }
 
     /// True when the lane will attempt impersonation first.
-    #[cfg(feature = "impersonation")]
+    #[cfg(all(feature = "impersonation", impersonation_available))]
     pub fn impersonation_enabled(&self) -> bool {
         self.impersonate.is_some()
     }
@@ -264,7 +264,7 @@ impl SourceFetch {
     /// built with the pool; on impersonation TRANSPORT failure the same
     /// request retries plain and the result is marked `Fetcher::Plain`.
     pub async fn fetch(&self, req: FetchRequest<'_>) -> Result<Fetched, FetchFailure> {
-        #[cfg(feature = "impersonation")]
+        #[cfg(all(feature = "impersonation", impersonation_available))]
         if let Some(client) = &self.impersonate {
             match fetch_with_wreq(client, &req).await {
                 Ok(fetched) => return Ok(with_challenge_flag(fetched)),
@@ -326,7 +326,7 @@ impl SourceFetch {
 /// no host sees one fleet-wide fingerprint. The profile supplies UA +
 /// sec-ch-ua + Accept-Language + header order; nothing is overridden here
 /// except contract-required extra headers and body (ingest POST forms).
-#[cfg(feature = "impersonation")]
+#[cfg(all(feature = "impersonation", impersonation_available))]
 async fn fetch_with_wreq(
     client: &wreq::Client,
     req: &FetchRequest<'_>,
@@ -377,7 +377,7 @@ async fn fetch_with_wreq(
 /// Per-process random seed (boot-time-ish drift between workers and
 /// process restarts): nanos + pid, taken once. This is what makes the
 /// host→profile mapping differ between two volunteers' machines.
-#[cfg(feature = "impersonation")]
+#[cfg(all(feature = "impersonation", impersonation_available))]
 fn process_seed() -> usize {
     static SEED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SEED.get_or_init(|| {
@@ -392,7 +392,7 @@ fn process_seed() -> usize {
 /// Stable per-host in-process fingerprint: FNV-1a over the host+port so
 /// all requests to one source host share an emulation profile within a
 /// run, while different hosts mix across the rotation.
-#[cfg(feature = "impersonation")]
+#[cfg(all(feature = "impersonation", impersonation_available))]
 fn host_fingerprint(url: &str) -> usize {
     let relevant = url
         .split("://")
@@ -548,7 +548,7 @@ mod tests {
     /// Impersonation ON: the wreq client answers a plain-HTTP wiremock
     /// (profiles shape TLS/H2 — over h1 they only set realistic headers)
     /// and the result is marked with the emulation label.
-    #[cfg(feature = "impersonation")]
+    #[cfg(all(feature = "impersonation", impersonation_available))]
     #[tokio::test]
     async fn impersonated_lane_fetches_and_marks_profile() {
         let server = MockServer::start().await;
@@ -577,7 +577,7 @@ mod tests {
 
     /// Same host, same profile within a process; different hosts may
     /// differ. Deterministic fingerprint, stable across calls.
-    #[cfg(feature = "impersonation")]
+    #[cfg(all(feature = "impersonation", impersonation_available))]
     #[test]
     fn host_fingerprint_is_stable_per_host() {
         let a1 = host_fingerprint("https://library.municode.com/tn/franklin");
@@ -592,7 +592,7 @@ mod tests {
 
     /// The rotation list is internally consistent: names aligned, no
     /// duplicates.
-    #[cfg(feature = "impersonation")]
+    #[cfg(all(feature = "impersonation", impersonation_available))]
     #[test]
     fn rotation_profiles_and_names_align() {
         assert_eq!(
@@ -616,7 +616,7 @@ mod tests {
 
     /// Impersonation build failure degrades to a clear Err (caller logs
     /// and continues plain) — never a panic.
-    #[cfg(feature = "impersonation")]
+    #[cfg(all(feature = "impersonation", impersonation_available))]
     #[test]
     fn with_impersonation_returns_result_not_panic() {
         // A 0-second timeout is accepted (odd but valid); the point is the
