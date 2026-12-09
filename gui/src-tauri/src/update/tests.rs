@@ -2535,9 +2535,12 @@ fn release_key_precedence_and_wire_shapes_for_the_ui() {
         Some(pin.as_str()),
         "trimmed"
     );
-    // Pre-ceremony build: no roster anchor either — the channel is off
-    // until BOTH pins are set.
-    assert_eq!(pinned_roster_anchor(), None, "no ceremony → no anchor");
+    // Post-ceremony build (pins landed 2026-12-06): the anchor is baked in —
+    // seq 1 with the roster digest, exactly the ceremony values. The channel
+    // is ON.
+    let anchor = pinned_roster_anchor().expect("ceremony landed → anchor pinned");
+    assert_eq!(anchor.seq, PINNED_ROSTER_SEQ);
+    assert_eq!(anchor.core_digest, PINNED_ROSTER_DIGEST_HEX);
     assert_eq!(PINNED_ROSTER_SEQ, 1, "roster v1 at the ceremony");
     assert_eq!(
         DEFAULT_UPDATE_BASE_URL,
