@@ -42,13 +42,44 @@ pub trait BlobStager: Send + Sync {
 /// Metadata for one stored blob.
 #[derive(Debug, Clone)]
 pub struct StoredBlob {
+    /// The client-composed key (`{prefix}{name}.zst`). Local stagers mirror
+    /// it as a path; the `WorkerStager` strips the lease prefix and sends
+    /// only [`Self::blob_name`].
     pub key: String,
+    /// The blob NAME as stored: `{name}.zst`, verbatim what the coordinator
+    /// saves under its server-derived key. Manifest blob fields declare
+    /// THIS — deriving it from `key`'s tail would re-import prefix defects
+    /// (a no-trailing-slash prefix folds the name onto the target key,
+    /// exactly zor's live failure).
+    pub name: String,
     /// sha256 of the raw (pre-compression) bytes, hex.
     pub raw_sha256: String,
     /// sha256 of the stored (compressed) bytes, hex.
     pub stored_sha256: String,
     pub raw_len: u64,
     pub stored_len: u64,
+}
+
+impl StoredBlob {
+    /// The blob NAME this object was stored under. Manifest blob fields
+    /// (`staged_features_blob`, `evidence_blobs`, forensic `blob_key` notes)
+    /// declare THIS basename, never a client-composed path: storage keys
+    /// are derived server-side from the lease binding (decision A1), so any
+    /// path the client composes is fiction that can never match the
+    /// promoted tree (found live on prod D1 2026-12-08 — every honest
+    /// alt_source submission rejected on exactly that).
+    pub fn blob_name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The basename (final path segment) of a blob-shaped string. The tracker's
+/// upload contract only accepts flat blob names.
+pub fn blob_basename(key: &str) -> &str {
+    match key.rfind('/') {
+        Some(idx) => &key[idx + 1..],
+        None => key,
+    }
 }
 
 /// Compress + upload one blob under `{prefix}{name}.zst`.
@@ -66,12 +97,14 @@ pub async fn put_zstd(
     validate_blob_key(prefix)?;
     let compressed = zstd::bulk::compress(raw, 3)
         .map_err(|e| StageError::BadKey(format!("zstd compression failed: {e}")))?;
-    let key = format!("{prefix}{name}.zst");
+    let blob_name = format!("{name}.zst");
+    let key = format!("{prefix}{blob_name}");
     stager
         .put_object(&key, "application/zstd", compressed.clone())
         .await?;
     Ok(StoredBlob {
         key,
+        name: blob_name,
         raw_sha256: hex::encode(Sha256::digest(raw)),
         stored_sha256: hex::encode(Sha256::digest(&compressed)),
         raw_len: raw.len() as u64,
@@ -876,11 +909,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blob.key, "stage/raw/ingest/x/1/l1/pages/0000.zst");
+        assert_eq!(blob.name, "pages/0000.zst");
         assert_eq!(blob.raw_sha256, hex::encode(Sha256::digest(&raw)));
         let stored = stager.get_object(&blob.key).await.unwrap();
         assert_eq!(hex::encode(Sha256::digest(&stored)), blob.stored_sha256);
         let decompressed = zstd::bulk::decompress(&stored, raw.len() * 2).unwrap();
         assert_eq!(decompressed, raw);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The blob NAME is the composition input ("{name}.zst") — never the
+    // composed key's tail. zor's live prefix had NO trailing slash, so the
+    // key tail re-imports the mangling ("47001probe_report.zst") while the
+    // name the WorkerStager actually sends (composed key minus prefix) is
+    // clean ("probe_report.zst") — that exact name is what the coordinator
+    // stores and what manifests must declare.
+    #[test]
+    fn key_tail_basename_is_mangled_for_separatorless_prefixes() {
+        let composed = "stage/raw/altsource/tn/47001probe_report.zst";
+        assert_eq!(blob_basename(composed), "47001probe_report.zst");
+    }
+
+    #[tokio::test]
+    async fn stored_blob_name_matches_the_worker_upload_name() {
+        let dir = std::env::temp_dir().join(format!("lh-blobname-test-{}", std::process::id()));
+        let stager = LocalStager::new(&dir);
+
+        // zor's contract prefix verbatim: wrong spelling, lowercase target,
+        // no lease segment, no trailing slash.
+        let blob = put_zstd(&stager, "stage/raw/altsource/tn/47001", "probe_report", b"x")
+            .await
+            .unwrap();
+        assert_eq!(blob.key, "stage/raw/altsource/tn/47001probe_report.zst");
+        assert_eq!(blob.blob_name(), "probe_report.zst");
+
+        // A well-formed trailing-slash prefix (SDK grammar: lowercase
+        // alnum/hyphen/slash — note `alt_source`/`TN` shapes can never be
+        // issued, which is why zor's contract spelled the type dir
+        // "altsource"): same declared name, clean key.
+        let blob2 = put_zstd(
+            &stager,
+            "stage/raw/tn/47001/lease-1/",
+            "probe_report",
+            b"x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(blob2.key, "stage/raw/tn/47001/lease-1/probe_report.zst");
+        assert_eq!(blob2.blob_name(), "probe_report.zst");
         let _ = std::fs::remove_dir_all(dir);
     }
 
