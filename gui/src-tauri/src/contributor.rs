@@ -2794,6 +2794,13 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
+    /// Serializes tests that mutate the process-global LH_* staging env
+    /// vars. std::env is per-process state, and the parallel test threads
+    /// raced each other's set/remove — the R2-override assert once ran
+    /// after the defaults test had already removed the vars (observed
+    /// flake). Poison-tolerant: a panicking holder must not wedge the rest.
+    static STAGING_ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn runtime_delta_counts_single_second_ticks() {
         assert_eq!(runtime_delta(10, 11), Some(1));
@@ -2966,6 +2973,9 @@ mod tests {
     /// error.
     #[test]
     fn real_run_staging_defaults_to_worker_through_the_coordinator() {
+        let _env = STAGING_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
         std::env::remove_var("LH_R2_BUCKET");
         std::env::remove_var("LH_R2_ACCESS_KEY_ID");
@@ -2984,6 +2994,9 @@ mod tests {
 
     #[test]
     fn presign_and_r2_env_still_override_the_worker_default() {
+        let _env = STAGING_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         std::env::set_var("LH_UPLOAD_PRESIGN_TEMPLATE", "https://p.test/up/{key}");
         assert!(matches!(
             AppState::staging_from_env("https://coordinator.test"),
@@ -3007,6 +3020,9 @@ mod tests {
 
     #[test]
     fn staging_mode_reports_dry_run_local_and_worker_default() {
+        let _env = STAGING_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         std::env::remove_var("LH_UPLOAD_PRESIGN_TEMPLATE");
         std::env::remove_var("LH_R2_BUCKET");
         std::env::remove_var("LH_R2_ACCESS_KEY_ID");
@@ -3489,24 +3505,53 @@ mod tests {
 
             // 3. Resume restarts polling and reuses the saved identity.
             begin_run(&st).await.expect("resume");
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            assert!(
-                lease_hits() > hits_at_pause,
-                "resume must restart lease polling"
-            );
+            // The loop flips Starting → Running asynchronously, and the
+            // first post-resume lease hit can outlive any fixed sleep
+            // under a loaded runner. Wait for BOTH with a deadline, not a
+            // sleep: pausing during Starting is a silent no-op
+            // (stop_loop refuses while the loop is not Running).
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                if st.phase() == Phase::Running && lease_hits() > hits_at_pause {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    panic!("resume must restart lease polling (phase {:?})", st.phase());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             assert_eq!(
                 register_hits(),
                 1,
                 "resume must reuse the persisted identity, not re-register"
             );
 
-            // Teardown: stop, then unregister the identity locally.
-            let _ = st.pause_user();
-            let deadline = Instant::now() + Duration::from_secs(12);
+            // Teardown: stop, then unregister the identity locally. Pause
+            // is REFUSED while the loop is Starting/Stopping — retry until
+            // it is accepted (a swallowed refusal here left the loop
+            // running and unregister panicked 12 s later; observed flake).
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match st.pause_user() {
+                    Ok(()) => break,
+                    Err(e) if Instant::now() > deadline => {
+                        panic!("teardown pause never settled: {e} (phase {:?})", st.phase())
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+            // Wait for the stop to SETTLE (loop thread flips Stopping →
+            // Paused after its in-flight lease) — unregister refuses while
+            // Stopping. Deadline expiry must panic HERE with the phase, not
+            // fall through to a confusing unregister refusal (observed
+            // flake: a >12 s settle under a loaded runner).
             loop {
                 let p = st.phase();
-                if matches!(p, Phase::Paused | Phase::Idle) || Instant::now() > deadline {
+                if matches!(p, Phase::Paused | Phase::Idle) {
                     break;
+                }
+                if Instant::now() > deadline {
+                    panic!("pause never settled the loop (phase {p:?})");
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }

@@ -712,8 +712,12 @@ async fn api_run_pause(
 /// ALREADY-UNLOCKED browser is its purpose: the console's sign-in page
 /// takes the code as a paste (its CSRF gate refuses cross-origin redeem
 /// fetches by design, so no automatic path exists). It is single-use, 60 s,
-/// and worthless to anyone already holding a CAW session. Operator-side
-/// failure is one uniform 502; the spent code is destroyed either way, so a
+/// and worthless to anyone already holding a CAW session. The deposit
+/// authenticates with the console's OWN local deposit secret (FE-FIX1b:
+/// `Authorization: Bearer <secret>` read from the console config dir at
+/// deposit time) — CAW's own secrets never cross. Operator-side failures
+/// stay one uniform 502 status, with the two secret-shaped refusals
+/// surfacing a NAMED message; the spent code is destroyed either way, so a
 /// retry re-mints fresh and never replays.
 async fn api_operator_handoff(
     State(dash): State<Arc<DashboardState>>,
@@ -730,7 +734,9 @@ async fn api_operator_handoff(
             .into_response();
     };
     let deposit_url = dash.st.operator_bridge.deposit_url();
-    let outcome = operator_bridge::deposit_handoff_code(&deposit_url, &code).await;
+    let secret = operator_bridge::deposit_secret(&dash.st.operator_bridge);
+    let outcome =
+        operator_bridge::deposit_handoff_code(secret.as_deref(), &deposit_url, &code).await;
     // Spent either way: consumed when the console accepted, destroyed when
     // it did not.
     dash.auth.consume_handoff_code(&code, web_auth::now_ms());
@@ -754,14 +760,34 @@ async fn api_operator_handoff(
             }))
             .into_response()
         }
-        Err(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "operator app did not accept the handoff"
-            })),
-        )
-            .into_response(),
+        Err(fail) => {
+            // One uniform 502 status (the surface contract unchanged) — but
+            // the two secret-shaped failures surface a NAMED message so the
+            // operator can act on it ("missing" → run the console once to
+            // generate the file; "mismatched" → the two sides hold different
+            // secrets). The Operator detail is deliberately dropped here:
+            // dial/timeouts stay the generic retryable message. No retry
+            // anywhere — the code was consumed above, a retry re-mints.
+            let error = match fail {
+                operator_bridge::DepositFailure::SecretUnavailable => {
+                    "console deposit secret missing — run the operator console once to generate it"
+                }
+                operator_bridge::DepositFailure::SecretRefused(_) => {
+                    "console deposit secret missing or mismatched"
+                }
+                operator_bridge::DepositFailure::Operator(_) => {
+                    "operator app did not accept the handoff"
+                }
+            };
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": error
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -3265,9 +3291,25 @@ mod tests {
             let body = r.json::<serde_json::Value>().await.expect("body");
             assert_eq!(body["error"], "invalid credentials");
             assert!(!body["error"].as_str().unwrap().contains("wrong-guess"));
+            // The failure recorded a gate on the loopback bucket (peer
+            // IP). Asserted on the store as a plain record-count: the
+            // route stamps failures with its handler-start timestamp, so
+            // a slow Argon2 verify can make the 1 s window look expired
+            // by wall-clock even though the gate was active when the
+            // route checked (observed flake under a loaded runner).
+            assert_eq!(
+                srv.auth.pw_failures("127.0.0.1"),
+                Some(1),
+                "failure recorded on the loopback bucket"
+            );
 
-            // Gate BEFORE verify: a correct password within the growing
-            // delay window is STILL refused (429), with a Retry-After.
+            // Gate BEFORE verify: arm the bucket with a future-stamped
+            // failure — `last_failure_ms` is stored as given, so the gate
+            // is certainly still active when the route checks. A correct
+            // password inside the window is STILL refused (429), with a
+            // Retry-After.
+            srv.auth
+                .pw_record_failure("127.0.0.1", web_auth::now_ms() + 60_000);
             let r = post_password(&srv, "test-dashboard-pw").await;
             assert_eq!(
                 r.status(),
@@ -3294,9 +3336,12 @@ mod tests {
                 .expect("get");
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "bootstrap locked out");
 
-            // After the 1 s delay window elapses, the correct password
-            // mints a session.
-            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            // After the delay window elapses, the correct password mints
+            // a session. Re-arm with a failure stamped 10 s in the past —
+            // the wait has long since run out — deterministic instead of
+            // sleeping past a real 1 s window.
+            srv.auth
+                .pw_record_failure("127.0.0.1", web_auth::now_ms().saturating_sub(10_000));
             let r = post_password(&srv, "test-dashboard-pw").await;
             assert_eq!(r.status(), StatusCode::OK, "correct password accepted");
             let body: serde_json::Value = r.json().await.expect("body");
@@ -3381,7 +3426,19 @@ mod tests {
             )
             .await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "alice wrong password");
-            // alice's correct attempt sits inside her own gate…
+            // Her bucket recorded the failure (plain record-count assert —
+            // the route stamps failures with its handler-start timestamp,
+            // so wall-clock pw_wait can look expired even though the gate
+            // was active when the route checked).
+            assert_eq!(
+                srv.auth.pw_failures("ts:alice@example.com"),
+                Some(1),
+                "alice's failure recorded on her own bucket"
+            );
+            // Arm her bucket with a future-stamped failure so her correct
+            // attempt is certainly inside her own gate…
+            srv.auth
+                .pw_record_failure("ts:alice@example.com", web_auth::now_ms() + 60_000);
             let r = post_as(
                 Some("alice@example.com".to_string()),
                 serve_host.clone(),
@@ -3438,6 +3495,10 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
                 "loopback client wrong password"
             );
+            // Arm the shared loopback bucket with a future-stamped failure
+            // so the gate is certainly still active…
+            srv.auth
+                .pw_record_failure("127.0.0.1", web_auth::now_ms() + 60_000);
             // …and dave's forged identity does NOT give him a fresh
             // bucket — the socket address still gates him.
             let r = post_as(
@@ -4418,6 +4479,13 @@ mod tests {
             None,
         ));
         st.operator_bridge.set_deposit_url(&fx.handoff_url);
+        // FE-FIX1b: arm the deposit secret on BOTH sides — the fixture
+        // console expects `Bearer <secret>` on every deposit and the CAW
+        // state override supplies it (test builds never read the real
+        // config dir). Same runtime-generated token, like the real machine.
+        let secret = fixture_deposit_secret();
+        fx.set_deposit_secret(&secret);
+        st.operator_bridge.set_deposit_secret(Some(&secret));
         // spawn_server is async; block_on at the call site keeps this helper
         // sync so tests can destructure all three values at once.
         let srv = tauri::async_runtime::block_on(spawn_server(st, vec![], ""));
@@ -4480,6 +4548,11 @@ mod tests {
         // The probe must aim at the FIXTURE console, not the production
         // loopback const (nothing listens there in tests).
         st.operator_bridge.set_probe_url(&fx.readiness_url);
+        // FE-FIX1b: arm the deposit secret on both sides so the deposits
+        // pass the console's bearer gate (this test targets the URL choice).
+        let secret = fixture_deposit_secret();
+        fx.set_deposit_secret(&secret);
+        st.operator_bridge.set_deposit_secret(Some(&secret));
         tauri::async_runtime::block_on(async move {
             // Probe cycle stores the console's advertised public URL.
             crate::operator_bridge::refresh(&st).await;
@@ -4547,6 +4620,12 @@ mod tests {
         ));
         st.operator_bridge
             .set_deposit_url(&format!("{base}/bridge/handoff"));
+        // The console is DOWN, not the credential: arm a secret on the CAW
+        // side so this leg exercises the dial failure (the generic operator
+        // message), not the fail-closed secret refusal that would otherwise
+        // preempt it.
+        st.operator_bridge
+            .set_deposit_secret(Some(&fixture_deposit_secret()));
         let srv = tauri::async_runtime::block_on(spawn_server(st, vec![], ""));
         tauri::async_runtime::block_on(async move {
             let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
@@ -4648,6 +4727,85 @@ mod tests {
             // side until its own route consumed it (both consumed now).
             assert!(!srv.auth.consume_handoff_code(&code1, web_auth::now_ms()));
             assert!(!srv.auth.consume_handoff_code(&code2, web_auth::now_ms()));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Runtime-generated 64-hex deposit-secret stand-in — the same shape
+    /// the console's real `handoff-deposit.secret` file holds (one line of
+    /// 64 lowercase hex). NEVER a source literal, never logged; each call
+    /// mints a fresh token so tests can hold genuinely different secrets.
+    fn fixture_deposit_secret() -> String {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b).expect("CSPRNG");
+        hex::encode(b)
+    }
+
+    #[test]
+    fn operator_handoff_secret_failures_name_the_deposit_secret_without_retrying() {
+        let dir = std::env::temp_dir().join(format!("lhc-webdash-handoff-secret-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use crate::operator_bridge::fixture::FixtureOperator;
+        let fx = FixtureOperator::spawn(
+            r#"{"app":"lh-operator-console","bearer_configured":true,"account_id_configured":true,"db_ids_configured":true,"dry_run":false}"#,
+        );
+        let mut settings = dash_settings("http://127.0.0.1:1");
+        settings.web_dashboard_enabled = true;
+        let st = Arc::new(contributor::AppState::new(dir.clone(), settings, None));
+        st.operator_bridge.set_deposit_url(&fx.handoff_url);
+        // The console expects ONE secret; CAW holds a DIFFERENT one —
+        // the deposit will be refused 403 exactly once.
+        let console_secret = fixture_deposit_secret();
+        fx.set_deposit_secret(&console_secret);
+        st.operator_bridge
+            .set_deposit_secret(Some(&fixture_deposit_secret()));
+        // Keep a state handle: the second leg flips the override to None
+        // (machine with no readable secret).
+        let srv = tauri::async_runtime::block_on(spawn_server(st.clone(), vec![], ""));
+        tauri::async_runtime::block_on(async move {
+            let (session, _) = srv.auth.mint_session(now_ms() as u64).expect("session");
+            let origin = loopback_origin(srv.port);
+
+            // Leg A — mismatched secret: 502 with a NAMED message so the
+            // operator can act ("the two sides hold different secrets"),
+            // NOT the generic retryable operator text.
+            let r = handoff_post(&srv, Some(&origin), Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+            let v: serde_json::Value =
+                serde_json::from_str(&r.text().await.expect("body")).expect("json");
+            assert_eq!(
+                v["error"], "console deposit secret missing or mismatched",
+                "the refusal is named, not the generic operator message"
+            );
+            assert_eq!(
+                fx.deposit_requests().len(),
+                1,
+                "exactly one attempt — no retry loop on a secret refusal"
+            );
+            // The refused attempt still consumed its code on this side.
+            let code = fx.deposit_requests()[0].code().expect("deposited");
+            assert!(
+                !srv.auth.consume_handoff_code(&code, web_auth::now_ms()),
+                "code spent even on refusal — a retry re-mints, never replays"
+            );
+
+            // Leg B — no readable secret on the CAW side: fail closed
+            // BEFORE the wire, with the distinct "missing" message.
+            st.operator_bridge.set_deposit_secret(None);
+            let r = handoff_post(&srv, Some(&origin), Some(&session)).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+            let v: serde_json::Value =
+                serde_json::from_str(&r.text().await.expect("body")).expect("json");
+            assert_eq!(
+                v["error"],
+                "console deposit secret missing — run the operator console once to generate it"
+            );
+            assert_eq!(
+                fx.deposit_requests().len(),
+                1,
+                "no wire traffic without a readable secret"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         });

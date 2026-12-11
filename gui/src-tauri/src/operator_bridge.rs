@@ -32,6 +32,7 @@
 //! the webview's `get_status` invoke — so the desktop UI can surface it
 //! later without any new wiring.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -208,6 +209,13 @@ pub(crate) struct BridgeState {
     /// OP-WEB-2 deposit endpoint (the const in production; the fixture's
     /// ephemeral port in tests). Never user-configurable.
     deposit_url: Mutex<String>,
+    /// Test-only deposit-secret override (FE-FIX1b): tests NEVER read the
+    /// real console config dir, so a set override is the only secret source
+    /// a test build will use; `None` simulates a machine with no readable
+    /// secret (the deposit fails closed before any wire traffic). Never
+    /// compiled outside `#[cfg(test)]`.
+    #[cfg(test)]
+    deposit_secret: Mutex<Option<String>>,
 }
 
 impl BridgeState {
@@ -218,6 +226,8 @@ impl BridgeState {
             probing: AtomicBool::new(false),
             url: Mutex::new(READINESS_URL.to_string()),
             deposit_url: Mutex::new(DEPOSIT_URL.to_string()),
+            #[cfg(test)]
+            deposit_secret: Mutex::new(None),
         }
     }
 
@@ -251,6 +261,22 @@ impl BridgeState {
     #[cfg(test)]
     pub(crate) fn set_deposit_url(&self, url: &str) {
         *guard(&self.deposit_url) = url.to_string();
+    }
+
+    /// Test-only: set (`Some`) or clear (`None`) the deposit secret this
+    /// state will present. The value lives only in memory and is never
+    /// logged; tests generate it at runtime (never a fixture literal).
+    #[cfg(test)]
+    pub(crate) fn set_deposit_secret(&self, secret: Option<&str>) {
+        *guard(&self.deposit_secret) = secret.map(str::to_owned);
+    }
+
+    /// Test-only read-back for `deposit_secret` (FE-FIX1b): the override,
+    /// when one is set. In test builds the override is the ONLY source —
+    /// `None` means "no readable secret", not "read the real config dir".
+    #[cfg(test)]
+    fn deposit_secret_override(&self) -> Option<String> {
+        guard(&self.deposit_secret).clone()
     }
 }
 
@@ -324,44 +350,144 @@ struct DepositAck {
     ok: bool,
 }
 
-/// Deposit a single-use handoff code with the console (OP-WEB-2,
-/// POST /bridge/handoff). The code is the ONLY payload — no bearer, no PEM,
-/// no session material ever rides this request (brokered-handoff doctrine:
-/// the console knows nothing about CAW's secrets; the code's only power is
-/// minting a console-side session). The console's CSRF gate demands an
-/// Origin header + application/json on every POST, so this client sends the
-/// console's loopback origin explicitly. Every failure — off-contract URL,
-/// refused connection, timeout, non-2xx, ack that isn't `{"ok":true}` — is
-/// one Err; the route maps all of them to one uniform 502 (failure shapes
-/// are not the dashboard's business, same silent-degradation doctrine as
-/// the probe).
-pub(crate) async fn deposit_handoff_code(raw_url: &str, code: &str) -> Result<(), String> {
+/// FE-FIX1b — the console's deposit-secret file, inside the console config
+/// dir (`handoff-deposit.secret`; `web_authn::DEPOSIT_SECRET_FILE` on the
+/// console side). One line of 64 lowercase hex chars (32 CSPRNG bytes) plus
+/// a trailing newline; readers TRIM. Created 0600 by the console's first
+/// run and never rotated while the file exists, so a reader that trims and
+/// presents the line as the Bearer credential stays in sync with the
+/// console's constant-time comparison. NEVER logged, echoed, or stored
+/// anywhere outside this read.
+const DEPOSIT_SECRET_FILE: &str = "handoff-deposit.secret";
+
+/// How one deposit attempt failed. The route maps the two secret-shaped
+/// variants to a NAMED GUI message (the operator can act on "console
+/// deposit secret missing / mismatched") and keeps `Operator` as the one
+/// uniform, deliberately vague failure. No variant ever carries the secret
+/// itself, and no failure retries: the route consumes the code either way,
+/// so a retry re-mints fresh and never replays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DepositFailure {
+    /// The secret file is missing or unreadable on this machine — no
+    /// Authorization header could be built and NOTHING reached the wire.
+    /// (The console's first run generates it; run the console once.)
+    SecretUnavailable,
+    /// The console refused the presented credential (401/403): the deposit
+    /// secret is missing or mismatched between the two sides. Exactly one
+    /// attempt was made — never a retry loop. The carried status is the
+    /// HTTP status the console answered, for tests only.
+    SecretRefused(u16),
+    /// Console unreachable / timed out / answered another non-2xx / ack
+    /// wasn't `{"ok":true}` — one opaque operator-side failure. The detail
+    /// string exists for tests; it never surfaces and is never logged.
+    Operator(String),
+}
+
+/// The console config dir, resolved the same way the console resolves its
+/// own (`directories::ProjectDirs::from("org", "societus",
+/// "lh-operator-console")` — `~/.config/lh-operator-console` on the default
+/// desktop). The SAME crate and major the console compiles
+/// (`directories = "5.0"`) is a correctness requirement, not style: the
+/// 6.x era moved Windows `config_dir` from RoamingAppData to LocalAppData,
+/// and the two readers must land on ONE identical path on every OS.
+/// `None` (no resolvable config dir) reads as no secret — the deposit
+/// fails closed, it never guesses a path.
+fn console_config_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("org", "societus", "lh-operator-console")
+        .map(|dirs| dirs.config_dir().to_path_buf())
+}
+
+/// Read a deposit-secret file inside `dir`: readers TRIM (the console
+/// writes one hex line + `\n`), and an empty or missing file is `None` —
+/// the deposit fails closed rather than sending an empty bearer. The value
+/// is never logged here or anywhere downstream.
+fn read_deposit_secret_in(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(DEPOSIT_SECRET_FILE)).ok()?;
+    let token = text.trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+/// The secret THIS deposit presents (test builds): the per-state override
+/// is the ONLY source — tests never read the real config dir, so a `None`
+/// override simulates a machine with no readable secret.
+#[cfg(test)]
+pub(crate) fn deposit_secret(st: &BridgeState) -> Option<String> {
+    st.deposit_secret_override()
+}
+
+/// The secret THIS deposit presents (production): read AT DEPOSIT TIME from
+/// the console config dir, so a console first-run that generates the file
+/// between attempts is picked up on the next deposit without a restart.
+#[cfg(not(test))]
+pub(crate) fn deposit_secret(_st: &BridgeState) -> Option<String> {
+    console_config_dir().and_then(|dir| read_deposit_secret_in(&dir))
+}
+
+/// Deposit a single-use handoff code with the console (OP-WEB-2 as amended
+/// by FE-FIX1b, POST /bridge/handoff). The code is the only BODY payload —
+/// no CAW bearer, no PEM, no session material ever rides this request
+/// (brokered-handoff doctrine: the console knows nothing about CAW's
+/// secrets). The ONE credential on the wire is the console's OWN local
+/// deposit secret, resolved at deposit time and sent as
+/// `Authorization: Bearer <secret>` — the console compares it
+/// constant-time against `handoff-deposit.secret` and refuses every
+/// deposit without it. The readiness probe stays credential-free; this
+/// header rides the deposit POST ONLY.
+///
+/// `secret: None` fails closed BEFORE any wire traffic
+/// ([`DepositFailure::SecretUnavailable`]). A 401/403 answer is
+/// [`DepositFailure::SecretRefused`] — exactly one attempt, never retried
+/// (the route consumes the code either way; a retry re-mints fresh). Every
+/// other failure is [`DepositFailure::Operator`].
+pub(crate) async fn deposit_handoff_code(
+    secret: Option<&str>,
+    raw_url: &str,
+    code: &str,
+) -> Result<(), DepositFailure> {
     // Same sanitizer the probe uses: parse into Url by value, accept only
     // http-on-127.0.0.1 — the explicit scheme check is what keeps scanner
     // cleartext rules and off-loopback drift both impossible.
-    let url = loopback_url(raw_url).ok_or_else(|| "deposit url off-contract".to_string())?;
+    let url = loopback_url(raw_url)
+        .ok_or_else(|| DepositFailure::Operator("deposit url off-contract".to_string()))?;
+    // Fail closed before dialing: a deposit without the credential is a
+    // guaranteed console refusal, and naming it here keeps the GUI message
+    // honest (the console was never contacted — nothing to retry against).
+    let secret = secret.ok_or(DepositFailure::SecretUnavailable)?;
     let client = reqwest::Client::builder()
         .timeout(DEPOSIT_TIMEOUT)
         .build()
-        .map_err(|e| format!("client build failed: {e}"))?;
+        .map_err(|e| DepositFailure::Operator(format!("client build failed: {e}")))?;
     let resp = client
         .post(url)
         .header(reqwest::header::ORIGIN, CONSOLE_ORIGIN)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {secret}"))
         .json(&serde_json::json!({ "code": code }))
         .send()
         .await
-        .map_err(|e| format!("operator app unreachable: {e}"))?;
+        .map_err(|e| DepositFailure::Operator(format!("operator app unreachable: {e}")))?;
     let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        // The console refused the credential: one attempt, no retry, and
+        // the refusal body (which never contains the secret) is dropped.
+        return Err(DepositFailure::SecretRefused(status.as_u16()));
+    }
     if !status.is_success() {
-        return Err(format!("operator app rejected the deposit (HTTP {status})"));
+        return Err(DepositFailure::Operator(format!(
+            "operator app rejected the deposit (HTTP {status})"
+        )));
     }
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("unreadable deposit response: {e}"))?;
+        .map_err(|e| DepositFailure::Operator(format!("unreadable deposit response: {e}")))?;
     match serde_json::from_str::<DepositAck>(&body) {
         Ok(ack) if ack.ok => Ok(()),
-        _ => Err("operator app did not confirm the deposit".to_string()),
+        _ => Err(DepositFailure::Operator(
+            "operator app did not confirm the deposit".to_string(),
+        )),
     }
 }
 
@@ -378,12 +504,18 @@ pub(crate) mod fixture {
     use std::sync::{Arc, Mutex, PoisonError};
 
     /// One observed POST /bridge/handoff request, accepted or not — the
-    /// wire-level evidence route tests assert against (origin/content-type
-    /// fidelity, deposited code, "nothing reached the console").
+    /// wire-level evidence route tests assert against (origin/content-type/
+    /// authorization fidelity, deposited code, "nothing reached the
+    /// console").
     #[derive(Clone, Debug)]
     pub(crate) struct DepositRecord {
         pub origin: Option<String>,
         pub content_type: Option<String>,
+        /// FE-FIX1b: the raw Authorization header as presented (`Bearer
+        /// <token>` when the client sent one). The fixture records it so
+        /// tests can prove the deposit secret rides the wire — the value
+        /// itself is a runtime-generated test token, never a real secret.
+        pub authorization: Option<String>,
         pub body: String,
     }
 
@@ -411,6 +543,12 @@ pub(crate) mod fixture {
         /// The success-ack payload (default `{"ok":true}`; tests can swap a
         /// malformed or `{"ok":false}` ack to exercise the strict parse).
         deposit_ack: Arc<Mutex<String>>,
+        /// FE-FIX1b: the deposit secret this stand-in console EXPECTS
+        /// (`Bearer <secret>` required on every deposit, like the real
+        /// console's constant-time compare). Fail-closed: while unset, every
+        /// deposit is refused 403 — tests that want an accepted deposit set
+        /// both sides to the SAME runtime-generated token.
+        deposit_secret: Arc<Mutex<Option<String>>>,
         deposits: Arc<Mutex<Vec<DepositRecord>>>,
         /// Dropping the struct closes the port; the accept loop sees the
         /// closed listener and exits (no orphan thread).
@@ -420,7 +558,9 @@ pub(crate) mod fixture {
     impl FixtureOperator {
         /// Spawn a console stand-in answering `GET /readiness` with `body`
         /// and `POST /bridge/handoff` per the OP-WEB-2 contract (Origin +
-        /// JSON gates, `{"code": …}` body, `{"ok":true}` ack).
+        /// JSON gates, FE-FIX1b deposit-secret bearer, `{"code": …}` body,
+        /// `{"ok":true}` ack). Deposits stay REFUSED (403) until
+        /// [`Self::set_deposit_secret`] arms the expected token.
         pub(crate) fn spawn(body: &str) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("fixture bind");
             let base = format!("http://{}", listener.local_addr().expect("fixture addr"));
@@ -430,11 +570,13 @@ pub(crate) mod fixture {
             let readiness_status = Arc::new(AtomicU16::new(200));
             let deposit_status = Arc::new(AtomicU16::new(200));
             let deposit_ack = Arc::new(Mutex::new(r#"{"ok":true}"#.to_string()));
+            let deposit_secret = Arc::new(Mutex::new(None));
             let deposits = Arc::new(Mutex::new(Vec::new()));
             let inner_body = Arc::clone(&readiness_body);
             let inner_status = Arc::clone(&readiness_status);
             let inner_deposit_status = Arc::clone(&deposit_status);
             let inner_deposit_ack = Arc::clone(&deposit_ack);
+            let inner_deposit_secret = Arc::clone(&deposit_secret);
             let inner_deposits = Arc::clone(&deposits);
             let sock = listener.try_clone().expect("fixture clone");
             std::thread::spawn(move || loop {
@@ -504,11 +646,13 @@ pub(crate) mod fixture {
                         .push(DepositRecord {
                             origin: headers.get("origin").cloned(),
                             content_type: headers.get("content-type").cloned(),
+                            authorization: headers.get("authorization").cloned(),
                             body: body_text.clone(),
                         });
-                    // Byte-level OP-WEB-2 contract, same refusals the real
-                    // console serves (403/415/400) — our client must pass
-                    // them the way the console's browser surface does.
+                    // Byte-level OP-WEB-2 contract as amended by FE-FIX1b,
+                    // same refusals the real console serves (403/415/400) —
+                    // our client must pass them the way the console's
+                    // browser surface does, plus the deposit-secret bearer.
                     let origin_ok = headers
                         .get("origin")
                         .map(|o| o == "http://127.0.0.1:8421")
@@ -516,6 +660,15 @@ pub(crate) mod fixture {
                     let ct_ok = headers
                         .get("content-type")
                         .map(|c| c.split(';').next().unwrap_or("").trim() == "application/json")
+                        .unwrap_or(false);
+                    let expected = inner_deposit_secret
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let bearer_ok = expected
+                        .as_deref()
+                        .zip(headers.get("authorization").map(String::as_str))
+                        .map(|(want, got)| got == format!("Bearer {want}"))
                         .unwrap_or(false);
                     let code_ok = serde_json::from_str::<serde_json::Value>(&body_text)
                         .ok()
@@ -532,6 +685,15 @@ pub(crate) mod fixture {
                         (
                             415,
                             r#"{"ok":false,"error":"application/json body required"}"#.to_string(),
+                        )
+                    } else if !bearer_ok {
+                        // Console-shaped deposit-secret refusal: the token
+                        // is missing or wrong (the fixture stand-in has no
+                        // secret configured = the same refusal, fail-closed).
+                        (
+                            403,
+                            r#"{"ok":false,"error":"deposit secret missing or mismatched"}"#
+                                .to_string(),
                         )
                     } else if !code_ok {
                         (400, r#"{"ok":false,"error":"malformed code"}"#.to_string())
@@ -574,6 +736,7 @@ pub(crate) mod fixture {
                 readiness_status,
                 deposit_status,
                 deposit_ack,
+                deposit_secret,
                 deposits,
                 _listener: listener,
             }
@@ -604,6 +767,17 @@ pub(crate) mod fixture {
                 .deposit_ack
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = body.to_string();
+        }
+
+        /// FE-FIX1b: arm the deposit secret this stand-in console expects
+        /// (`Bearer <secret>` required, mirroring the real console). Until
+        /// called, every deposit is refused 403. The value is a
+        /// runtime-generated test token — never a real secret, never logged.
+        pub(crate) fn set_deposit_secret(&self, secret: &str) {
+            *self
+                .deposit_secret
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(secret.to_string());
         }
 
         /// Every deposit request the fixture has observed (accepted or
@@ -962,31 +1136,41 @@ mod tests {
         assert_eq!(CONSOLE_URL, format!("{CONSOLE_ORIGIN}/"));
     }
 
+    /// Runtime-generated 64-hex stand-in for the console's deposit secret —
+    /// the same shape the real file holds (one line, 64 lowercase hex).
+    /// NEVER a source literal: real secrets live only on the machine.
+    fn test_deposit_secret() -> String {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b).expect("CSPRNG");
+        hex::encode(b)
+    }
+
     #[test]
     fn deposit_rejects_off_contract_urls() {
         tauri::async_runtime::block_on(async {
-            assert!(
-                deposit_handoff_code("https://127.0.0.1:8421/bridge/handoff", "c")
-                    .await
-                    .is_err(),
-                "https off-contract"
-            );
-            assert!(
-                deposit_handoff_code("http://10.1.2.3:8421/bridge/handoff", "c")
-                    .await
-                    .is_err(),
-                "non-loopback refused"
-            );
-            assert!(
-                deposit_handoff_code("http://localhost:8421/bridge/handoff", "c")
-                    .await
-                    .is_err(),
-                "localhost alias refused"
-            );
-            assert!(
-                deposit_handoff_code("not a url", "c").await.is_err(),
-                "garbage refused"
-            );
+            for (raw, why) in [
+                (
+                    "https://127.0.0.1:8421/bridge/handoff",
+                    "https off-contract",
+                ),
+                (
+                    "http://10.1.2.3:8421/bridge/handoff",
+                    "non-loopback refused",
+                ),
+                (
+                    "http://localhost:8421/bridge/handoff",
+                    "localhost alias refused",
+                ),
+                ("not a url", "garbage refused"),
+            ] {
+                assert!(
+                    matches!(
+                        deposit_handoff_code(None, raw, "c").await,
+                        Err(DepositFailure::Operator(_))
+                    ),
+                    "{why}: {raw}"
+                );
+            }
         });
     }
 
@@ -994,8 +1178,10 @@ mod tests {
     fn deposit_success_carries_origin_json_and_the_code_only() {
         tauri::async_runtime::block_on(async {
             let fx = fixture::FixtureOperator::spawn(READY_BODY);
+            let secret = test_deposit_secret();
+            fx.set_deposit_secret(&secret);
             let code = "ab".repeat(32);
-            deposit_handoff_code(&fx.handoff_url, &code)
+            deposit_handoff_code(Some(&secret), &fx.handoff_url, &code)
                 .await
                 .expect("deposit succeeds");
             let reqs = fx.deposit_requests();
@@ -1005,13 +1191,20 @@ mod tests {
                 Some(CONSOLE_ORIGIN),
                 "the console's CSRF gate demands this exact loopback origin"
             );
+            assert_eq!(
+                reqs[0].authorization.as_deref(),
+                Some(format!("Bearer {secret}").as_str()),
+                "FE-FIX1b: the console's own deposit secret rides as the Bearer credential"
+            );
             let ct = reqs[0].content_type.as_deref().unwrap_or("");
             assert!(
                 ct.split(';').next().unwrap_or("").trim() == "application/json",
                 "JSON content type on the wire: {ct}"
             );
             assert_eq!(reqs[0].code().as_deref(), Some(code.as_str()));
-            // The body is exactly the code — no bearer, no PEM, no extras.
+            // The body is exactly the code — no CAW bearer, no PEM, no
+            // extras; the only credential is the console's own secret in
+            // the header, asserted above.
             let parsed: serde_json::Value =
                 serde_json::from_str(&reqs[0].body).expect("deposit body parses");
             let keys = parsed
@@ -1027,7 +1220,10 @@ mod tests {
     #[test]
     fn deposit_failure_is_one_err_in_every_leg() {
         tauri::async_runtime::block_on(async {
-            // Connection refused (console down): bind, drop, confirm.
+            // Connection refused (console down): bind, drop, confirm. The
+            // secret is armed on both sides so the leg tests the DIAL, not
+            // the credential.
+            let secret = test_deposit_secret();
             let (base, listener) = {
                 let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
                 let base = format!("http://{}", l.local_addr().expect("addr"));
@@ -1041,38 +1237,53 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert!(
-                deposit_handoff_code(&format!("{base}/bridge/handoff"), "code")
-                    .await
-                    .is_err(),
-                "refused console reads as failure"
+                matches!(
+                    deposit_handoff_code(Some(&secret), &format!("{base}/bridge/handoff"), "code")
+                        .await,
+                    Err(DepositFailure::Operator(_))
+                ),
+                "refused console reads as an operator-shaped failure"
             );
 
-            // Console up but refusing (non-2xx): same one-Err surface.
+            // Console up but refusing (non-2xx past the credential gate):
+            // same one-Err surface. The bearer must PASS here (fixture
+            // secret armed, matching token) so the forced 503 is what's
+            // exercised, not the 403 that would otherwise preempt it.
             let fx = fixture::FixtureOperator::spawn(READY_BODY);
+            fx.set_deposit_secret(&secret);
             fx.set_deposit_status(503);
             assert!(
-                deposit_handoff_code(&fx.handoff_url, "code").await.is_err(),
-                "console rejection reads as failure"
+                matches!(
+                    deposit_handoff_code(Some(&secret), &fx.handoff_url, "code").await,
+                    Err(DepositFailure::Operator(_))
+                ),
+                "console rejection reads as an operator-shaped failure"
             );
 
             // HTTP 200 but the ack isn't {"ok":true}: strict parse fails.
             fx.set_deposit_status(200);
             fx.set_deposit_ack(r#"{"ok":false}"#);
             assert!(
-                deposit_handoff_code(&fx.handoff_url, "code").await.is_err(),
-                "ok:false ack reads as failure"
+                matches!(
+                    deposit_handoff_code(Some(&secret), &fx.handoff_url, "code").await,
+                    Err(DepositFailure::Operator(_))
+                ),
+                "ok:false ack reads as an operator-shaped failure"
             );
             fx.set_deposit_ack("not json at all");
             assert!(
-                deposit_handoff_code(&fx.handoff_url, "code").await.is_err(),
-                "malformed ack reads as failure"
+                matches!(
+                    deposit_handoff_code(Some(&secret), &fx.handoff_url, "code").await,
+                    Err(DepositFailure::Operator(_))
+                ),
+                "malformed ack reads as an operator-shaped failure"
             );
 
             // CSRF: our client always sends the Origin — a fixture that
             // refuses POSTs without it would 403 every deposit. Recorded
             // origins prove the header rides the wire.
             fx.set_deposit_ack(r#"{"ok":true}"#);
-            deposit_handoff_code(&fx.handoff_url, "code")
+            deposit_handoff_code(Some(&secret), &fx.handoff_url, "code")
                 .await
                 .expect("back to success");
             assert_eq!(
@@ -1084,5 +1295,115 @@ mod tests {
                 Some(CONSOLE_ORIGIN)
             );
         });
+    }
+
+    #[test]
+    fn deposit_without_a_readable_secret_fails_closed_before_the_wire() {
+        tauri::async_runtime::block_on(async {
+            // The console HAS a secret (first-run generated it) — but this
+            // machine has none readable (None = no secret file). The deposit
+            // must refuse LOCALLY: nothing reaches the console at all.
+            let fx = fixture::FixtureOperator::spawn(READY_BODY);
+            fx.set_deposit_secret(&test_deposit_secret());
+            assert!(
+                matches!(
+                    deposit_handoff_code(None, &fx.handoff_url, "code").await,
+                    Err(DepositFailure::SecretUnavailable)
+                ),
+                "missing local secret is its own named failure"
+            );
+            assert!(
+                fx.deposit_requests().is_empty(),
+                "fail closed: no wire traffic without a credential"
+            );
+        });
+    }
+
+    #[test]
+    fn deposit_with_a_refused_bearer_is_one_named_err_and_never_retried() {
+        tauri::async_runtime::block_on(async {
+            let secret = test_deposit_secret();
+            // Leg A: this machine presents the WRONG secret — the console
+            // refuses once, and the client reports the refusal as a NAMED
+            // failure without any retry loop.
+            let fx = fixture::FixtureOperator::spawn(READY_BODY);
+            fx.set_deposit_secret(&secret);
+            let wrong = test_deposit_secret();
+            assert!(
+                matches!(
+                    deposit_handoff_code(Some(&wrong), &fx.handoff_url, "code").await,
+                    Err(DepositFailure::SecretRefused(403))
+                ),
+                "mismatched credential is its own named failure"
+            );
+            assert_eq!(
+                fx.deposit_requests().len(),
+                1,
+                "exactly one attempt — never a retry loop"
+            );
+            // And the console never even saw the right secret on that wire.
+            let rec = &fx.deposit_requests()[0];
+            assert_ne!(
+                rec.authorization.as_deref(),
+                Some(format!("Bearer {secret}").as_str())
+            );
+
+            // Leg B: the console has NO secret configured — every presented
+            // token is refused, same named failure, still one attempt.
+            let fx2 = fixture::FixtureOperator::spawn(READY_BODY);
+            assert!(
+                matches!(
+                    deposit_handoff_code(Some(&secret), &fx2.handoff_url, "code").await,
+                    Err(DepositFailure::SecretRefused(403))
+                ),
+                "unconfigured console refuses every credential"
+            );
+            assert_eq!(fx2.deposit_requests().len(), 1, "one attempt, no retry");
+        });
+    }
+
+    #[test]
+    fn read_deposit_secret_trims_one_line_and_refuses_empty_or_missing() {
+        // Temp dir under the OS temp root — NEVER the real console config
+        // dir (tests must not depend on, read, or mutate the operator's
+        // machine state).
+        let dir = std::env::temp_dir().join(format!("lhc-opbridge-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join(DEPOSIT_SECRET_FILE);
+        let secret = test_deposit_secret();
+        // Missing file → None (fail closed).
+        assert_eq!(read_deposit_secret_in(&dir), None);
+        // Empty file → None (never an empty bearer).
+        std::fs::write(&file, "").expect("write");
+        assert_eq!(read_deposit_secret_in(&dir), None);
+        // Whitespace-only → None.
+        std::fs::write(&file, "   \n\t\n").expect("write");
+        assert_eq!(read_deposit_secret_in(&dir), None);
+        // The console's exact on-disk shape: one line + trailing newline.
+        std::fs::write(&file, format!("{secret}\n")).expect("write");
+        assert_eq!(
+            read_deposit_secret_in(&dir),
+            Some(secret.clone()),
+            "trailing newline is trimmed"
+        );
+        // Reader-side tolerance: surrounding whitespace also trims.
+        std::fs::write(&file, format!("  {secret}  \n")).expect("write");
+        assert_eq!(read_deposit_secret_in(&dir), Some(secret));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn console_config_dir_resolves_the_console_directory() {
+        // The path MUST match the console's own resolution (same dirs
+        // query, same app identity) — the two readers land on one file.
+        if let Some(dir) = console_config_dir() {
+            assert_eq!(
+                dir.file_name().and_then(|n| n.to_str()),
+                Some("lh-operator-console"),
+                "config dir basename mirrors the console's identity: {dir:?}"
+            );
+        }
+        // A None (no resolvable config dir on this platform) is tolerated:
+        // the deposit reads it as "no secret" and fails closed.
     }
 }

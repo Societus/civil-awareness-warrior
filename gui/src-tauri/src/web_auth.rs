@@ -936,6 +936,21 @@ impl AuthStore {
     pub(crate) fn pw_sources_len(&self) -> usize {
         self.pw_gate.lock().map(|t| t.len()).unwrap_or(0)
     }
+
+    /// Test-only: the recorded consecutive-failure count for `source`
+    /// (None when the source has no record). Route tests use this instead
+    /// of pw_wait: the password route records failures with the timestamp
+    /// captured at handler start, so a slow Argon2 verify can make the 1 s
+    /// window LOOK expired by wall-clock even though the gate was active
+    /// when the route checked (observed flake under a loaded runner).
+    #[cfg(test)]
+    pub(crate) fn pw_failures(&self, source: &str) -> Option<u32> {
+        self.pw_gate
+            .lock()
+            .ok()?
+            .get(source)
+            .map(|r| r.consecutive_failures)
+    }
 }
 
 /// Growing delay: 1 s after the first failure, then doubling, capped.

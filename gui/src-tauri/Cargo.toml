@@ -78,6 +78,14 @@ base64 = "0.23"
 # chrono).
 ed25519-dalek = { version = "2" }
 hex = "0.4"
+# Operator-bridge deposit secret (CAW-BRIDGE-2 / FE-FIX1b): the console's
+# `handoff-deposit.secret` is read from the console config dir. The SAME
+# crate the console resolves it with (directories::ProjectDirs) at the
+# SAME major (5.x) is a correctness requirement, not style: the 6.x era of
+# dirs/directories moved Windows `config_dir` from RoamingAppData to
+# LocalAppData, and the two readers must resolve one identical path on
+# every OS or every deposit refuses.
+directories = "5.0"
 
 [target.'cfg(windows)'.dependencies]
 # "Can I AI?" Windows probe half: DXGI DedicatedVideoMemory + GlobalMemoryStatusEx.
