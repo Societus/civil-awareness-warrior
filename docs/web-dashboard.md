@@ -52,7 +52,15 @@ Doctrine first: **each host is its own site.** `tailscale serve` fronts the loop
    tailscale serve --bg --https=8443 http://127.0.0.1:8420
    ```
 
-   Tailscale provisions the certificate automatically. HTTPS serve is allowed on ports 443, 8443, and 10000 — if 443 already belongs to another local service on that machine, use 8443 (as above) or 10000. Mount at the root only: the dashboard's asset URLs are absolute, so a subpath mount breaks the page.
+   Tailscale provisions the certificate automatically. HTTPS serve is allowed on ports 443, 8443, and 10000 — if 443 already belongs to another local service on that machine, use 8443 (as above) or 10000.
+
+   **Subpath mount (optional):** the dashboard can also live under a path prefix on a shared 443 host (e.g. `https://machine-your.tailnet.ts.net/caw` next to other services). Set **Settings ▸ Web dashboard ▸ serve base path** to `/caw` (leading `/`, no trailing `/`, letters/digits/`-_.~/` only), relaunch, and serve it:
+
+   ```sh
+   tailscale serve --bg --https=443 /caw=http://127.0.0.1:8420
+   ```
+
+   With the setting on, the served page rewrites its asset URLs, bootstrap imports, and API call paths to carry the mount, routes answer at both `/caw/…` and the bare `/…` forms, and the tray's copy-URL includes the mount. Unset (the default), the dashboard serves at the root exactly as before — the two spellings of step 3 above both still work.
 4. **Open it from any tailnet device.** Once a key or password exists on that host, the tray's copy-URL item hands you the raw `https://machine-your.tailnet.ts.net/` form (append `:8443` if you served on a non-default port) — open it, get the lock screen, unlock. Follow step 3 of Walkthrough A to register a key — the prompt's site identity will be your ts.net hostname. (First-run, before any method exists, the copied URL carries the one-time `?t=…` token instead.)
 
 Rate limiting keys on your tailscale identity rather than peer IP, so one busy device can't lock you out of your own password prompt. Everything else (token gate, origin checks, lock screen) behaves identically over the tunnel.

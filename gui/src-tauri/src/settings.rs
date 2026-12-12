@@ -393,10 +393,92 @@ pub struct GuiSettings {
     /// 127.0.0.1. Empty = loopback-only access. Applies at next launch.
     #[serde(default)]
     pub web_dashboard_host: String,
+    /// FE-CAW-BASEPATH: URL prefix the dashboard is served under when it is
+    /// fronted on a shared host (e.g. `/caw` behind
+    /// `https://<host>.ts.net/caw` on the shared 443 serve). The listener
+    /// itself never moves — routes answer at the root form AND under the
+    /// prefix, and every client-facing emission (shell asset URLs, the
+    /// inline bootstrap imports, the JS chunks' fetch paths, the tray URL)
+    /// carries the prefix. None/unset = byte-identical to the historical
+    /// root-only serve. Applies at next launch, like port/host.
+    #[serde(default)]
+    pub web_dashboard_serve_base_path: Option<String>,
 }
 
 pub fn default_web_dashboard_port() -> u16 {
     8420
+}
+
+/// FE-CAW-BASEPATH: the cap for a configured `web_dashboard_serve_base_path`.
+/// A path prefix is a handful of characters; anything past this is a typo or
+/// an attack on the URL join, never a legitimate mount.
+pub const WEB_DASHBOARD_BASE_PATH_MAX: usize = 64;
+
+/// Validate one configured `web_dashboard_serve_base_path` value. The rules,
+/// all of them about keeping every emission site well-formed:
+/// - trimmed; empty means UNSET (the caller maps that to None);
+/// - starts with `/` (it is a path prefix);
+/// - does not end with `/` (route paths join onto it directly);
+/// - at most `WEB_DASHBOARD_BASE_PATH_MAX` characters;
+/// - every byte a URL-safe printable: ascii letter/digit or `-`, `_`, `.`,
+///   `~`, `/`. A stricter subset of printable ASCII on purpose — `"`, `<`,
+///   `>`, `&`, `'`, spaces, `?`, `#`, and control characters each break an
+///   HTML attribute, a JS string literal, or the URL join. (`/` is allowed
+///   INSIDE the value, mirroring the tracker's proven validator: a nested
+///   mount like `/a/b` is legal, the /caw convention just never needs one.)
+pub fn validate_serve_base_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty — unset serves at the origin root".to_owned());
+    }
+    if !trimmed.starts_with('/') {
+        return Err("must start with '/' — it is a URL path prefix".to_owned());
+    }
+    if trimmed.ends_with('/') {
+        return Err("must not end with '/' — route paths join onto it directly".to_owned());
+    }
+    if trimmed.len() > WEB_DASHBOARD_BASE_PATH_MAX {
+        return Err(format!(
+            "longer than {WEB_DASHBOARD_BASE_PATH_MAX} characters — not a mount, a typo"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/'))
+    {
+        return Err(
+            "only ASCII letters, digits, and - _ . ~ / are allowed — the value is joined into \
+             HTML attributes and JS string literals verbatim"
+                .to_owned(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// The validated configured base path for these settings: `None` when unset
+/// (or blank — same not-configured rule as every other field). An INVALID
+/// configured value (hand-edited settings.json) is logged loudly ONCE per
+/// process and then ignored — the dashboard serves at the root exactly as
+/// before rather than guessing at a half-typed prefix.
+pub fn serve_base_path_from(settings: &GuiSettings) -> Option<String> {
+    let raw = settings.web_dashboard_serve_base_path.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match validate_serve_base_path(raw) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[settings] web_dashboard_serve_base_path {raw:?} is invalid ({err}) — \
+                     ignoring it: the dashboard serves at the origin root"
+                );
+            }
+            None
+        }
+    }
 }
 
 /// serde default for boolean fields whose shipped default is ON.
@@ -488,6 +570,7 @@ impl GuiSettings {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
         };
         s.normalize_local_model();
         s
@@ -577,6 +660,18 @@ impl GuiSettings {
                 "web_dashboard_port",
                 "dashboard port must be between 1 and 65535",
             ));
+        }
+        // FE-CAW-BASEPATH: the serve prefix is joined into every client-facing
+        // emission (HTML attributes, JS string literals), so a malformed value
+        // is rejected on the field at save time — never clamped and never
+        // silently ignored on the save path (the runtime reader's warn-once
+        // + ignore is for hand-edited files only).
+        if self.web_dashboard_serve_base_path.is_some() {
+            if let Err(err) = crate::settings::validate_serve_base_path(
+                self.web_dashboard_serve_base_path.as_deref().unwrap_or(""),
+            ) {
+                return Err(FieldError::new("web_dashboard_serve_base_path", err));
+            }
         }
         if !self.capabilities.any_enabled() {
             return Err(FieldError::new(
@@ -870,6 +965,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serve_base_path_validation_rejects_every_unservable_shape() {
+        // Valid values (trimmed, returned as owned).
+        assert_eq!(validate_serve_base_path("/caw").as_deref(), Ok("/caw"));
+        assert_eq!(validate_serve_base_path("  /caw  ").as_deref(), Ok("/caw"));
+        assert_eq!(
+            validate_serve_base_path("/operator-console-2").as_deref(),
+            Ok("/operator-console-2")
+        );
+        assert_eq!(validate_serve_base_path("/a/b").as_deref(), Ok("/a/b"));
+        // Unset shapes are errors at the validator — the READER maps them to
+        // None (blank = not configured is the caller's rule, not the
+        // validator's).
+        assert!(validate_serve_base_path("").is_err());
+        assert!(validate_serve_base_path("   ").is_err());
+        // Every malformed shape the emissions can't survive. (Trailing
+        // whitespace is NOT among them: the validator trims first — a stray
+        // newline in a hand-edited file normalizes to the clean value,
+        // matching the tracker semantics; only EMBEDDED junk rejects.)
+        for bad in [
+            "caw",       // no leading slash
+            "/caw/",     // trailing slash
+            "/caw caw",  // space breaks an HTML attribute
+            "/caw?x=1",  // query breaks the URL join
+            "/caw#frag", // fragment
+            "/ca'w",     // quote breaks a JS string literal
+            "/ca\"w",    // double quote
+            "/ca<w>",    // markup
+            "/ca&w",     // entity escape
+            "/ca\nw",    // embedded newline
+            "/caw;",     // CSP/JS statement breaker
+        ] {
+            assert!(
+                validate_serve_base_path(bad).is_err(),
+                "must reject: {bad:?}"
+            );
+        }
+        // Length cap: a prefix is a handful of chars.
+        let long = format!("/{}", "a".repeat(WEB_DASHBOARD_BASE_PATH_MAX));
+        assert!(validate_serve_base_path(&long).is_err(), "over the cap");
+    }
+
+    #[test]
+    fn serve_base_path_reader_maps_unset_blank_and_invalid_to_none() {
+        let mut s = GuiSettings::defaults_from_env();
+        assert_eq!(serve_base_path_from(&s), None, "field absent = unset");
+        s.web_dashboard_serve_base_path = Some("   ".to_string());
+        assert_eq!(serve_base_path_from(&s), None, "blank = unset");
+        s.web_dashboard_serve_base_path = Some("/caw".to_string());
+        assert_eq!(serve_base_path_from(&s), Some("/caw".to_string()));
+        // A hand-edited file with a garbage value degrades to the root
+        // serve (warn-once in the reader), never to a half-typed prefix.
+        s.web_dashboard_serve_base_path = Some("caw".to_string());
+        assert_eq!(serve_base_path_from(&s), None, "invalid = unset");
+    }
+
+    #[test]
+    fn legacy_settings_file_without_the_field_loads_with_none() {
+        let dir = std::env::temp_dir().join("lhc-gui-basepath-legacy");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let json = r#"{"coordinator_url":"https://example.test","public_key_hex":"","concurrency":2,"dry_run":false}"#;
+        let s: GuiSettings = serde_json::from_str(json).expect("legacy file loads");
+        assert_eq!(
+            s.web_dashboard_serve_base_path, None,
+            "serde(default): pre-base-path files load unset"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn runtime_roundtrip_and_missing_file_defaults() {
         let dir = std::env::temp_dir().join("lhc-gui-runtime-test");
         let _ = fs::remove_dir_all(&dir);
@@ -925,6 +1090,7 @@ mod tests {
             web_dashboard_enabled: true,
             web_dashboard_port: 8421,
             web_dashboard_host: "box.example.test".to_string(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         write(&dir, &s).expect("write settings");
@@ -1113,6 +1279,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         assert!(base.clone().validate().is_ok());
@@ -1245,6 +1412,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
 
@@ -1554,6 +1722,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
 
@@ -1623,6 +1792,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         let with_url = |url: &str| GuiSettings {

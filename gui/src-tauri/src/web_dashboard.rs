@@ -116,6 +116,11 @@ pub(crate) struct DashboardState {
     token: String,
     port: u16,
     host: String,
+    /// FE-CAW-BASEPATH: the validated configured serve prefix ("" = unset,
+    /// root serve). Snapshotted at listener start like port/host — a setting
+    /// change applies at next launch, so the base is fixed per process and
+    /// the cached CSP (keyed on the base-rewritten shell) stays coherent.
+    base: String,
     assets: Arc<dyn AssetSource>,
     /// CUA-1: cached CSP for HTML responses — the served shell's
     /// inline-script hashes, computed once for the immutable embedded
@@ -206,12 +211,22 @@ fn write_token_file(dir: &Path, token: &str) -> Result<(), String> {
 /// install configurable at all (first-run association). Host configured →
 /// tailscale serve fronts the listener (TLS at the boundary); loopback →
 /// `127.0.0.1` (WD-F1: identical semantics on both paths).
-pub(crate) fn dashboard_url(port: u16, host: &str, token: &str, method_configured: bool) -> String {
+pub(crate) fn dashboard_url(
+    port: u16,
+    host: &str,
+    base_path: &str,
+    token: &str,
+    method_configured: bool,
+) -> String {
     let host = host.trim();
+    // FE-CAW-BASEPATH: the tray URL must land the browser INSIDE the mount —
+    // `https://host/caw/` — or the shared 443 front routes the root path to
+    // whatever else lives there. Empty base = the historical root URL.
+    let base_path = base_path.trim();
     let base = if host.is_empty() {
-        format!("http://127.0.0.1:{port}/")
+        format!("http://127.0.0.1:{port}{base_path}/")
     } else {
-        format!("https://{host}/")
+        format!("https://{host}{base_path}/")
     };
     if method_configured || token.is_empty() {
         base
@@ -298,6 +313,10 @@ async fn run_server(
     let settings = st.settings_snapshot();
     let port = settings.web_dashboard_port;
     let host = settings.web_dashboard_host.trim().to_string();
+    // FE-CAW-BASEPATH: validated serve prefix ("" when unset or invalid —
+    // the reader logs an invalid hand-edited value loudly once and serves
+    // at the root, exactly like port/host tolerate bad hand edits).
+    let base = crate::settings::serve_base_path_from(&settings).unwrap_or_default();
     let token = app
         .try_state::<DashboardRuntime>()
         .map(|r| r.token.clone())
@@ -321,6 +340,7 @@ async fn run_server(
         token,
         port,
         host,
+        base,
         assets,
         html_csp: OnceLock::new(),
     });
@@ -375,8 +395,23 @@ pub(crate) fn build_router(dash: Arc<DashboardState>) -> Router {
         .layer(middleware::from_fn_with_state(dash.clone(), token_gate))
         .with_state(dash.clone());
 
-    Router::new()
-        .nest("/api", api)
+    // FE-CAW-BASEPATH: with a mount configured the api router answers at
+    // BOTH wire forms — tailscale serve may forward the mount intact
+    // (`/caw/api/…`) or stripped (`/api/…`), and the tracker wire contract
+    // (`base_path_prefix_serves_both_forms…`) is that both reach the same
+    // handlers. Nesting the same router twice is the axum shape of the
+    // tracker's one-strip dispatch: axum strips the nest prefix before the
+    // token gate and handlers see paths, so every route/gate runs
+    // identically under either form. Unset = the historical single nest.
+    let router = if dash.base.is_empty() {
+        Router::new().nest("/api", api)
+    } else {
+        Router::new()
+            .nest("/api", api.clone())
+            .nest(&format!("{}/api", dash.base), api)
+    };
+
+    router
         .fallback(spa_fallback)
         // Host allow-list wraps EVERYTHING (SPA + api): a rebinding browser
         // must not even fetch the page it would attack from.
@@ -590,17 +625,79 @@ struct RunPauseIn {
     action: String,
 }
 
+/// FE-CAW-BASEPATH (tracker parity — FE-BASEPATH RT B-1): fold the default
+/// port into an origin so exact-compare gates stop depending on spelling —
+/// `https://h` and `https://h:443` (and `http://h` / `http://h:80`) are ONE
+/// origin in both directions; a non-default port stays as spelled.
+/// Lowercased and path-preserving, like every header compare here.
+///
+/// Deliberate string surgery, not a re-serialize: the url crate drops a
+/// default port AND appends a root path (`https://h` -> `https://h/`), so a
+/// normalized re-serialize would diverge from the spelled forms again.
+fn normalize_origin(raw: &str) -> String {
+    let o = raw.trim().to_ascii_lowercase();
+    let Some((scheme, rest)) = o.split_once("://") else {
+        return o;
+    };
+    let default_port = match scheme {
+        "https" => "443",
+        "http" => "80",
+        _ => return o,
+    };
+    let (authority, tail) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    // An IPv6 literal brackets the address, so only a colon AFTER the
+    // bracket is the port separator.
+    let (host, port) = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(close) if authority[close + 1..].starts_with(':') => {
+                (&authority[..=close], Some(&authority[close + 2..]))
+            }
+            _ => (authority, None),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    match port {
+        // FOLD: the scheme-default port is DROPPED so `https://h` (the
+        // browser spelling — browsers never send :443) and `https://h:443`
+        // (the configured spelling) normalize to the SAME string, in both
+        // directions. A non-default port stays as spelled.
+        Some(p) if p == default_port => format!("{scheme}://{host}{tail}"),
+        Some(p) => format!("{scheme}://{host}:{p}{tail}"),
+        None => o,
+    }
+}
+
 /// True when `origin` is a same-host origin for POST/`clientData` checks.
 /// The exact loopback origins stay port-pinned (another local app on a
-/// different port must not pass); the configured host matches on the
-/// hostname portion regardless of port — tailscale serve may present 443
-/// or an alternate HTTPS port (8443/10000) and the Origin header carries
-/// whichever is in play. A foreign hostname can never produce a matching
-/// Origin (the name resolves to this machine), so the hostname is the
-/// CSRF line.
+/// different port must not pass) — compared through `normalize_origin` so
+/// the scheme-default spellings agree: a browser on a `:80`-bound dashboard
+/// sends the port-less `http://localhost`, and `https://h:443` ≡
+/// `https://h` for TLS-fronted loopback proxies. For any other bind port
+/// (the 8420 default) normalization is a no-op — the compare behaves
+/// exactly as before.
+///
+/// The configured host matches on the hostname portion regardless of port —
+/// tailscale serve may present 443 or an alternate HTTPS port (8443/10000)
+/// and the Origin header carries whichever is in play. A foreign hostname
+/// can never produce a matching Origin (the name resolves to this machine),
+/// so the hostname is the CSRF line, and matching on it SUBSUMES the 443
+/// fold: `https://host`, `https://host:443`, and `https://host:8443` all
+/// pass while every foreign hostname dies (the tracker's exact-origin
+/// compare folds the default port because it must keep :8443-shaped config
+/// OUT; this gate accepts the whole configured hostname by documented
+/// design, so there is nothing narrower to fold).
 fn origin_allowed(origin: &str, port: u16, configured_host: &str) -> bool {
     let o = origin.trim().to_ascii_lowercase();
-    if o == format!("http://localhost:{port}") || o == format!("http://{}:{port}", BIND_HOST) {
+    if normalize_origin(&o) == normalize_origin(&format!("http://localhost:{port}"))
+        || normalize_origin(&o) == normalize_origin(&format!("http://{}:{port}", BIND_HOST))
+    {
         return true;
     }
     let Some((scheme, rest)) = o.split_once("://") else {
@@ -1291,6 +1388,90 @@ fn normalize_spa_path(path: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// FE-CAW-BASEPATH: serve-base-path helpers. Ported from the tracker daemon's
+// FE-BASEPATH train (web_surface.rs `base_path`/`with_base`/`script_with_base`
+// /`strip_base_prefix`), adapted to this dashboard's surfaces: the client is
+// a real SvelteKit build (absolute `/_app/…` emission sites in the shell +
+// quote-delimited `/api/…` fetch literals in the immutable JS chunks), and
+// the session rides Authorization headers — there is no cookie to scope.
+//
+// Every helper is an identity function when the base is empty: unset =
+// byte-identical serve, enforced by wire tests.
+// ---------------------------------------------------------------------------
+
+/// Prefix one root-relative path with the configured base. Empty base = the
+/// path unchanged (the unset contract). Emission paths go through here.
+fn with_base(base: &str, path: &str) -> String {
+    if base.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{base}{path}")
+    }
+}
+
+/// The route path for matching: with a base configured, a request that
+/// arrived WITH the prefix routes like its root form — tailscale serve may
+/// forward the mount either stripped or intact, and one strip at the one
+/// dispatch point covers both. Segment-boundary checked: `/cawx` is a
+/// different path and is NOT stripped. Unset = unchanged.
+fn strip_base_prefix<'a>(base: &str, path: &'a str) -> std::borrow::Cow<'a, str> {
+    if base.is_empty() {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    match path.strip_prefix(base) {
+        // The bare mount point itself serves the root surface.
+        Some("") => std::borrow::Cow::Borrowed("/"),
+        Some(rest) if rest.starts_with('/') => std::borrow::Cow::Borrowed(rest),
+        _ => std::borrow::Cow::Borrowed(path),
+    }
+}
+
+/// Bake the serve prefix into the SPA shell's absolute emission sites. The
+/// Kit shell's client-facing URLs, all of them root-absolute and all of them
+/// broken under a mount: the `/_app/…` modulepreload + stylesheet `href`s,
+/// the inline bootstrap's dynamic `import("/_app/…")` calls, and the
+/// SvelteKit runtime base (`__sveltekit_… = { base: "", … }`) that
+/// client-side navigation resolves against. Only these three exact shapes
+/// are rewritten — anything else in the document passes through untouched,
+/// and the count-pinning wire test trips if a future build gains a shape
+/// this misses. Empty base = the bytes UNCHANGED (the unset contract).
+///
+/// The rewrite changes the inline bootstrap's bytes, so the CSP hash source
+/// must be computed over the REWRITTEN document (`prepare_shell`), never
+/// the raw asset — a hash of stale bytes is the CUA-1 blank-page defect.
+fn apply_base_to_html(html: &[u8], base: &str) -> Vec<u8> {
+    if base.is_empty() {
+        return html.to_vec();
+    }
+    // The one path-join in the module: both shell shapes join `/_app/`
+    // onto the mount through `with_base`.
+    let app_prefix = with_base(base, "/_app/");
+    String::from_utf8_lossy(html)
+        .replace("href=\"/_app/", &format!("href=\"{app_prefix}"))
+        .replace("import(\"/_app/", &format!("import(\"{app_prefix}"))
+        .replace("base: \"\"", &format!("base: \"{base}\""))
+        .into_bytes()
+}
+
+/// Bake the serve prefix into a served JS chunk's fetch targets. The build
+/// bakes root-relative `/api/…` literals (all of them quoted — the API
+/// calls go through `transport.js api(path)`; today's build emits backtick
+/// template literals, the single/double-quote shapes are covered for future
+/// builds). The quote is part of the needle so a `/api/` inside a longer
+/// string (`"docs/api/x"`) is never touched. Empty base = unchanged.
+fn apply_base_to_js(js: &[u8], base: &str) -> Vec<u8> {
+    if base.is_empty() {
+        return js.to_vec();
+    }
+    let api_prefix = with_base(base, "/api/");
+    let s = String::from_utf8_lossy(js);
+    let out = ["'", "\"", "`"].iter().fold(s.into_owned(), |acc, q| {
+        acc.replace(&format!("{q}/api/"), &format!("{q}{api_prefix}"))
+    });
+    out.into_bytes()
+}
+
+// ---------------------------------------------------------------------------
 // CSP for HTML responses (CUA-1)
 //
 // `script-src 'self'` refuses the SvelteKit shell's inline `__sveltekit`
@@ -1378,10 +1559,10 @@ fn sha256_b64(data: &[u8]) -> String {
 }
 
 /// The HTML CSP: `WEB_DASHBOARD_CSP` with one `'sha256-<b64>'` source per
-/// inline script in `shell`, appended to the `script-src` directive.
-/// None = no inline script in the shell (or the base const lost its
-/// `script-src` directive) — the caller falls back to the unmodified const
-/// and logs loudly; a CSP that silently blocks hydration is the CUA-1
+/// inline script in the SERVED shell, appended to the `script-src`
+/// directive. None = no inline script in the shell (or the base const lost
+/// its `script-src` directive) — the caller falls back to the unmodified
+/// const and logs loudly; a CSP that silently blocks hydration is the CUA-1
 /// defect class.
 fn html_csp_with_inline_hashes(shell: &[u8]) -> Option<String> {
     let bodies = inline_script_bodies(shell);
@@ -1404,37 +1585,27 @@ fn html_csp_with_inline_hashes(shell: &[u8]) -> Option<String> {
     Some(csp)
 }
 
-/// Compute the CSP sent on HTML responses from the asset source's shell —
-/// the SAME `index.html` the SPA route serves, so the hashes cover exactly
-/// the bytes the browser executes. Missing shell or no inline script in it
-/// → the unmodified app CSP plus a loud log (once per process) — never a
-/// silently blocking CSP.
-fn html_csp_for(assets: &dyn AssetSource) -> String {
-    let shell = assets
-        .lookup("index.html")
-        .filter(|a| a.mime.contains("text/html"))
-        .map(|a| a.body);
-    match shell.as_deref().and_then(html_csp_with_inline_hashes) {
-        Some(csp) => csp,
-        None => {
-            static LOGGED: AtomicBool = AtomicBool::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "web dashboard CSP: no inline <script> found in the served index.html — \
-                     serving the plain app CSP; if the SPA shell regains an inline bootstrap \
-                     it will not hydrate in real browsers (CUA-1)"
-                );
-            }
-            WEB_DASHBOARD_CSP.to_string()
-        }
-    }
-}
-
 async fn spa_fallback(State(dash): State<Arc<DashboardState>>, req: Request) -> Response {
-    let path = req.uri().path();
+    // FE-CAW-BASEPATH: one strip at the one dispatch point — a request that
+    // arrived WITH the mount prefix routes like its root form (serve may
+    // strip the prefix before proxying; direct callers may keep it).
+    // `/cawx` is a different path and is NOT stripped (segment boundary).
+    // Unset = unchanged (byte-identical dispatch).
+    let routed = strip_base_prefix(&dash.base, req.uri().path());
+    let path: &str = routed.as_ref();
     // Known asset first (script/css/img URLs from the served index).
     if let Some(clean) = normalize_spa_path(path) {
-        if let Some(asset) = dash.assets.lookup(&clean) {
+        if let Some(mut asset) = dash.assets.lookup(&clean) {
+            // The served JS chunks' fetch targets are root-relative; bake
+            // the mount into the bytes exactly like the shell below. HTML
+            // assets get the same treatment (none exist in the Kit build
+            // today — the shell is the fallback path — but an .html asset
+            // served by name must carry the mount like the shell does).
+            if asset.mime.contains("text/html") {
+                asset.body = apply_base_to_html(&asset.body, &dash.base);
+            } else if asset.mime.contains("javascript") {
+                asset.body = apply_base_to_js(&asset.body, &dash.base);
+            }
             return dash.serve_html_or_asset(asset, false, &clean);
         }
     }
@@ -1446,7 +1617,7 @@ async fn spa_fallback(State(dash): State<Arc<DashboardState>>, req: Request) -> 
     // "npm dev/preview origin" (render the demo) with no token and no
     // probe request.
     match dash.assets.lookup("index.html") {
-        Some(asset) => dash.serve_html_or_asset(inject_shell_marker(asset), true, ""),
+        Some(asset) => dash.serve_html_or_asset(dash.prepare_shell(asset), true, ""),
         None => (StatusCode::NOT_FOUND, "dashboard assets missing").into_response(),
     }
 }
@@ -1482,18 +1653,59 @@ fn inject_shell_marker(mut asset: AssetFile) -> AssetFile {
 }
 
 impl DashboardState {
+    /// The served shell bytes: the LOCK-FIRST marker meta, then the
+    /// base-aware rewrites — ALWAYS through this one path, because the CSP
+    /// hash source (`html_csp`) is computed over exactly these bytes and
+    /// the hashes must cover what the browser executes (CUA-1). With the
+    /// base unset this is byte-identical to the historical
+    /// `inject_shell_marker` output.
+    fn prepare_shell(&self, mut asset: AssetFile) -> AssetFile {
+        asset = inject_shell_marker(asset);
+        if asset.mime.contains("text/html") {
+            asset.body = apply_base_to_html(&asset.body, &self.base);
+        }
+        asset
+    }
+
     /// CSP for HTML responses (CUA-1): the app CSP augmented with one
-    /// 'sha256-…' source per inline script in the served shell. The
-    /// embedded bundle is immutable for the process lifetime, so the value
-    /// is computed once and cached; a directory source (tests) can change,
-    /// so it recomputes per HTML response.
+    /// 'sha256-…' source per inline script in the SERVED shell — the
+    /// marker-injected, base-rewritten bytes, never the raw asset (a base
+    /// rewrite changes the inline bootstrap, and a hash of stale bytes
+    /// blank-pages the dashboard). The embedded bundle is immutable for the
+    /// process lifetime and the base is fixed per process, so the value is
+    /// computed once and cached; a directory source (tests) can change, so
+    /// it recomputes per HTML response. Missing shell or no inline script →
+    /// the unmodified app CSP plus a loud log (once per process) — never a
+    /// silently blocking CSP.
     fn html_csp(&self) -> String {
+        let compute = || match self.assets.lookup("index.html") {
+            Some(shell) => html_csp_with_inline_hashes(&self.prepare_shell(shell).body)
+                .unwrap_or_else(|| {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "web dashboard CSP: no inline <script> found in the served \
+                             index.html — serving the plain app CSP; if the SPA shell regains \
+                             an inline bootstrap it will not hydrate in real browsers (CUA-1)"
+                        );
+                    }
+                    WEB_DASHBOARD_CSP.to_string()
+                }),
+            None => {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "web dashboard CSP: index.html missing from the asset source — \
+                         serving the plain app CSP (CUA-1 fallback)"
+                    );
+                }
+                WEB_DASHBOARD_CSP.to_string()
+            }
+        };
         if self.assets.immutable() {
-            self.html_csp
-                .get_or_init(|| html_csp_for(self.assets.as_ref()))
-                .clone()
+            self.html_csp.get_or_init(compute).clone()
         } else {
-            html_csp_for(self.assets.as_ref())
+            compute()
         }
     }
 
@@ -1551,11 +1763,25 @@ pub fn copy_dashboard_url(app: &tauri::AppHandle) {
     if !info.listening.load(Ordering::Relaxed) {
         return;
     }
-    let method_configured = app
-        .try_state::<Arc<contributor::AppState>>()
+    let st_state = app.try_state::<Arc<contributor::AppState>>();
+    let method_configured = st_state
+        .as_ref()
         .map(|st| web_auth::auth_gate_active(st.inner().data_dir()))
         .unwrap_or(false);
-    let url = dashboard_url(info.port, &info.host, &info.token, method_configured);
+    // FE-CAW-BASEPATH: the copied URL must include the serve mount (the
+    // listener answers both forms, but the shared 443 front routes the bare
+    // root path to a different surface).
+    let base_path = st_state
+        .as_ref()
+        .and_then(|st| crate::settings::serve_base_path_from(&st.settings_snapshot()))
+        .unwrap_or_default();
+    let url = dashboard_url(
+        info.port,
+        &info.host,
+        &base_path,
+        &info.token,
+        method_configured,
+    );
     use tauri_plugin_clipboard_manager::ClipboardExt;
     if let Err(e) = app.clipboard().write_text(url) {
         eprintln!("web dashboard URL copy failed: {e}");
@@ -1713,11 +1939,23 @@ mod tests {
     }
 
     /// Ephemeral loopback listener + real router. `host` is the configured
-    /// web_dashboard_host under test.
+    /// web_dashboard_host under test; `base_path` the configured
+    /// web_dashboard_serve_base_path ("" = unset).
     async fn spawn_server(
         st: Arc<contributor::AppState>,
         files: Vec<(&str, &str)>,
         host: &str,
+    ) -> TestServer {
+        spawn_server_with_base(st, files, host, "").await
+    }
+
+    /// FE-CAW-BASEPATH: the same server with a serve mount configured —
+    /// the wire tests for both-forms serving / emission rewriting run here.
+    async fn spawn_server_with_base(
+        st: Arc<contributor::AppState>,
+        files: Vec<(&str, &str)>,
+        host: &str,
+        base_path: &str,
     ) -> TestServer {
         // {pid}-{now_ms} alone collided when parallel tests built servers in
         // the same millisecond — one test's real index.html then overwrote
@@ -1747,6 +1985,7 @@ mod tests {
             token: token.clone(),
             port,
             host: host.to_string(),
+            base: base_path.to_string(),
             assets: Arc::new(DirAssets { root }),
             html_csp: OnceLock::new(),
         });
@@ -2308,26 +2547,51 @@ mod tests {
         // No method yet → the token rides the query string (first-run
         // association; a fresh install has no other way in).
         assert_eq!(
-            dashboard_url(8420, "", "ab".repeat(32).as_str(), false),
+            dashboard_url(8420, "", "", "ab".repeat(32).as_str(), false),
             format!("http://127.0.0.1:8420/?t={}", "ab".repeat(32))
         );
         assert_eq!(
-            dashboard_url(8420, " box.example.test ", "cd".repeat(32).as_str(), false),
+            dashboard_url(
+                8420,
+                " box.example.test ",
+                "",
+                "cd".repeat(32).as_str(),
+                false
+            ),
             format!("https://box.example.test/?t={}", "cd".repeat(32))
         );
         // LOCK-FIRST: a method configured → the RAW URL is the bookmark
         // (the bootstrap token rotates every start, so the query form was
         // never bookmarkable anyway; the key/password is the gate).
         assert_eq!(
-            dashboard_url(8420, "", "ab".repeat(32).as_str(), true),
+            dashboard_url(8420, "", "", "ab".repeat(32).as_str(), true),
             "http://127.0.0.1:8420/"
         );
         assert_eq!(
-            dashboard_url(8420, "box.example.test", "cd".repeat(32).as_str(), true),
+            dashboard_url(8420, "box.example.test", "", "cd".repeat(32).as_str(), true),
             "https://box.example.test/"
         );
         // No usable token → raw either way (nothing to append).
-        assert_eq!(dashboard_url(8420, "", "", false), "http://127.0.0.1:8420/");
+        assert_eq!(
+            dashboard_url(8420, "", "", "", false),
+            "http://127.0.0.1:8420/"
+        );
+        // FE-CAW-BASEPATH: the serve mount rides the tray URL — the shared
+        // 443 front routes the bare root to a different surface.
+        assert_eq!(
+            dashboard_url(8420, "", "/caw", "ab".repeat(32).as_str(), false),
+            format!("http://127.0.0.1:8420/caw/?t={}", "ab".repeat(32))
+        );
+        assert_eq!(
+            dashboard_url(
+                8420,
+                "box.example.test",
+                "/caw",
+                "cd".repeat(32).as_str(),
+                true
+            ),
+            "https://box.example.test/caw/"
+        );
     }
 
     #[test]
@@ -4809,5 +5073,464 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // FE-CAW-BASEPATH: the /caw serve mount. Tracker wire-test shape
+    // (`base_path_prefix_serves_both_forms_and_scopes_the_cookie`,
+    // `origin_gate_folds_default_port_for_the_443_convention_under_base_path`
+    // in operator-console/tests/web_surface_wire.rs), adapted to this
+    // dashboard: sessions ride Authorization headers — there is NO cookie
+    // to scope (grep Set-Cookie across src/ = zero), so the tracker test's
+    // cookie leg is N/A and the both-forms contract covers shell, assets,
+    // and the api subtree instead.
+    // -----------------------------------------------------------------------
+
+    /// A Kit-shaped shell fixture carrying every absolute emission shape
+    /// `apply_base_to_html` owns: `/_app/…` modulepreload + stylesheet
+    /// hrefs, dynamic `import("/_app/…")` calls in the inline bootstrap,
+    /// and the SvelteKit runtime `base: ""`.
+    const BASE_SHELL: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<link href=\"/_app/immutable/entry/start.FIX1.js\" rel=\"modulepreload\">\n<link href=\"/_app/immutable/chunks/D1.js\" rel=\"modulepreload\">\n<link href=\"/_app/immutable/assets/0.FIX.css\" rel=\"stylesheet\">\n</head>\n<body><div style=\"display: contents\">\n<script>\n{\n\t__sveltekit_fix = {\n\t\tbase: \"\",\n\t\tversion: \"1\"\n\t};\n\tconst element = document.currentScript.parentElement;\n\timport(\"/_app/immutable/entry/start.FIX1.js\").then(async (kit) => {\n\t\tkit.init(__sveltekit_fix);\n\t\tconst app = await import(\"/_app/immutable/entry/app.FIX2.js\");\n\t\tkit.start(app, element);\n\t});\n}\n</script>\n</div></body>\n</html>\n";
+
+    /// A chunk fixture with one fetch target per quote shape (the real
+    /// build emits backticks through transport.js api(path); all three are
+    /// covered so a future build shape can't silently regress).
+    const BASE_CHUNK: &str = "export async function load(){const a=await api(`/api/status`);const b=await api(`/api/community-stats`);await api('/api/auth/options',{method:'POST'});await api(\"/api/run-pause\",{method:'POST'});return {a,b};}\n";
+
+    #[test]
+    fn base_path_prefix_serves_both_forms_and_rewrites_emissions() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join("lhc-webdash-basepath-serve");
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server_with_base(
+                st,
+                vec![
+                    ("index.html", BASE_SHELL),
+                    ("_app/immutable/nodes/2.FIX.js", BASE_CHUNK),
+                ],
+                "",
+                "/caw",
+            )
+            .await;
+
+            // The mount point (bare and trailing-slash) serves the shell.
+            let r = srv
+                .client
+                .get(format!("{}/caw", srv.base))
+                .send()
+                .await
+                .expect("caw");
+            assert_eq!(r.status(), StatusCode::OK, "bare mount");
+            let body = r.text().await.expect("caw body");
+            let r = srv
+                .client
+                .get(format!("{}/caw/", srv.base))
+                .send()
+                .await
+                .expect("caw/");
+            assert_eq!(r.status(), StatusCode::OK, "slashed mount");
+            assert_eq!(
+                body,
+                r.text().await.expect("caw/ body"),
+                "bare and slashed mount serve identically"
+            );
+            // Every shell emission carries the mount, count-pinned to the
+            // fixture's sites (3 hrefs, 2 imports, 1 runtime base); no bare
+            // shape survives.
+            assert!(
+                body.contains("href=\"/caw/_app/immutable/entry/start.FIX1.js\""),
+                "modulepreload href carries the mount: {body}"
+            );
+            assert!(
+                body.contains("href=\"/caw/_app/immutable/assets/0.FIX.css\""),
+                "stylesheet href carries the mount"
+            );
+            assert!(
+                body.contains("import(\"/caw/_app/immutable/entry/start.FIX1.js\")"),
+                "dynamic import carries the mount"
+            );
+            assert!(
+                body.contains("import(\"/caw/_app/immutable/entry/app.FIX2.js\")"),
+                "second dynamic import carries the mount"
+            );
+            assert!(
+                body.contains("base: \"/caw\""),
+                "sveltekit runtime base carries the mount"
+            );
+            assert_eq!(
+                body.matches("href=\"/caw/_app/").count(),
+                3,
+                "href rewrite count pinned"
+            );
+            assert_eq!(
+                body.matches("import(\"/caw/_app/").count(),
+                2,
+                "import rewrite count pinned"
+            );
+            assert!(!body.contains("href=\"/_app/"), "no bare href leaks");
+            assert!(!body.contains("import(\"/_app/"), "no bare import leaks");
+            assert!(!body.contains("base: \"\""), "no empty runtime base leaks");
+
+            // The root form (serve strips the mount before proxying) serves
+            // the SAME bytes — one canonical surface, two wire forms.
+            let r = srv
+                .client
+                .get(format!("{}/", srv.base))
+                .send()
+                .await
+                .expect("root");
+            assert_eq!(r.status(), StatusCode::OK, "root form");
+            assert_eq!(
+                body,
+                r.text().await.expect("root body"),
+                "root form serves the same rewritten shell"
+            );
+
+            // JS chunk: fetch targets carry the mount in every quote shape;
+            // prefixed and bare asset forms answer byte-identically.
+            let js_url = "/_app/immutable/nodes/2.FIX.js";
+            let r = srv
+                .client
+                .get(format!("{}/caw{js_url}", srv.base))
+                .send()
+                .await
+                .expect("prefixed chunk");
+            assert_eq!(r.status(), StatusCode::OK, "prefixed chunk");
+            let js = r.text().await.expect("prefixed chunk body");
+            let r = srv
+                .client
+                .get(format!("{}{js_url}", srv.base))
+                .send()
+                .await
+                .expect("bare chunk");
+            assert_eq!(r.status(), StatusCode::OK, "bare chunk");
+            assert_eq!(
+                js,
+                r.text().await.expect("bare chunk body"),
+                "both asset forms serve identical bytes"
+            );
+            assert!(js.contains("`/caw/api/status`"), "backtick fetch: {js}");
+            assert!(
+                js.contains("`/caw/api/community-stats`"),
+                "second backtick fetch: {js}"
+            );
+            assert!(
+                js.contains("'/caw/api/auth/options'"),
+                "single-quote fetch: {js}"
+            );
+            assert!(
+                js.contains("\"/caw/api/run-pause\""),
+                "double-quote fetch: {js}"
+            );
+            assert!(
+                !js.contains("`/api/") && !js.contains("'/api/") && !js.contains("\"/api/"),
+                "no bare /api/ fetch target survives: {js}"
+            );
+
+            // API GET answers both forms identically.
+            let a = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("bare api");
+            let b = srv
+                .client
+                .get(format!("{}/caw/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("prefixed api");
+            assert_eq!(a.status(), StatusCode::OK, "bare api form: {}", a.status());
+            assert_eq!(
+                b.status(),
+                StatusCode::OK,
+                "prefixed api form: {}",
+                b.status()
+            );
+            assert_eq!(
+                a.text().await.expect("bare api body"),
+                b.text().await.expect("prefixed api body"),
+                "both api forms serve identical bytes"
+            );
+
+            // API POST (token gate + origin gate + JSON gate) dispatches
+            // under the prefix — not a route miss.
+            let r = post_json(
+                &srv,
+                "/caw/api/auth/options",
+                &format!("localhost:{}", srv.port),
+                &localhost_origin(srv.port),
+                Some(&srv.token),
+                "{}".to_string(),
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "prefixed auth ceremony: {}",
+                r.status()
+            );
+
+            // Segment boundary: `/cawx` is a different path — NOT stripped,
+            // falls through to the shell fallback (historical unknown-path
+            // behavior) and never dispatches an api route.
+            let r = srv
+                .client
+                .get(format!("{}/cawx", srv.base))
+                .send()
+                .await
+                .expect("cawx");
+            assert_eq!(r.status(), StatusCode::OK, "cawx shell fallback");
+            let bx = r.text().await.expect("cawx body");
+            assert!(
+                bx.contains("caw-web-dashboard"),
+                "shell marker present (SPA fallback, not a stripped route)"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn base_path_unset_serves_the_historical_bytes() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join("lhc-webdash-basepath-unset");
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv = spawn_server(
+                st,
+                vec![
+                    ("index.html", BASE_SHELL),
+                    ("_app/immutable/nodes/2.FIX.js", BASE_CHUNK),
+                ],
+                "",
+            )
+            .await;
+
+            // Byte-identity: the ONLY transformation is the pre-existing
+            // LOCK-FIRST marker meta after <head> — no mount, no rewrite.
+            let at = BASE_SHELL.find("<head>").expect("fixture head") + "<head>".len();
+            let mut expected = String::with_capacity(BASE_SHELL.len() + SHELL_MARKER.len());
+            expected.push_str(&BASE_SHELL[..at]);
+            expected.push_str(SHELL_MARKER);
+            expected.push_str(&BASE_SHELL[at..]);
+            let r = srv
+                .client
+                .get(format!("{}/", srv.base))
+                .send()
+                .await
+                .expect("root");
+            assert_eq!(
+                r.text().await.expect("root body"),
+                expected,
+                "unset serves marker + raw bytes, nothing else"
+            );
+            let r = srv
+                .client
+                .get(format!("{}/_app/immutable/nodes/2.FIX.js", srv.base))
+                .send()
+                .await
+                .expect("chunk");
+            assert_eq!(
+                r.text().await.expect("chunk body"),
+                BASE_CHUNK,
+                "chunk bytes unchanged when unset"
+            );
+            let r = srv
+                .client
+                .get(format!("{}/api/status", srv.base))
+                .query(&[("t", srv.token.as_str())])
+                .send()
+                .await
+                .expect("api");
+            assert_eq!(r.status(), StatusCode::OK, "api unchanged when unset");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn csp_hash_covers_the_base_rewritten_inline_script() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join("lhc-webdash-basepath-csp");
+            let _ = std::fs::remove_dir_all(&dir);
+            let st = Arc::new(contributor::AppState::new(
+                dir.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv =
+                spawn_server_with_base(st, vec![("index.html", BASE_SHELL)], "", "/caw").await;
+
+            // The hash the browser must accept: inline bodies of the SERVED
+            // bytes (marker injected, then base rewritten — prepare_shell's
+            // exact order).
+            let at = BASE_SHELL.find("<head>").expect("fixture head") + "<head>".len();
+            let mut marked = String::with_capacity(BASE_SHELL.len() + SHELL_MARKER.len());
+            marked.push_str(&BASE_SHELL[..at]);
+            marked.push_str(SHELL_MARKER);
+            marked.push_str(&BASE_SHELL[at..]);
+            let served = apply_base_to_html(marked.as_bytes(), "/caw");
+            let expected_hash = sha256_b64(inline_script_bodies(&served)[0]);
+            // The stale hash the CUA-1 defect class would emit (raw asset).
+            let stale_hash = sha256_b64(inline_script_bodies(BASE_SHELL.as_bytes())[0]);
+            assert_ne!(expected_hash, stale_hash, "the rewrite changes the bytes");
+
+            let r = srv
+                .client
+                .get(format!("{}/caw/", srv.base))
+                .send()
+                .await
+                .expect("caw/");
+            let csp = r
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .expect("csp header")
+                .to_string();
+            assert!(
+                csp.contains(&format!("'sha256-{expected_hash}'")),
+                "CSP covers the rewritten inline script: {csp}"
+            );
+            assert!(
+                !csp.contains(&format!("'sha256-{stale_hash}'")),
+                "no stale raw-asset hash survives: {csp}"
+            );
+
+            // Unset: the raw inline body is what the browser executes, and
+            // its hash is exactly what the historical path emitted. (A
+            // separate unset server — the base-set server above serves the
+            // rewritten shell on BOTH wire forms by design.)
+            let dir2 = std::env::temp_dir().join("lhc-webdash-basepath-csp-unset");
+            let _ = std::fs::remove_dir_all(&dir2);
+            let st2 = Arc::new(contributor::AppState::new(
+                dir2.clone(),
+                dash_settings("http://127.0.0.1:1"),
+                None,
+            ));
+            let srv2 = spawn_server(st2, vec![("index.html", BASE_SHELL)], "").await;
+            let r = srv2
+                .client
+                .get(format!("{}/", srv2.base))
+                .send()
+                .await
+                .expect("root");
+            let csp = r
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .expect("csp header")
+                .to_string();
+            assert!(
+                csp.contains(&format!("'sha256-{stale_hash}'")),
+                "unset serves the historical hash: {csp}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&dir2);
+        });
+    }
+
+    #[test]
+    fn origin_gate_folds_default_ports_for_the_443_convention() {
+        // The 443 convention (tracker B-1 shape): a key registered while
+        // browsing the :8443 (or any alternate-port) serve front keeps
+        // working at the port-LESS 443 front. This gate accepts the whole
+        // configured HOSTNAME by design (serve presents 443/8443/10000), so
+        // the migration shapes pass — pinned here so a future "tighten to
+        // exact origin" change cannot silently break the convention.
+        let host = "box.tail0964.ts.net";
+        for origin in [
+            "https://box.tail0964.ts.net",       // port-less browser spelling
+            "https://box.tail0964.ts.net:443",   // explicit default
+            "https://box.tail0964.ts.net:8443",  // alternate serve port
+            "https://box.tail0964.ts.net:10000", // the other alternate
+            "http://box.tail0964.ts.net",        // plain-http front (documented)
+            "https://BOX.TAIL0964.TS.NET",       // case-insensitive
+        ] {
+            assert!(
+                origin_allowed(origin, 8420, host),
+                "configured-host origin must pass: {origin}"
+            );
+        }
+        // Foreign hostnames die — the CSRF line is the hostname.
+        for origin in [
+            "https://evil.test",
+            "https://box.tail0964.ts.net.evil.test", // suffix trick
+            "https://evil.test/box.tail0964.ts.net", // path smuggle
+            "https://evil@box.tail0964.ts.net",      // userinfo smuggle
+            "https://box.tail0964.ts.net@evil.test", // userinfo smuggle, reversed
+            "https://box.tail0964.ts.net.",          // trailing dot
+            "https://box%2etail0964ts%2enet",        // percent-encoding
+            "not an origin",
+        ] {
+            assert!(
+                !origin_allowed(origin, 8420, host),
+                "foreign origin must die: {origin}"
+            );
+        }
+
+        // Loopback stays port-pinned for non-default ports — another local
+        // app on :9999 must never pass.
+        assert!(origin_allowed("http://127.0.0.1:8420", 8420, ""));
+        assert!(origin_allowed("http://localhost:8420", 8420, ""));
+        assert!(!origin_allowed("http://127.0.0.1:9999", 8420, ""));
+        assert!(!origin_allowed("https://127.0.0.1:8420", 8420, ""));
+        // FOLD (the fix): a :80-bound dashboard receives the port-less
+        // spelling — browsers never send :80. Pre-fold this was a 403 on
+        // every POST, the exact bug class tracker RT3b caught as B-1.
+        assert!(
+            origin_allowed("http://localhost", 80, ""),
+            "port-less :80 origin folds"
+        );
+        assert!(
+            origin_allowed("http://127.0.0.1", 80, ""),
+            "port-less :80 origin folds"
+        );
+        assert!(
+            origin_allowed("http://localhost:80", 80, ""),
+            "explicit :80 folds to match"
+        );
+        assert!(
+            !origin_allowed("http://localhost:9999", 80, ""),
+            "non-default stays literal"
+        );
+    }
+
+    #[test]
+    fn normalize_origin_folds_scheme_default_ports_both_directions() {
+        // Fold both directions…
+        assert_eq!(normalize_origin("https://h"), "https://h");
+        assert_eq!(normalize_origin("https://h:443"), "https://h");
+        assert_eq!(normalize_origin("http://h:80"), "http://h");
+        // …path tail preserved, case lowered, whitespace trimmed…
+        assert_eq!(
+            normalize_origin(" HTTPS://H:443/path?q=1 "),
+            "https://h/path?q=1"
+        );
+        // …non-default ports stay as spelled (loopback pinning relies on it)…
+        assert_eq!(normalize_origin("https://h:8443"), "https://h:8443");
+        assert_eq!(normalize_origin("http://h:8420"), "http://h:8420");
+        // …IPv6 literals: only a colon AFTER the bracket is a port…
+        assert_eq!(normalize_origin("https://[::1]:443/x"), "https://[::1]/x");
+        assert_eq!(
+            normalize_origin("https://[::1]:8443/x"),
+            "https://[::1]:8443/x"
+        );
+        assert_eq!(normalize_origin("https://[::1]/x"), "https://[::1]/x");
+        // …no-scheme and unknown-scheme values pass through lowered.
+        assert_eq!(normalize_origin("notanorigin"), "notanorigin");
+        assert_eq!(normalize_origin("ftp://h:21"), "ftp://h:21");
     }
 }

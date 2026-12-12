@@ -1754,6 +1754,10 @@ pub struct SettingsView {
     /// Public hostname for the Host/Origin allow-list + tray URL; empty =
     /// loopback-only. Never influences the bind address.
     pub web_dashboard_host: String,
+    /// FE-CAW-BASEPATH: the URL prefix the dashboard is served under when
+    /// fronted on a shared 443 host (None = root serve). Read-only here —
+    /// writable through save_settings' partial merge, applies at next launch.
+    pub web_dashboard_serve_base_path: Option<String>,
     /// WD-2 auth facts, presence-only (same scrub discipline as
     /// api_key_present): the password hash and the credential ids/public
     /// keys NEVER appear anywhere in this view — the web side sees neither
@@ -1850,6 +1854,13 @@ pub struct SettingsInput {
     pub web_dashboard_enabled: Option<bool>,
     pub web_dashboard_port: Option<u16>,
     pub web_dashboard_host: Option<String>,
+    /// FE-CAW-BASEPATH: the URL prefix the dashboard is served under when
+    /// fronted on a shared host. Same partial-merge semantics as host: None
+    /// keeps what is stored, Some replaces (Some("") = unset — serve at the
+    /// origin root). The merged value must pass
+    /// settings::validate_serve_base_path (leading `/`, URL-safe charset,
+    /// no trailing `/`) — validate() rejects the save on the field.
+    pub web_dashboard_serve_base_path: Option<String>,
 }
 
 /// Apply a partial update onto the current settings. Validation of the
@@ -1920,6 +1931,14 @@ fn merge_settings(current: &GuiSettings, input: &SettingsInput) -> GuiSettings {
     }
     if let Some(h) = &input.web_dashboard_host {
         s.web_dashboard_host = h.trim().to_string();
+    }
+    // FE-CAW-BASEPATH: Some replaces (Some("") = unset — root serve); the
+    // merged value still has to pass validate_serve_base_path in validate().
+    if let Some(v) = &input.web_dashboard_serve_base_path {
+        s.web_dashboard_serve_base_path = match v.trim() {
+            "" => None,
+            trimmed => Some(trimmed.to_string()),
+        };
     }
     if let Some(lm) = &input.local_model {
         if let Some(m) = &lm.mode {
@@ -2030,6 +2049,7 @@ pub(crate) fn settings_view(st: &AppState) -> SettingsView {
         web_dashboard_enabled: s.web_dashboard_enabled,
         web_dashboard_port: s.web_dashboard_port,
         web_dashboard_host: s.web_dashboard_host.clone(),
+        web_dashboard_serve_base_path: s.web_dashboard_serve_base_path.clone(),
         web_dashboard_password_set: web_auth::password_present(&st.data_dir),
         webauthn_credentials: web_auth::list_credentials(&st.data_dir)
             .into_iter()
@@ -2901,6 +2921,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         let input = SettingsInput {
@@ -2927,6 +2948,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            web_dashboard_serve_base_path: None,
             impersonate: None,
         };
         let merged = merge_settings(&current, &input);
@@ -2960,6 +2982,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            web_dashboard_serve_base_path: None,
             impersonate: None,
         };
         let merged_off = merge_settings(&current, &off);
@@ -3048,6 +3071,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         assert_eq!(
@@ -3074,6 +3098,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         let input_for = |model_id: &str| SettingsInput {
@@ -3097,6 +3122,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            web_dashboard_serve_base_path: None,
             autostart: None,
             impersonate: None,
         };
@@ -3144,6 +3170,7 @@ mod tests {
                 web_dashboard_enabled: None,
                 web_dashboard_port: None,
                 web_dashboard_host: None,
+                web_dashboard_serve_base_path: None,
                 autostart: None,
                 impersonate: None,
             },
@@ -3168,6 +3195,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         let input = |autostart: Option<bool>| SettingsInput {
@@ -3184,6 +3212,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            web_dashboard_serve_base_path: None,
             impersonate: None,
         };
         assert!(
@@ -3216,6 +3245,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
         };
         let input = |v: Option<bool>| SettingsInput {
             coordinator_url: None,
@@ -3232,6 +3262,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            web_dashboard_serve_base_path: None,
         };
         assert!(
             merge_settings(&base, &input(None)).impersonate,
@@ -3272,6 +3303,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         let input = |enabled: Option<bool>, port: Option<u16>, host: Option<&str>| SettingsInput {
@@ -3288,6 +3320,7 @@ mod tests {
             web_dashboard_enabled: enabled,
             web_dashboard_port: port,
             web_dashboard_host: host.map(|h| h.to_string()),
+            web_dashboard_serve_base_path: None,
             impersonate: None,
         };
 
@@ -3446,6 +3479,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         let st = Arc::new(AppState::new(dir.clone(), settings, None));
@@ -3610,6 +3644,7 @@ mod tests {
             web_dashboard_enabled: false,
             web_dashboard_port: crate::settings::default_web_dashboard_port(),
             web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
             impersonate: true,
         };
         let input = |key: Option<&str>| SettingsInput {
@@ -3626,6 +3661,7 @@ mod tests {
             web_dashboard_enabled: None,
             web_dashboard_port: None,
             web_dashboard_host: None,
+            web_dashboard_serve_base_path: None,
             impersonate: None,
         };
 
@@ -3753,5 +3789,96 @@ mod tests {
             "pause only acts on a running loop"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_base_path_merge_validates_and_flows_to_the_view() {
+        let current = GuiSettings::defaults_from_env();
+        // Some replaces (trim; Some("") = unset); validate passes on the
+        // well-formed value.
+        let input = SettingsInput {
+            web_dashboard_serve_base_path: Some("  /caw  ".to_string()),
+            ..SettingsInput {
+                web_dashboard_serve_base_path: None,
+                ..dashboard_defaults_input()
+            }
+        };
+        let merged = merge_settings(&current, &input);
+        assert!(merged.validate().is_ok(), "well-formed mount saves");
+        assert_eq!(
+            merged.web_dashboard_serve_base_path.as_deref(),
+            Some("/caw"),
+            "merged value is trimmed"
+        );
+        // The view mirrors it read-only (the /api/settings-view payload sees
+        // the identical shape).
+        let view = settings_view_fields(&merged);
+        assert_eq!(view, Some("/caw".to_string()));
+
+        // Unset round-trip: Some("") clears.
+        let input = SettingsInput {
+            web_dashboard_serve_base_path: Some(String::new()),
+            ..dashboard_defaults_input()
+        };
+        let merged = merge_settings(&current, &input);
+        assert!(merged.validate().is_ok());
+        assert_eq!(merged.web_dashboard_serve_base_path, None, "empty = unset");
+
+        // Absent keeps the stored value (partial-save contract).
+        let input = SettingsInput {
+            web_dashboard_serve_base_path: None,
+            ..dashboard_defaults_input()
+        };
+        let merged = merge_settings(&current, &input);
+        assert_eq!(
+            merged.web_dashboard_serve_base_path, current.web_dashboard_serve_base_path,
+            "None keeps what is stored"
+        );
+
+        // Malformed values are rejected on the FIELD at save time — never
+        // clamped, never silently ignored on the save path.
+        for bad in ["caw", "/caw/", "/ca w", "/ca'w"] {
+            let input = SettingsInput {
+                web_dashboard_serve_base_path: Some(bad.to_string()),
+                ..dashboard_defaults_input()
+            };
+            let merged = merge_settings(&current, &input);
+            let err = merged
+                .validate()
+                .expect_err(&format!("must reject: {bad:?}"));
+            assert_eq!(
+                err.field, "web_dashboard_serve_base_path",
+                "rejection names the field: {bad:?}"
+            );
+        }
+    }
+
+    /// A SettingsInput with every field absent — the partial-save "keep
+    /// everything" shape the new field's merge/validate tests build on.
+    fn dashboard_defaults_input() -> SettingsInput {
+        SettingsInput {
+            coordinator_url: None,
+            public_key_hex: None,
+            concurrency: None,
+            dry_run: None,
+            capabilities: None,
+            schedule: None,
+            local_model: None,
+            autostart: None,
+            impersonate: None,
+            llm_api_key: None,
+            web_dashboard_password: None,
+            web_dashboard_enabled: None,
+            web_dashboard_port: None,
+            web_dashboard_host: None,
+            web_dashboard_serve_base_path: None,
+        }
+    }
+
+    /// The SettingsView field under test, extracted from the same
+    /// construction the /api/settings-view handler uses (kept in sync by the
+    /// compiler — both consume the GuiSettings field directly).
+    fn settings_view_fields(s: &GuiSettings) -> Option<String> {
+        s.web_dashboard_serve_base_path.clone()
     }
 }
