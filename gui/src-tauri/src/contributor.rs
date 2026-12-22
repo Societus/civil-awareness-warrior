@@ -1362,6 +1362,13 @@ fn park_auto_restore(st: &AppState, attempts: u8, error: &str) {
 /// loop with last_error set and the intent flag cleared — the user sees WHY
 /// and presses Start. The counter resets after AUTO_RESTORE_HEALTHY_TICKS of
 /// Running.
+///
+/// Reachability gate: parking only fires when the coordinator ANSWERS.
+/// While it is unreachable (boot/resume before the network is up), the
+/// exhausted ladder resets and keeps waiting — a laptop that resumes
+/// offline must not park a loop the user wanted running. Only a failure
+/// that happens while the coordinator is provably reachable counts as a
+/// real give-up (bad config, auth, rejected register).
 async fn restore_tick(st: &Arc<AppState>) {
     if !st.loop_wanted_running.load(Ordering::Relaxed) {
         return;
@@ -1387,7 +1394,17 @@ async fn restore_tick(st: &Arc<AppState>) {
                 let error = guard(&st.last_error)
                     .clone()
                     .unwrap_or_else(|| "the loop stopped".to_string());
-                park_auto_restore(st, failed, &error);
+                if coordinator_reachable(st).await {
+                    park_auto_restore(st, failed, &error);
+                } else {
+                    // Network absent: keep waiting instead of parking. The
+                    // ladder restarts from the shortest backoff so the run
+                    // returns as soon as the network does.
+                    st.auto_restore_attempts.store(0, Ordering::Relaxed);
+                    st.auto_restore_waited_ticks.store(0, Ordering::Relaxed);
+                    *guard(&st.last_error) =
+                        Some("coordinator unreachable — holding the auto-restore ladder until the network is back".to_string());
+                }
                 return;
             };
             let waited = st.auto_restore_waited_ticks.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1399,12 +1416,31 @@ async fn restore_tick(st: &Arc<AppState>) {
             st.auto_restore_attempts.store(attempts, Ordering::Relaxed);
             if let Err(e) = begin_run(st).await {
                 if usize::from(attempts) == AUTO_RESTORE_BACKOFF_SECS.len() {
-                    park_auto_restore(st, attempts, &e);
+                    if coordinator_reachable(st).await {
+                        park_auto_restore(st, attempts, &e);
+                    } else {
+                        st.auto_restore_attempts.store(0, Ordering::Relaxed);
+                        st.auto_restore_waited_ticks.store(0, Ordering::Relaxed);
+                        *guard(&st.last_error) = Some(format!(
+                            "coordinator unreachable — holding the auto-restore ladder until the network is back ({e})"
+                        ));
+                    }
                 }
             }
         }
         Phase::Starting | Phase::Stopping | Phase::Paused => {}
     }
+}
+
+/// One cheap probe: does the configured coordinator answer /health right
+/// now? The auto-restore park decision gates on this — "failed while
+/// reachable" is a real give-up, "failed while unreachable" is just the
+/// network not being up yet.
+async fn coordinator_reachable(st: &AppState) -> bool {
+    let Ok(api) = st.api_client() else {
+        return false;
+    };
+    api.health().await.is_ok()
 }
 
 /// Safety-monitor tick: the sidecar lifecycle convergence loop. While the
@@ -4110,12 +4146,17 @@ mod tests {
     #[test]
     fn auto_restore_backs_off_then_parks_after_four_failures() {
         assert_eq!(AUTO_RESTORE_BACKOFF_SECS, [5, 30, 120, 600]);
+        // The park branch now gates on coordinator reachability: point the
+        // settings at the fake coordinator so the probe answers and the
+        // park fires exactly as before the gate existed.
+        let fake = spawn_fake_coordinator();
         let dir = std::env::temp_dir().join("lhc-gui-auto-restore-exhaust-test");
         let _ = fs::remove_dir_all(&dir);
         // Every capability off → Runner::new refuses (empty capability set),
         // so begin_run fails SYNCHRONOUSLY — a deterministic failure for the
         // budget test, no network involved.
         let mut s = GuiSettings::defaults_from_env();
+        s.coordinator_url = fake.base_url.clone();
         s.capabilities = Capabilities {
             examination: false,
             ingest: false,
@@ -4177,6 +4218,70 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn auto_restore_unreachable_coordinator_holds_ladder_instead_of_parking() {
+        // The reachability gate: the same four synchronous failures, but the
+        // coordinator is UNREACHABLE (unroutable loopback port) — the ladder
+        // must reset and keep waiting instead of parking the loop. A laptop
+        // that resumes before its network is up keeps its wanted-running
+        // loop until the coordinator answers.
+        let dir = std::env::temp_dir().join("lhc-gui-auto-restore-offline-test");
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = GuiSettings::defaults_from_env();
+        s.coordinator_url = "http://127.0.0.1:1".to_string(); // unroutable on purpose
+        s.capabilities = Capabilities {
+            examination: false,
+            ingest: false,
+            alt_source: false,
+            state_walk: false,
+            search: false,
+            classify: false,
+            generic: false,
+        };
+        let st = Arc::new(AppState::new(dir.clone(), s, None));
+
+        tauri::async_runtime::block_on(async {
+            st.set_loop_wanted_running(true);
+            st.set_phase(Phase::Idle);
+
+            // Burn the whole ladder offline: every rung fails, and the last
+            // rung's probe finds the coordinator unreachable — no park.
+            for (i, delay_secs) in AUTO_RESTORE_BACKOFF_SECS.iter().enumerate() {
+                for _ in 1..delay_secs / AUTO_RESTORE_POLL_SECS {
+                    restore_tick(&st).await;
+                }
+                restore_tick(&st).await;
+                assert_eq!(
+                    usize::from(st.auto_restore_attempts.load(Ordering::Relaxed)),
+                    (i + 1) % AUTO_RESTORE_BACKOFF_SECS.len(),
+                    "offline exhaustion must reset the ladder, not climb past the end"
+                );
+            }
+            assert!(
+                st.loop_wanted_running.load(Ordering::Relaxed),
+                "an unreachable coordinator must never clear the run intent"
+            );
+            let err = guard(&st.last_error).clone().unwrap_or_default();
+            assert!(
+                err.contains("coordinator unreachable"),
+                "the surfaced error must say the loop is being held for the network: {err}"
+            );
+
+            // Still trying: a further tick re-enters the attempt path (the
+            // ladder restarted from the shortest backoff).
+            for _ in 1..AUTO_RESTORE_BACKOFF_SECS[0] / AUTO_RESTORE_POLL_SECS {
+                restore_tick(&st).await;
+            }
+            restore_tick(&st).await;
+            assert_eq!(
+                st.auto_restore_attempts.load(Ordering::Relaxed),
+                1,
+                "the held ladder keeps attempting"
+            );
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn outage_settings(coordinator_url: String) -> GuiSettings {
         let mut s = GuiSettings::defaults_from_env();
         s.coordinator_url = coordinator_url;
@@ -4200,7 +4305,7 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_outage_walks_the_backoff_ladder_then_parks() {
+    fn coordinator_outage_walks_the_backoff_ladder_then_holds() {
         let dir = std::env::temp_dir().join("lhc-gui-outage-ladder-test");
         let _ = fs::remove_dir_all(&dir);
         // Nothing listens on port 1: begin_run is Ok, the run then fails.
@@ -4229,15 +4334,22 @@ mod tests {
             }
 
             restore_tick(&st).await;
-            assert!(!st.loop_wanted_running.load(Ordering::Relaxed));
+            // Reachability gate: an outage must NOT park a wanted loop —
+            // the ladder resets and keeps waiting for the network instead.
+            assert!(
+                st.loop_wanted_running.load(Ordering::Relaxed),
+                "an outage holds the loop; only a reachable-coordinator failure parks it"
+            );
             let err = guard(&st.last_error).clone().unwrap_or_default();
             assert!(
-                err.contains("4 failed attempts") && err.contains("register failed"),
+                err.contains("coordinator unreachable"),
                 "must say why: {err}"
             );
-            restore_tick(&st).await;
-            assert_eq!(st.phase(), Phase::Error, "no restore after parking");
-            assert_eq!(guard(&st.last_error).clone().unwrap_or_default(), err);
+            assert_eq!(
+                st.auto_restore_attempts.load(Ordering::Relaxed),
+                0,
+                "the ladder restarted from the shortest backoff"
+            );
         });
         let _ = fs::remove_dir_all(&dir);
     }
