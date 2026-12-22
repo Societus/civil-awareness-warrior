@@ -36,7 +36,7 @@
 use super::{fetch_page, manifest_scaffold, parse_payload, ExecContext, Outcome};
 use crate::api::{FailureType, GenericPayload};
 use crate::error::ChunkFailure;
-use crate::llm::{parse_json_object, template_for_in, LlmLane};
+use crate::llm::{parse_json_object, render_template, template_for_in, LlmLane};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -92,19 +92,17 @@ pub(crate) async fn execute(
             "generic chunk leased but the LLM lane is not configured",
         )
     })?;
-    let user = template
-        .user_template
-        .replace("{input}", &input_str)
-        .replace(
-            "{urls}",
-            &payload
-                .input
-                .urls
-                .iter()
-                .map(|u| format!("- {u}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+    let urls = payload
+        .input
+        .urls
+        .iter()
+        .map(|u| format!("- {u}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let user = render_template(
+        &template.user_template,
+        &[("input", &input_str), ("urls", &urls)],
+    );
 
     let content = lane
         .endpoint

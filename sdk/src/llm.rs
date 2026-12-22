@@ -206,14 +206,46 @@ pub fn render_search_result_relevance(
     rubric: &ClassifyRubric,
     input_json: &str,
 ) -> (String, String) {
-    // Plain slot replacement over the same constant text the built-in
-    // registry serves — one source of truth for the prompt bytes.
-    let user = BUILTIN_CLASSIFY_USER_TEMPLATE
-        .replace("{objective}", &rubric.objective)
-        .replace("{relevant}", &bullet_list(&rubric.relevant_criteria))
-        .replace("{irrelevant}", &bullet_list(&rubric.irrelevant_criteria))
-        .replace("{input}", input_json);
+    // Same constant text the built-in registry serves — one source of truth
+    // for the prompt bytes.
+    let user = render_template(
+        BUILTIN_CLASSIFY_USER_TEMPLATE,
+        &[
+            ("objective", &rubric.objective),
+            ("relevant", &bullet_list(&rubric.relevant_criteria)),
+            ("irrelevant", &bullet_list(&rubric.irrelevant_criteria)),
+            ("input", input_json),
+        ],
+    );
     (BUILTIN_CLASSIFY_SYSTEM.to_string(), user)
+}
+
+/// Fill `{name}` slots in one left-to-right pass. Inserted values are never
+/// rescanned, so slot names inside them stay literal; unknown names pass
+/// through unchanged.
+pub fn render_template(template: &str, slots: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let filled = slots.iter().find_map(|(name, value)| {
+            let tail = rest[1..].strip_prefix(name)?.strip_prefix('}')?;
+            Some((*value, tail))
+        });
+        match filled {
+            Some((value, tail)) => {
+                out.push_str(value);
+                rest = tail;
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn bullet_list(items: &[String]) -> String {
@@ -574,6 +606,41 @@ mod tests {
             Some(CLASSIFY_VERDICT_SCHEMA_V1)
         );
         assert!(template_for("something_else_v9").is_none());
+    }
+
+    #[test]
+    fn render_template_never_rescans_inserted_text() {
+        let template = "page: {input}\nurls: {urls}";
+        assert_eq!(
+            render_template(
+                template,
+                &[("input", "see {urls}"), ("urls", "- https://x/{input}")]
+            ),
+            "page: see {urls}\nurls: - https://x/{input}"
+        );
+
+        let mut r = rubric();
+        r.relevant_criteria = vec!["mentions {relevant} and {input}".to_string()];
+        let (_, user) = render_search_result_relevance(&r, "{}");
+        assert!(user.contains("- mentions {relevant} and {input}"));
+    }
+
+    #[test]
+    fn render_template_matches_sequential_replace_without_collisions() {
+        let template = "{{input}} {input}{input} {unknown} { {urls} {input";
+        assert_eq!(
+            render_template(template, &[("input", "é"), ("urls", "- u")]),
+            template.replace("{input}", "é").replace("{urls}", "- u")
+        );
+
+        let r = rubric();
+        let (_, user) = render_search_result_relevance(&r, r#"{"queries":[]}"#);
+        let old = BUILTIN_CLASSIFY_USER_TEMPLATE
+            .replace("{objective}", &r.objective)
+            .replace("{relevant}", &bullet_list(&r.relevant_criteria))
+            .replace("{irrelevant}", &bullet_list(&r.irrelevant_criteria))
+            .replace("{input}", r#"{"queries":[]}"#);
+        assert_eq!(user, old);
     }
 
     #[test]
