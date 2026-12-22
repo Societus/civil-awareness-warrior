@@ -671,28 +671,39 @@ fn is_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
-/// The full per-segment rule [`path_problems`] applies, for a lone directory
-/// name: a path segment with no trailing dot and no Windows device stem.
-pub(crate) fn is_portable_segment(s: &str) -> bool {
+/// The one segment rule, shared by manifest paths and lone directory names:
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, no trailing dot, no Windows device
+/// stem. Returns why `s` breaks it, or `None` when it passes.
+fn segment_problem(s: &str) -> Option<&'static str> {
+    let bytes = s.as_bytes();
+    let charset_ok = bytes.split_first().is_some_and(|(first, rest)| {
+        first.is_ascii_alphanumeric()
+            && rest.len() <= 63
+            && rest
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+    });
+    if !charset_ok {
+        return Some(
+            "must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ (no dotfiles, no '..', no spaces/non-ASCII)",
+        );
+    }
+    if s.ends_with('.') {
+        return Some("ends with '.' (Windows strips it)");
+    }
     let stem = s.split('.').next().unwrap_or_default();
-    is_path_segment(s)
-        && !s.ends_with('.')
-        && !WINDOWS_RESERVED_STEMS
-            .iter()
-            .any(|w| w.eq_ignore_ascii_case(stem))
+    if WINDOWS_RESERVED_STEMS
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(stem))
+    {
+        return Some("is a reserved Windows device name");
+    }
+    None
 }
 
-/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` — one portable path segment.
-fn is_path_segment(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let Some((&first, rest)) = bytes.split_first() else {
-        return false;
-    };
-    first.is_ascii_alphanumeric()
-        && rest.len() <= 63
-        && rest
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+/// One portable path segment (see [`segment_problem`]).
+pub(crate) fn is_path_segment(s: &str) -> bool {
+    segment_problem(s).is_none()
 }
 
 fn is_hex(s: &str, len: usize) -> bool {
@@ -770,21 +781,8 @@ pub fn path_problems(path: &str) -> Vec<String> {
         probs.push("control characters in path".to_string());
     }
     for seg in path.split('/') {
-        if !is_path_segment(seg) {
-            probs.push(format!(
-                "segment {seg:?} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ (no dotfiles, no '..', no spaces/non-ASCII)"
-            ));
-            continue;
-        }
-        if seg.ends_with('.') {
-            probs.push(format!("segment {seg:?} ends with '.' (Windows strips it)"));
-        }
-        let stem = seg.split('.').next().unwrap_or_default();
-        if WINDOWS_RESERVED_STEMS
-            .iter()
-            .any(|w| w.eq_ignore_ascii_case(stem))
-        {
-            probs.push(format!("segment {seg:?} is a reserved Windows device name"));
+        if let Some(problem) = segment_problem(seg) {
+            probs.push(format!("segment {seg:?} {problem}"));
         }
     }
     probs

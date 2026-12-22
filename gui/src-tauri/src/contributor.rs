@@ -981,7 +981,7 @@ impl AppState {
 fn pointed_content_dir(data_dir: &Path) -> Option<PathBuf> {
     use crate::update::{store, verify};
     let pointer = store::load_pointer(data_dir)?;
-    if !verify::is_portable_segment(&pointer.dir) {
+    if !verify::is_path_segment(&pointer.dir) {
         store::log_line(
             data_dir,
             &format!(
