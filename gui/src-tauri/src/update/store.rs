@@ -35,7 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::verify::{Roster, Version};
+use super::verify::{is_path_segment, Roster, Version};
 
 pub const TRUST_FILE: &str = "trust.json";
 pub const TRUST_BAK_FILE: &str = "trust.json.bak";
@@ -522,13 +522,28 @@ pub fn pin_built_in_floor_for_tests(v: Version) {
     let _ = BUILT_IN_FLOOR_FOR_TESTS.set(v);
 }
 
+/// The content directory the update pointer names, present or not. A pointer
+/// whose `dir` is not a single safe path segment counts as no pointer.
+pub(crate) fn pointed_content_dir(data_dir: &Path) -> Option<PathBuf> {
+    let pointer = load_pointer(data_dir)?;
+    if !is_path_segment(&pointer.dir) {
+        log_line(
+            data_dir,
+            &format!(
+                "content pointer names an unsafe directory {:?}; ignoring it",
+                pointer.dir
+            ),
+        );
+        return None;
+    }
+    Some(content_root(data_dir).join(pointer.dir))
+}
+
 /// The live content directory, when one has been applied. `None` on a stock
 /// install (nothing has been downloaded yet; the app runs on what it
 /// shipped with).
 pub fn current_content_dir(data_dir: &Path) -> Option<PathBuf> {
-    let pointer = load_pointer(data_dir)?;
-    let dir = content_root(data_dir).join(&pointer.dir);
-    dir.is_dir().then_some(dir)
+    pointed_content_dir(data_dir).filter(|dir| dir.is_dir())
 }
 
 // ---------------------------------------------------------------------------
@@ -932,6 +947,35 @@ mod tests {
         let mut bad = store.clone();
         bad.roster = Some(serde_json::json!({"schema": "caw-approver-roster/v1", "seq": "one"}));
         assert!(held_roster(&dir, &bad).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsafe_pointer_dir_counts_as_no_pointer_and_is_logged() {
+        let dir = temp_dir("pointer-dir");
+        let mut pointer = ContentPointer {
+            version: "0.1.10".to_string(),
+            dir: "v0.1.10".to_string(),
+            previous_dir: None,
+            clean: false,
+        };
+        save_pointer(&dir, &pointer).unwrap();
+        assert_eq!(
+            pointed_content_dir(&dir),
+            Some(content_root(&dir).join("v0.1.10"))
+        );
+
+        // The escape target exists, so only the segment check can refuse it.
+        fs::create_dir_all(dir.join("evil")).unwrap();
+        for bad in ["../evil", "/etc", "a/b", "", "v0.1.10.", "nul"] {
+            pointer.dir = bad.to_string();
+            save_pointer(&dir, &pointer).unwrap();
+            assert_eq!(pointed_content_dir(&dir), None, "{bad:?}");
+            assert_eq!(current_content_dir(&dir), None, "{bad:?}");
+        }
+        assert!(fs::read_to_string(log_path(&dir))
+            .unwrap()
+            .contains("unsafe directory \"../evil\""));
         let _ = fs::remove_dir_all(&dir);
     }
 

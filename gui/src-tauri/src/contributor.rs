@@ -976,24 +976,6 @@ impl AppState {
 // Run-loop lifecycle
 // ---------------------------------------------------------------------------
 
-/// The content directory the update pointer names. A pointer whose `dir` is
-/// not a single safe path segment counts as no pointer.
-fn pointed_content_dir(data_dir: &Path) -> Option<PathBuf> {
-    use crate::update::{store, verify};
-    let pointer = store::load_pointer(data_dir)?;
-    if !verify::is_path_segment(&pointer.dir) {
-        store::log_line(
-            data_dir,
-            &format!(
-                "content pointer names an unsafe directory {:?}; ignoring it",
-                pointer.dir
-            ),
-        );
-        return None;
-    }
-    Some(store::content_root(data_dir).join(pointer.dir))
-}
-
 /// Spawn the lib run loop for the currently persisted settings. Shared by
 /// the Start/Resume commands, the tray Resume item, and the schedule
 /// auto-resume — the single code path the pause/resume tests exercise.
@@ -1048,7 +1030,7 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     let capabilities = st.capabilities_vec();
     // Live update-content dir for prompt templates (generic executor).
     // None while no pointer exists — byte-identical to the pre-content SDK.
-    let content_dir = pointed_content_dir(&st.data_dir);
+    let content_dir = crate::update::store::pointed_content_dir(&st.data_dir);
     let (stop_tx, stop_rx) = watch::channel(false);
     let runner = match Runner::new(
         cfg,
@@ -3974,34 +3956,6 @@ mod tests {
             st.pause_user().is_err(),
             "pause only acts on a running loop"
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn unsafe_pointer_dir_counts_as_no_pointer_and_is_logged() {
-        use crate::update::store;
-        let dir = std::env::temp_dir().join("lhc-gui-pointer-dir-test");
-        let _ = fs::remove_dir_all(&dir);
-        let mut pointer = store::ContentPointer {
-            version: "0.1.10".to_string(),
-            dir: "v0.1.10".to_string(),
-            previous_dir: None,
-            clean: false,
-        };
-        store::save_pointer(&dir, &pointer).unwrap();
-        assert_eq!(
-            pointed_content_dir(&dir),
-            Some(store::content_root(&dir).join("v0.1.10"))
-        );
-
-        for bad in ["../evil", "/etc", "a/b", "", "v0.1.10.", "nul"] {
-            pointer.dir = bad.to_string();
-            store::save_pointer(&dir, &pointer).unwrap();
-            assert_eq!(pointed_content_dir(&dir), None, "{bad:?}");
-        }
-        assert!(fs::read_to_string(store::log_path(&dir))
-            .unwrap()
-            .contains("unsafe directory \"../evil\""));
         let _ = fs::remove_dir_all(&dir);
     }
 
