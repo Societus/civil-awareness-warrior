@@ -138,6 +138,11 @@ const AUTO_RESTORE_POLL_SECS: u64 = 5;
 /// attempt budget. The last failure parks the loop (~12.5 min of failures), so
 /// a begin_run that cannot succeed does not retry forever.
 const AUTO_RESTORE_BACKOFF_SECS: [u64; 4] = [AUTO_RESTORE_POLL_SECS, 30, 120, 600];
+/// Restore ticks a run must stay Running before it counts as healthy and
+/// clears the failure count (3 minutes). A run enters Running before any
+/// network I/O, and against a silent coordinator the register and health
+/// calls each take up to the 60 s HTTP timeout to fail.
+const AUTO_RESTORE_HEALTHY_TICKS: u8 = (180 / AUTO_RESTORE_POLL_SECS) as u8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -236,12 +241,14 @@ pub struct AppState {
     /// loop exit. The auto-restore tick reads it to self-heal a loop task
     /// killed by a suspend/crash.
     loop_wanted_running: AtomicBool,
-    /// Consecutive failed auto-restore attempts; reset whenever the loop
-    /// reaches Running. Once AUTO_RESTORE_BACKOFF_SECS is used up the tick
-    /// stops retrying (last_error carries the reason).
+    /// Consecutive failed auto-restore attempts; reset by a healthy run
+    /// period or a fresh Start/Resume. Once AUTO_RESTORE_BACKOFF_SECS is
+    /// used up the tick stops retrying (last_error carries the reason).
     auto_restore_attempts: AtomicU8,
     /// Restore ticks spent waiting for the next attempt's backoff delay.
     auto_restore_waited_ticks: AtomicU8,
+    /// Restore ticks the current run has been seen Running.
+    auto_restore_running_ticks: AtomicU8,
 }
 
 impl AppState {
@@ -273,6 +280,7 @@ impl AppState {
             loop_wanted_running: AtomicBool::new(runtime.loop_wanted_running),
             auto_restore_attempts: AtomicU8::new(0),
             auto_restore_waited_ticks: AtomicU8::new(0),
+            auto_restore_running_ticks: AtomicU8::new(0),
         }
     }
 
@@ -281,6 +289,12 @@ impl AppState {
     fn set_loop_wanted_running(&self, v: bool) {
         self.loop_wanted_running.store(v, Ordering::Relaxed);
         self.flush_runtime();
+    }
+
+    /// Give auto-restore its full attempt budget again.
+    fn reset_restore_ladder(&self) {
+        self.auto_restore_attempts.store(0, Ordering::Relaxed);
+        self.auto_restore_waited_ticks.store(0, Ordering::Relaxed);
     }
 
     /// Write runtime.json from the live atomics. Pauses, run endings and
@@ -1003,6 +1017,7 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     st.runtime_prev_uptime.store(0, Ordering::Relaxed);
     st.pause_reason.store(0, Ordering::Relaxed);
     st.respawn_attempts.store(0, Ordering::Relaxed);
+    st.auto_restore_running_ticks.store(0, Ordering::Relaxed);
 
     let fail = |msg: String| {
         // A failed start must not leave a half-spawned sidecar behind.
@@ -1060,10 +1075,9 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     });
     st.set_phase(Phase::Running);
     st.set_pause_label();
-    // The loop is now genuinely wanted: persist the intent and clear any
-    // stale auto-restore failure count from the previous session.
+    // The loop is now genuinely wanted: persist the intent. The failure
+    // count stays — a spawned run can still die at its first network call.
     st.set_loop_wanted_running(true);
-    st.auto_restore_attempts.store(0, Ordering::Relaxed);
 
     let st = st.clone();
     tauri::async_runtime::spawn(async move {
@@ -1181,6 +1195,7 @@ pub fn web_run_pause(st: &Arc<AppState>, action: RunAction) -> Result<RunPauseOu
             }
             // Same spawn-shape as the tray Resume arm (failure feedback is
             // phase + last_error, never a blocking HTTP round-trip).
+            st.reset_restore_ladder();
             let st2: Arc<AppState> = st.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = begin_run(&st2).await;
@@ -1341,8 +1356,17 @@ async fn schedule_tick(st: &Arc<AppState>) {
         && phase == Phase::Paused
         && st.pause_reason.load(Ordering::Relaxed) == PAUSE_SCHEDULE
     {
+        st.reset_restore_ladder();
         let _ = begin_run(st).await;
     }
+}
+
+/// Stop auto-restoring and say why. The next Start/Resume re-arms it.
+fn park_auto_restore(st: &AppState, attempts: u8, error: &str) {
+    st.set_loop_wanted_running(false);
+    *guard(&st.last_error) = Some(format!(
+        "auto-restore gave up after the backoff ladder ({attempts} failed attempts): {error} — press Start to run again"
+    ));
 }
 
 /// Auto-restore tick: when the persisted intent says the loop should run
@@ -1354,7 +1378,8 @@ async fn schedule_tick(st: &Arc<AppState>) {
 /// schedule auto-resume that checks pause_reason == PAUSE_SCHEDULE). Failed
 /// attempts back off along AUTO_RESTORE_BACKOFF_SECS; the last one parks the
 /// loop with last_error set and the intent flag cleared — the user sees WHY
-/// and presses Start. The counter resets on any successful run period.
+/// and presses Start. The counter resets after AUTO_RESTORE_HEALTHY_TICKS of
+/// Running.
 async fn restore_tick(st: &Arc<AppState>) {
     if !st.loop_wanted_running.load(Ordering::Relaxed) {
         return;
@@ -1364,14 +1389,24 @@ async fn restore_tick(st: &Arc<AppState>) {
     }
     match st.phase() {
         Phase::Running => {
-            // A healthy run period clears the failure count.
-            st.auto_restore_attempts.store(0, Ordering::Relaxed);
-            st.auto_restore_waited_ticks.store(0, Ordering::Relaxed);
+            let ran = st
+                .auto_restore_running_ticks
+                .load(Ordering::Relaxed)
+                .saturating_add(1);
+            st.auto_restore_running_ticks.store(ran, Ordering::Relaxed);
+            if ran >= AUTO_RESTORE_HEALTHY_TICKS {
+                st.reset_restore_ladder();
+            }
         }
         Phase::Idle | Phase::Error => {
             let failed = st.auto_restore_attempts.load(Ordering::Relaxed);
             let Some(&delay_secs) = AUTO_RESTORE_BACKOFF_SECS.get(usize::from(failed)) else {
-                return; // parked: the flag was cleared on the final failure
+                // The last attempt spawned a run that then died.
+                let error = guard(&st.last_error)
+                    .clone()
+                    .unwrap_or_else(|| "the loop stopped".to_string());
+                park_auto_restore(st, failed, &error);
+                return;
             };
             let waited = st.auto_restore_waited_ticks.fetch_add(1, Ordering::Relaxed) + 1;
             if u64::from(waited) * AUTO_RESTORE_POLL_SECS < delay_secs {
@@ -1382,10 +1417,7 @@ async fn restore_tick(st: &Arc<AppState>) {
             st.auto_restore_attempts.store(attempts, Ordering::Relaxed);
             if let Err(e) = begin_run(st).await {
                 if usize::from(attempts) == AUTO_RESTORE_BACKOFF_SECS.len() {
-                    st.set_loop_wanted_running(false);
-                    *guard(&st.last_error) = Some(format!(
-                        "auto-restore gave up after the backoff ladder ({attempts} failed attempts): {e} — press Start to run again"
-                    ));
+                    park_auto_restore(st, attempts, &e);
                 }
             }
         }
@@ -2330,7 +2362,9 @@ pub fn status_payload(st: &AppState) -> UiStatus {
 
 #[tauri::command]
 pub async fn start_contributor(app: AppHandle) -> Result<(), String> {
-    begin_run(app.state::<Arc<AppState>>().inner()).await
+    let st = app.state::<Arc<AppState>>();
+    st.reset_restore_ladder();
+    begin_run(st.inner()).await
 }
 
 #[tauri::command]
@@ -2345,7 +2379,10 @@ pub async fn resume_contributor(app: AppHandle) -> Result<(), String> {
         Phase::Running | Phase::Starting | Phase::Stopping => {
             Err("contributor loop already active — use Pause".to_string())
         }
-        _ => begin_run(st.inner()).await,
+        _ => {
+            st.reset_restore_ladder();
+            begin_run(st.inner()).await
+        }
     }
 }
 
@@ -4044,7 +4081,7 @@ mod tests {
             assert!(st.loop_wanted_running.load(Ordering::Relaxed));
 
             // One restore tick brings the loop back, identity reused. Start
-            // deep in the backoff ladder: the successful begin_run resets it.
+            // deep in the backoff ladder: only a healthy run period resets it.
             let hits_before = lease_hits();
             st.auto_restore_attempts.store(3, Ordering::Relaxed);
             let last_wait_ticks = AUTO_RESTORE_BACKOFF_SECS[3] / AUTO_RESTORE_POLL_SECS;
@@ -4055,8 +4092,8 @@ mod tests {
             restore_tick(&st).await;
             assert_eq!(
                 st.auto_restore_attempts.load(Ordering::Relaxed),
-                0,
-                "a successful begin_run resets the counter"
+                4,
+                "begin_run Ok alone must not reset the counter"
             );
             let deadline = Instant::now() + Duration::from_secs(12);
             while (st.phase() != Phase::Running || lease_hits() <= hits_before)
@@ -4070,6 +4107,12 @@ mod tests {
                 st.phase()
             );
             assert_eq!(register_hits(), 1, "identity reused, not re-registered");
+
+            // A healthy run period clears the count.
+            for _ in 0..AUTO_RESTORE_HEALTHY_TICKS {
+                restore_tick(&st).await;
+            }
+            assert_eq!(st.auto_restore_attempts.load(Ordering::Relaxed), 0);
 
             // A user pause clears the intent; the tick must then never
             // restore — even with phase Idle and a stale non-user reason
@@ -4176,6 +4219,132 @@ mod tests {
                 0,
                 "parked loop never re-enters the attempt path"
             );
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn outage_settings(coordinator_url: String) -> GuiSettings {
+        let mut s = GuiSettings::defaults_from_env();
+        s.coordinator_url = coordinator_url;
+        s.public_key_hex = "ab".repeat(32);
+        s.dry_run = true;
+        s.schedule = ScheduleCfg::default();
+        s.local_model = settings::LocalModelCfg::default();
+        s
+    }
+
+    async fn settle_to_error(st: &AppState) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while st.phase() != Phase::Error {
+            assert!(
+                Instant::now() < deadline,
+                "run never failed: {:?}",
+                st.phase()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn coordinator_outage_walks_the_backoff_ladder_then_parks() {
+        let dir = std::env::temp_dir().join("lhc-gui-outage-ladder-test");
+        let _ = fs::remove_dir_all(&dir);
+        // Nothing listens on port 1: begin_run is Ok, the run then fails.
+        let settings = outage_settings("http://127.0.0.1:1".to_string());
+        let st = Arc::new(AppState::new(dir.clone(), settings, None));
+
+        tauri::async_runtime::block_on(async {
+            begin_run(&st).await.expect("begin_run does no network I/O");
+            settle_to_error(&st).await;
+
+            for (i, delay_secs) in AUTO_RESTORE_BACKOFF_SECS.iter().enumerate() {
+                for _ in 1..delay_secs / AUTO_RESTORE_POLL_SECS {
+                    restore_tick(&st).await;
+                }
+                assert_eq!(st.phase(), Phase::Error, "early attempt {i}");
+                assert_eq!(
+                    usize::from(st.auto_restore_attempts.load(Ordering::Relaxed)),
+                    i
+                );
+                restore_tick(&st).await;
+                assert_eq!(
+                    usize::from(st.auto_restore_attempts.load(Ordering::Relaxed)),
+                    i + 1
+                );
+                settle_to_error(&st).await;
+            }
+
+            restore_tick(&st).await;
+            assert!(!st.loop_wanted_running.load(Ordering::Relaxed));
+            let err = guard(&st.last_error).clone().unwrap_or_default();
+            assert!(
+                err.contains("4 failed attempts") && err.contains("register failed"),
+                "must say why: {err}"
+            );
+            restore_tick(&st).await;
+            assert_eq!(st.phase(), Phase::Error, "no restore after parking");
+            assert_eq!(guard(&st.last_error).clone().unwrap_or_default(), err);
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_coordinator_does_not_count_as_a_healthy_run_too_early() {
+        let dir = std::env::temp_dir().join("lhc-gui-silent-coordinator-test");
+        let _ = fs::remove_dir_all(&dir);
+        // Bound but never answering: the run stays Running until the HTTP
+        // timeout, far longer than this test.
+        let deaf = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", deaf.local_addr().expect("addr"));
+        let st = Arc::new(AppState::new(dir.clone(), outage_settings(url), None));
+
+        tauri::async_runtime::block_on(async {
+            begin_run(&st).await.expect("begin_run");
+            st.auto_restore_attempts.store(3, Ordering::Relaxed);
+            for _ in 1..AUTO_RESTORE_HEALTHY_TICKS {
+                restore_tick(&st).await;
+            }
+            assert_eq!(st.auto_restore_attempts.load(Ordering::Relaxed), 3);
+            restore_tick(&st).await;
+            assert_eq!(st.auto_restore_attempts.load(Ordering::Relaxed), 0);
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_start_and_schedule_resume_get_a_fresh_ladder() {
+        let dir = std::env::temp_dir().join("lhc-gui-fresh-ladder-test");
+        let _ = fs::remove_dir_all(&dir);
+        let mut settings = outage_settings("http://127.0.0.1:1".to_string());
+        // Equal bounds: the window is always open.
+        settings.schedule = ScheduleCfg {
+            enabled: true,
+            active_from: "00:00".to_string(),
+            active_until: "00:00".to_string(),
+        };
+        let st = Arc::new(AppState::new(dir.clone(), settings, None));
+        let spend = || {
+            st.auto_restore_attempts.store(3, Ordering::Relaxed);
+            st.auto_restore_waited_ticks.store(7, Ordering::Relaxed);
+        };
+        let ladder = || {
+            (
+                st.auto_restore_attempts.load(Ordering::Relaxed),
+                st.auto_restore_waited_ticks.load(Ordering::Relaxed),
+            )
+        };
+
+        tauri::async_runtime::block_on(async {
+            spend();
+            web_run_pause(&st, RunAction::Start).expect("start");
+            assert_eq!(ladder(), (0, 0));
+            settle_to_error(&st).await;
+
+            spend();
+            st.set_phase(Phase::Paused);
+            st.pause_reason.store(PAUSE_SCHEDULE, Ordering::Relaxed);
+            schedule_tick(&st).await;
+            assert_eq!(ladder(), (0, 0));
         });
         let _ = fs::remove_dir_all(&dir);
     }
