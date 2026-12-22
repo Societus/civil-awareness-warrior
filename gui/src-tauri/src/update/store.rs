@@ -937,6 +937,9 @@ mod tests {
 
     #[test]
     fn content_pointer_roundtrip_and_installed_version_fallback() {
+        // The pointer under test is 0.1.10: keep the compiled crate version
+        // out of the floor so release bumps cannot re-key this test.
+        pin_built_in_floor_for_tests(Version::new(0, 1, 9));
         let dir = temp_dir("pointer");
         assert_eq!(
             installed_version(&dir),

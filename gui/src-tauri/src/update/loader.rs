@@ -854,6 +854,9 @@ mod tests {
 
     #[tokio::test]
     async fn switch_publishes_the_dir_then_repoints_and_keeps_the_previous() {
+        // The fixtures are 0.1.10 content: keep the compiled crate version
+        // out of the floor so release bumps cannot re-key this test.
+        store::pin_built_in_floor_for_tests(Version::new(0, 1, 9));
         let dir = temp_dir("switch");
         let root = store::content_root(&dir);
         fs::create_dir_all(root.join("v0.1.9")).unwrap();
@@ -901,6 +904,9 @@ mod tests {
 
     #[test]
     fn previous_dir_is_reaped_only_after_a_clean_run() {
+        // The fixtures are 0.1.10 content: keep the compiled crate version
+        // out of the floor so release bumps cannot re-key this test.
+        store::pin_built_in_floor_for_tests(Version::new(0, 1, 9));
         let dir = temp_dir("reap");
         let root = store::content_root(&dir);
         fs::create_dir_all(root.join("v0.1.9")).unwrap();
