@@ -134,9 +134,10 @@ const SIDECAR_MAX_RESPAWN: u8 = 3;
 /// self-heal). Tight enough that a machine coming back from suspend is
 /// re-running within seconds, loose enough to be free.
 const AUTO_RESTORE_POLL_SECS: u64 = 5;
-/// Consecutive auto-restore attempts before giving up and surfacing the
-/// error (a begin_run that cannot succeed must not retry forever).
-const AUTO_RESTORE_MAX_ATTEMPTS: u8 = 3;
+/// Delay before each consecutive auto-restore attempt; the list length is the
+/// attempt budget. The last failure parks the loop (~12.5 min of failures), so
+/// a begin_run that cannot succeed does not retry forever.
+const AUTO_RESTORE_BACKOFF_SECS: [u64; 4] = [AUTO_RESTORE_POLL_SECS, 30, 120, 600];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -236,9 +237,11 @@ pub struct AppState {
     /// killed by a suspend/crash.
     loop_wanted_running: AtomicBool,
     /// Consecutive failed auto-restore attempts; reset whenever the loop
-    /// reaches Running. Past AUTO_RESTORE_MAX_ATTEMPTS the tick stops
-    /// retrying (last_error carries the reason).
+    /// reaches Running. Once AUTO_RESTORE_BACKOFF_SECS is used up the tick
+    /// stops retrying (last_error carries the reason).
     auto_restore_attempts: AtomicU8,
+    /// Restore ticks spent waiting for the next attempt's backoff delay.
+    auto_restore_waited_ticks: AtomicU8,
 }
 
 impl AppState {
@@ -269,6 +272,7 @@ impl AppState {
             operator_bridge: operator_bridge::BridgeState::new(),
             loop_wanted_running: AtomicBool::new(runtime.loop_wanted_running),
             auto_restore_attempts: AtomicU8::new(0),
+            auto_restore_waited_ticks: AtomicU8::new(0),
         }
     }
 
@@ -1347,10 +1351,10 @@ async fn schedule_tick(st: &Arc<AppState>) {
 /// the Start/Resume commands use. A user pause persisted the flag false and
 /// is never overridden here; a schedule pause keeps the flag true and is
 /// restored when schedule_tick's window opens again (mirroring the existing
-/// schedule auto-resume that checks pause_reason == PAUSE_SCHEDULE). Three
-/// consecutive failed attempts park the loop with last_error set and the
-/// intent flag cleared — the user sees WHY and presses Start; the counter
-/// resets on any successful run period.
+/// schedule auto-resume that checks pause_reason == PAUSE_SCHEDULE). Failed
+/// attempts back off along AUTO_RESTORE_BACKOFF_SECS; the last one parks the
+/// loop with last_error set and the intent flag cleared — the user sees WHY
+/// and presses Start. The counter resets on any successful run period.
 async fn restore_tick(st: &Arc<AppState>) {
     if !st.loop_wanted_running.load(Ordering::Relaxed) {
         return;
@@ -1362,17 +1366,25 @@ async fn restore_tick(st: &Arc<AppState>) {
         Phase::Running => {
             // A healthy run period clears the failure count.
             st.auto_restore_attempts.store(0, Ordering::Relaxed);
+            st.auto_restore_waited_ticks.store(0, Ordering::Relaxed);
         }
         Phase::Idle | Phase::Error => {
-            let attempts = st.auto_restore_attempts.fetch_add(1, Ordering::Relaxed) + 1;
-            if attempts > AUTO_RESTORE_MAX_ATTEMPTS {
+            let failed = st.auto_restore_attempts.load(Ordering::Relaxed);
+            let Some(&delay_secs) = AUTO_RESTORE_BACKOFF_SECS.get(usize::from(failed)) else {
                 return; // parked: the flag was cleared on the final failure
+            };
+            let waited = st.auto_restore_waited_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            if u64::from(waited) * AUTO_RESTORE_POLL_SECS < delay_secs {
+                return;
             }
+            st.auto_restore_waited_ticks.store(0, Ordering::Relaxed);
+            let attempts = failed + 1;
+            st.auto_restore_attempts.store(attempts, Ordering::Relaxed);
             if let Err(e) = begin_run(st).await {
-                if attempts == AUTO_RESTORE_MAX_ATTEMPTS {
+                if usize::from(attempts) == AUTO_RESTORE_BACKOFF_SECS.len() {
                     st.set_loop_wanted_running(false);
                     *guard(&st.last_error) = Some(format!(
-                        "auto-restore gave up after {AUTO_RESTORE_MAX_ATTEMPTS} failed attempts: {e} — press Start to run again"
+                        "auto-restore gave up after the backoff ladder ({attempts} failed attempts): {e} — press Start to run again"
                     ));
                 }
             }
@@ -4031,9 +4043,21 @@ mod tests {
             // The intent flag survives the crash — that is the whole point.
             assert!(st.loop_wanted_running.load(Ordering::Relaxed));
 
-            // One restore tick brings the loop back, identity reused.
+            // One restore tick brings the loop back, identity reused. Start
+            // deep in the backoff ladder: the successful begin_run resets it.
             let hits_before = lease_hits();
+            st.auto_restore_attempts.store(3, Ordering::Relaxed);
+            let last_wait_ticks = AUTO_RESTORE_BACKOFF_SECS[3] / AUTO_RESTORE_POLL_SECS;
+            for _ in 1..last_wait_ticks {
+                restore_tick(&st).await;
+            }
+            assert_eq!(st.phase(), Phase::Idle, "no attempt before the delay");
             restore_tick(&st).await;
+            assert_eq!(
+                st.auto_restore_attempts.load(Ordering::Relaxed),
+                0,
+                "a successful begin_run resets the counter"
+            );
             let deadline = Instant::now() + Duration::from_secs(12);
             while (st.phase() != Phase::Running || lease_hits() <= hits_before)
                 && Instant::now() < deadline
@@ -4087,7 +4111,8 @@ mod tests {
     }
 
     #[test]
-    fn auto_restore_exhausts_three_failed_attempts_and_surfaces_the_error() {
+    fn auto_restore_backs_off_then_parks_after_four_failures() {
+        assert_eq!(AUTO_RESTORE_BACKOFF_SECS, [5, 30, 120, 600]);
         let dir = std::env::temp_dir().join("lhc-gui-auto-restore-exhaust-test");
         let _ = fs::remove_dir_all(&dir);
         // Every capability off → Runner::new refuses (empty capability set),
@@ -4110,25 +4135,34 @@ mod tests {
             st.set_loop_wanted_running(true);
             st.set_phase(Phase::Idle);
 
-            restore_tick(&st).await;
-            assert_eq!(st.phase(), Phase::Error);
-            assert!(
-                st.loop_wanted_running.load(Ordering::Relaxed),
-                "attempt 1 failed but the budget is not spent"
-            );
-            restore_tick(&st).await;
-            assert!(
-                st.loop_wanted_running.load(Ordering::Relaxed),
-                "attempt 2 failed but the budget is not spent"
-            );
-            restore_tick(&st).await;
+            // Each attempt fires only once its delay has passed in ticks.
+            for (i, delay_secs) in AUTO_RESTORE_BACKOFF_SECS.iter().enumerate() {
+                assert!(
+                    st.loop_wanted_running.load(Ordering::Relaxed),
+                    "budget not spent after {i} failures"
+                );
+                for _ in 1..delay_secs / AUTO_RESTORE_POLL_SECS {
+                    restore_tick(&st).await;
+                }
+                assert_eq!(
+                    usize::from(st.auto_restore_attempts.load(Ordering::Relaxed)),
+                    i,
+                    "no attempt before the {delay_secs}s delay"
+                );
+                restore_tick(&st).await;
+                assert_eq!(
+                    usize::from(st.auto_restore_attempts.load(Ordering::Relaxed)),
+                    i + 1
+                );
+                assert_eq!(st.phase(), Phase::Error);
+            }
             assert!(
                 !st.loop_wanted_running.load(Ordering::Relaxed),
-                "attempt 3 parks the loop"
+                "attempt 4 parks the loop"
             );
             let err = guard(&st.last_error).clone().unwrap_or_default();
             assert!(
-                err.contains("auto-restore gave up after 3 failed attempts"),
+                err.contains("gave up after the backoff ladder (4 failed attempts)"),
                 "the surfaced error must say WHY: {err}"
             );
 
