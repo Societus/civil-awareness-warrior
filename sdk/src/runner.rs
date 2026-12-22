@@ -49,6 +49,11 @@ pub struct RunOptions {
     /// External stop signal; the runner shuts down when it fires. `None`
     /// installs a Ctrl-C handler instead (CLI behavior).
     pub shutdown_rx: Option<watch::Receiver<bool>>,
+    /// Update-content root for prompt templates (GUI slice 2). `None`
+    /// (CLI default) keeps behavior byte-identical to the pre-content SDK;
+    /// template ids not in the built-in registry then fail exactly as
+    /// before. See `crate::llm::template_for_in`.
+    pub content_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for RunOptions {
@@ -59,6 +64,7 @@ impl Default for RunOptions {
             capabilities: ALL_CHUNK_TYPES.to_vec(),
             dry_run: false,
             shutdown_rx: None,
+            content_dir: None,
         }
     }
 }
@@ -94,6 +100,8 @@ pub struct Runner {
     external_shutdown: Option<watch::Receiver<bool>>,
     stats: StatsHandle,
     shutdown_tx: watch::Sender<bool>,
+    /// Update-content root passed to every `ExecContext` (see RunOptions).
+    content_dir: Option<std::path::PathBuf>,
 }
 
 impl Runner {
@@ -134,6 +142,7 @@ impl Runner {
             capabilities: opts.capabilities,
             dry_run: opts.dry_run,
             once: opts.once,
+            content_dir: opts.content_dir,
             external_shutdown: opts.shutdown_rx,
             stats,
             shutdown_tx,
@@ -162,6 +171,7 @@ impl Runner {
             dry_run,
             once,
             external_shutdown,
+            content_dir,
             stats,
             shutdown_tx,
         } = self;
@@ -275,6 +285,7 @@ impl Runner {
             source_fetch,
             capabilities,
             dry_run,
+            content_dir,
             llm_lane,
             shutdown_tx,
             consecutive_verify_failures: AtomicU32::new(0),
@@ -352,6 +363,8 @@ struct RunState {
     source_fetch: crate::chunk::fetch::SourceFetch,
     capabilities: Vec<ChunkType>,
     dry_run: bool,
+    /// Update-content root passed to every `ExecContext` (see RunOptions).
+    content_dir: Option<std::path::PathBuf>,
     /// Local-LLM grading lane (classify chunks); None = not configured.
     llm_lane: Option<LlmLane>,
     shutdown_tx: watch::Sender<bool>,
@@ -588,7 +601,7 @@ async fn lease_round(
         search_proxy: Some(state.api.search_proxy(&creds_snapshot)),
         lease_lost: lost_rx,
         dry_run: state.dry_run,
-        content_dir: None,
+        content_dir: state.content_dir.clone(),
     };
 
     let executed = execute(&exec_ctx, &lease.contract).await;

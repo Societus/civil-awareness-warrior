@@ -29,6 +29,17 @@
 //! again — auto-resume only for schedule-initiated stops; a user-initiated
 //! Pause stays paused.
 //!
+//! Generic chunk capability (slice 2): registration keeps advertising the
+//! sdk's fixed six-type `ALL_CHUNK_TYPES` — the tracker vocabulary never
+//! sees `generic` from us unless it already knows the type. The settings
+//! `capabilities.generic` flag (default OFF, operator opt-in) only widens
+//! the LEASE-POLL capability list (`capabilities_vec` →
+//! `RunOptions::capabilities`), i.e. what this client accepts when a
+//! generic-aware tracker offers one. Prompt templates resolve against the
+//! live update-content dir (update::store pointer), passed through
+//! `RunOptions::content_dir` into every `ExecContext`; `None` when no
+//! content pointer exists yet.
+//!
 //! Lease targets: `StatsHandle` exposes `{chunk_type, chunk_id}` per slot
 //! but not the contract's `target_key` (the lib cannot be modified from
 //! here), so a 2 s enrichment task resolves chunk_id → target_key through
@@ -119,6 +130,13 @@ const SIDECAR_POLL_SECS: u64 = 10;
 /// Max consecutive safety respawns before giving up and surfacing the error
 /// (crash-looping llama-server must not burn a machine forever).
 const SIDECAR_MAX_RESPAWN: u8 = 3;
+/// How often the auto-restore tick checks for a dead loop (suspend/crash
+/// self-heal). Tight enough that a machine coming back from suspend is
+/// re-running within seconds, loose enough to be free.
+const AUTO_RESTORE_POLL_SECS: u64 = 5;
+/// Consecutive auto-restore attempts before giving up and surfacing the
+/// error (a begin_run that cannot succeed must not retry forever).
+const AUTO_RESTORE_MAX_ATTEMPTS: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -211,6 +229,16 @@ pub struct AppState {
     /// serves the last completed result to BOTH the webview invoke and the
     /// web dashboard.
     pub(crate) operator_bridge: operator_bridge::BridgeState,
+    /// Mirrors the persisted `runtime.json` flag: the loop is SUPPOSED to
+    /// run. Set true on every successful begin_run, false ONLY by an
+    /// explicit user pause — never by schedule stops, errors or any other
+    /// loop exit. The auto-restore tick reads it to self-heal a loop task
+    /// killed by a suspend/crash.
+    loop_wanted_running: AtomicBool,
+    /// Consecutive failed auto-restore attempts; reset whenever the loop
+    /// reaches Running. Past AUTO_RESTORE_MAX_ATTEMPTS the tick stops
+    /// retrying (last_error carries the reason).
+    auto_restore_attempts: AtomicU8,
 }
 
 impl AppState {
@@ -239,6 +267,30 @@ impl AppState {
             app,
             pause_reason: AtomicU8::new(0),
             operator_bridge: operator_bridge::BridgeState::new(),
+            loop_wanted_running: AtomicBool::new(runtime.loop_wanted_running),
+            auto_restore_attempts: AtomicU8::new(0),
+        }
+    }
+
+    /// Persist the loop-intent flag (and the runtime total) to runtime.json
+    /// — one writer shape shared with flush_runtime so the two never drift.
+    fn set_loop_wanted_running(&self, v: bool) {
+        self.loop_wanted_running.store(v, Ordering::Relaxed);
+        self.flush_runtime();
+    }
+
+    /// Write runtime.json from the live atomics. Pauses, run endings and
+    /// quit flush eagerly; the 1 s tick flushes periodically, so a crash
+    /// loses at most the tick granularity of runtime and never the intent
+    /// flag (intent changes always flush inline).
+    fn flush_runtime(&self) {
+        self.runtime_persist_ticks.store(0, Ordering::Relaxed);
+        let state = settings::RuntimeState {
+            total_runtime_secs: self.runtime_total.load(Ordering::Relaxed),
+            loop_wanted_running: self.loop_wanted_running.load(Ordering::Relaxed),
+        };
+        if let Err(e) = settings::write_runtime(&self.data_dir, &state) {
+            eprintln!("runtime.json: {e}");
         }
     }
 
@@ -370,6 +422,11 @@ impl AppState {
 
     /// User-initiated pause (tray Pause / dashboard button).
     pub fn pause_user(&self) -> Result<(), String> {
+        // Intent first, regardless of stop outcome: the human said stop.
+        // The auto-restore tick honors exactly this — a schedule pause
+        // (PAUSE_SCHEDULE) or an error keeps the flag true and self-heals;
+        // a user pause stays honored even across app restarts.
+        self.set_loop_wanted_running(false);
         self.stop_loop(PAUSE_USER)
     }
 
@@ -952,6 +1009,10 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
         Err(e) => return Err(fail(e)),
     };
     let capabilities = st.capabilities_vec();
+    // Live update-content dir for prompt templates (generic executor).
+    // None while no pointer exists — byte-identical to the pre-content SDK.
+    let content_dir = crate::update::store::load_pointer(&st.data_dir)
+        .map(|p| crate::update::store::content_root(&st.data_dir).join(p.dir));
     let (stop_tx, stop_rx) = watch::channel(false);
     let runner = match Runner::new(
         cfg,
@@ -961,6 +1022,7 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
             capabilities,
             dry_run,
             shutdown_rx: Some(stop_rx),
+            content_dir,
         },
     ) {
         Ok(r) => r,
@@ -977,6 +1039,10 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     });
     st.set_phase(Phase::Running);
     st.set_pause_label();
+    // The loop is now genuinely wanted: persist the intent and clear any
+    // stale auto-restore failure count from the previous session.
+    st.set_loop_wanted_running(true);
+    st.auto_restore_attempts.store(0, Ordering::Relaxed);
 
     let st = st.clone();
     tauri::async_runtime::spawn(async move {
@@ -1218,6 +1284,15 @@ pub fn start_background_tasks(st: &Arc<AppState>) {
             schedule_tick(&s).await;
         }
     });
+    // Suspend/crash self-heal: a loop task that died while the user still
+    // wanted it running comes back here (see the loop_wanted_running doc).
+    let s = st.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(AUTO_RESTORE_POLL_SECS)).await;
+            restore_tick(&s).await;
+        }
+    });
     // Sidecar safety net (t_3067589d): respawn a dead child while the loop
     // runs (with budget), reap a child outliving the loop.
     let s = st.clone();
@@ -1246,6 +1321,46 @@ async fn schedule_tick(st: &Arc<AppState>) {
         && st.pause_reason.load(Ordering::Relaxed) == PAUSE_SCHEDULE
     {
         let _ = begin_run(st).await;
+    }
+}
+
+/// Auto-restore tick: when the persisted intent says the loop should run
+/// but no run does (phase Idle after a suspend killed the task, or Error
+/// after a transient failure), bring it back via the SAME begin_run path
+/// the Start/Resume commands use. A user pause persisted the flag false and
+/// is never overridden here; a schedule pause keeps the flag true and is
+/// restored when schedule_tick's window opens again (mirroring the existing
+/// schedule auto-resume that checks pause_reason == PAUSE_SCHEDULE). Three
+/// consecutive failed attempts park the loop with last_error set and the
+/// intent flag cleared — the user sees WHY and presses Start; the counter
+/// resets on any successful run period.
+async fn restore_tick(st: &Arc<AppState>) {
+    if !st.loop_wanted_running.load(Ordering::Relaxed) {
+        return;
+    }
+    if st.pause_reason.load(Ordering::Relaxed) == PAUSE_USER {
+        return;
+    }
+    match st.phase() {
+        Phase::Running => {
+            // A healthy run period clears the failure count.
+            st.auto_restore_attempts.store(0, Ordering::Relaxed);
+        }
+        Phase::Idle | Phase::Error => {
+            let attempts = st.auto_restore_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+            if attempts > AUTO_RESTORE_MAX_ATTEMPTS {
+                return; // parked: the flag was cleared on the final failure
+            }
+            if let Err(e) = begin_run(st).await {
+                if attempts == AUTO_RESTORE_MAX_ATTEMPTS {
+                    st.set_loop_wanted_running(false);
+                    *guard(&st.last_error) = Some(format!(
+                        "auto-restore gave up after {AUTO_RESTORE_MAX_ATTEMPTS} failed attempts: {e} — press Start to run again"
+                    ));
+                }
+            }
+        }
+        Phase::Starting | Phase::Stopping | Phase::Paused => {}
     }
 }
 
@@ -1569,13 +1684,7 @@ fn runtime_delta(prev_uptime_secs: u64, cur_uptime_secs: u64) -> Option<u64> {
 }
 
 fn flush_runtime(st: &AppState) {
-    st.runtime_persist_ticks.store(0, Ordering::Relaxed);
-    let state = settings::RuntimeState {
-        total_runtime_secs: st.runtime_total.load(Ordering::Relaxed),
-    };
-    if let Err(e) = settings::write_runtime(&st.data_dir, &state) {
-        eprintln!("runtime.json: {e}");
-    }
+    st.flush_runtime();
 }
 
 async fn runtime_tick(st: &AppState) {
@@ -1793,6 +1902,9 @@ pub struct CapabilitiesIn {
     pub alt_source: Option<bool>,
     pub state_walk: Option<bool>,
     pub search: Option<bool>,
+    /// Opt-in (env LH_CAPABILITIES today; no Settings card yet by design —
+    /// the type stays unadvertised until the tracker vocabulary supports it).
+    pub generic: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1895,6 +2007,9 @@ fn merge_settings(current: &GuiSettings, input: &SettingsInput) -> GuiSettings {
         }
         if let Some(v) = caps.search {
             s.capabilities.search = v;
+        }
+        if let Some(v) = caps.generic {
+            s.capabilities.generic = v;
         }
     }
     if let Some(sched) = &input.schedule {
@@ -2914,6 +3029,7 @@ mod tests {
                 state_walk: false,
                 search: false,
                 classify: false,
+                generic: false,
             },
             schedule: ScheduleCfg::default(),
             local_model: settings::LocalModelCfg::default(),
@@ -2935,6 +3051,7 @@ mod tests {
                 alt_source: Some(true),
                 state_walk: None,
                 search: Some(true),
+                generic: None,
             }),
             schedule: Some(ScheduleIn {
                 enabled: Some(true),
@@ -2969,6 +3086,7 @@ mod tests {
                 alt_source: Some(false),
                 state_walk: Some(false),
                 search: Some(false),
+                generic: None,
             }),
             coordinator_url: None,
             public_key_hex: None,
@@ -3064,6 +3182,7 @@ mod tests {
                 state_walk: false,
                 search: false,
                 classify: false,
+                generic: false,
             },
             schedule: ScheduleCfg::default(),
             local_model: settings::LocalModelCfg::default(),
@@ -3470,6 +3589,7 @@ mod tests {
                 state_walk: false,
                 search: true,
                 classify: false,
+                generic: false,
             },
             schedule: ScheduleCfg::default(),
             // Mode None → the lifecycle under test is the pre-change path:
@@ -3789,6 +3909,212 @@ mod tests {
             "pause only acts on a running loop"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_restore_tick_self_heals_suspend_death_but_user_pause_stays() {
+        let fake = spawn_fake_coordinator();
+        let dir = std::env::temp_dir().join("lhc-gui-auto-restore-test");
+        let _ = fs::remove_dir_all(&dir);
+        let gui_settings = GuiSettings {
+            coordinator_url: fake.base_url.clone(),
+            public_key_hex: "ab".repeat(32),
+            concurrency: 2,
+            dry_run: true,
+            capabilities: Capabilities {
+                examination: false,
+                ingest: true,
+                alt_source: false,
+                state_walk: false,
+                search: false,
+                classify: false,
+                generic: false,
+            },
+            schedule: ScheduleCfg::default(),
+            local_model: settings::LocalModelCfg::default(),
+            autostart: false,
+            web_dashboard_enabled: false,
+            web_dashboard_port: crate::settings::default_web_dashboard_port(),
+            web_dashboard_host: String::new(),
+            web_dashboard_serve_base_path: None,
+            impersonate: true,
+        };
+        let st = Arc::new(AppState::new(dir.clone(), gui_settings, None));
+
+        tauri::async_runtime::block_on(async {
+            let lease_hits = || fake.lease_hits.load(Ordering::Relaxed);
+            let register_hits = || fake.register_hits.load(Ordering::Relaxed);
+
+            begin_run(&st).await.expect("begin_run");
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while (st.phase() != Phase::Running || lease_hits() < 1) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(lease_hits() >= 1, "loop must lease-poll");
+            assert_eq!(register_hits(), 1);
+            // begin_run persisted the intent.
+            assert!(settings::load_runtime(&dir).loop_wanted_running);
+
+            // Simulate suspend death: the run task is gone, phase residue is
+            // Idle (a schedule stop settled the task, as the completion hook
+            // would after a kill), and the pause reason is NOT user.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match st.stop_loop(PAUSE_SCHEDULE) {
+                    Ok(()) => break,
+                    Err(_) if Instant::now() > deadline => {
+                        panic!("stop never accepted (phase {:?})", st.phase())
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+            loop {
+                if matches!(st.phase(), Phase::Paused | Phase::Idle) {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    panic!("stop never settled (phase {:?})", st.phase());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            st.set_phase(Phase::Idle);
+            assert_eq!(
+                st.pause_reason.load(Ordering::Relaxed),
+                PAUSE_SCHEDULE,
+                "not a user pause"
+            );
+            // The intent flag survives the crash — that is the whole point.
+            assert!(st.loop_wanted_running.load(Ordering::Relaxed));
+
+            // One restore tick brings the loop back, identity reused.
+            let hits_before = lease_hits();
+            restore_tick(&st).await;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while (st.phase() != Phase::Running || lease_hits() <= hits_before)
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(
+                lease_hits() > hits_before,
+                "auto-restore must restart lease polling (phase {:?})",
+                st.phase()
+            );
+            assert_eq!(register_hits(), 1, "identity reused, not re-registered");
+
+            // A user pause clears the intent; the tick must then never
+            // restore — even with phase Idle and a stale non-user reason
+            // overwritten by the pause.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match st.pause_user() {
+                    Ok(()) => break,
+                    Err(_) if Instant::now() > deadline => {
+                        panic!("user pause never accepted (phase {:?})", st.phase())
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if matches!(st.phase(), Phase::Paused | Phase::Idle) {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    panic!("user pause never settled (phase {:?})", st.phase());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(
+                !settings::load_runtime(&dir).loop_wanted_running,
+                "user pause persists the intent OFF"
+            );
+            st.set_phase(Phase::Idle);
+            restore_tick(&st).await;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            assert_eq!(
+                st.phase(),
+                Phase::Idle,
+                "a user-paused loop stays paused across ticks"
+            );
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_restore_exhausts_three_failed_attempts_and_surfaces_the_error() {
+        let dir = std::env::temp_dir().join("lhc-gui-auto-restore-exhaust-test");
+        let _ = fs::remove_dir_all(&dir);
+        // Every capability off → Runner::new refuses (empty capability set),
+        // so begin_run fails SYNCHRONOUSLY — a deterministic failure for the
+        // budget test, no network involved.
+        let mut s = GuiSettings::defaults_from_env();
+        s.capabilities = Capabilities {
+            examination: false,
+            ingest: false,
+            alt_source: false,
+            state_walk: false,
+            search: false,
+            classify: false,
+            generic: false,
+        };
+        let st = Arc::new(AppState::new(dir.clone(), s, None));
+
+        tauri::async_runtime::block_on(async {
+            // Intent on, loop dead (Idle): the tick's failure shape.
+            st.set_loop_wanted_running(true);
+            st.set_phase(Phase::Idle);
+
+            restore_tick(&st).await;
+            assert_eq!(st.phase(), Phase::Error);
+            assert!(
+                st.loop_wanted_running.load(Ordering::Relaxed),
+                "attempt 1 failed but the budget is not spent"
+            );
+            restore_tick(&st).await;
+            assert!(
+                st.loop_wanted_running.load(Ordering::Relaxed),
+                "attempt 2 failed but the budget is not spent"
+            );
+            restore_tick(&st).await;
+            assert!(
+                !st.loop_wanted_running.load(Ordering::Relaxed),
+                "attempt 3 parks the loop"
+            );
+            let err = guard(&st.last_error).clone().unwrap_or_default();
+            assert!(
+                err.contains("auto-restore gave up after 3 failed attempts"),
+                "the surfaced error must say WHY: {err}"
+            );
+
+            // Parked: further ticks do nothing (no infinite retry loop).
+            st.auto_restore_attempts.store(0, Ordering::Relaxed);
+            st.set_phase(Phase::Idle);
+            restore_tick(&st).await;
+            assert_eq!(st.phase(), Phase::Idle, "no restore after parking");
+            assert_eq!(
+                st.auto_restore_attempts.load(Ordering::Relaxed),
+                0,
+                "parked loop never re-enters the attempt path"
+            );
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_capability_flag_gates_the_lease_poll_vec() {
+        // Default OFF: the lease-poll capability list is exactly the
+        // advertised six minus generic; the flag adds generic at the tail
+        // (canonical order).
+        let off = Capabilities::default();
+        assert!(!off.enabled_list().contains(&ChunkType::Generic));
+        let on = Capabilities {
+            generic: true,
+            ..Capabilities::default()
+        };
+        let list = on.enabled_list();
+        assert_eq!(list.last(), Some(&ChunkType::Generic));
+        assert!(on.any_enabled());
     }
 
     #[test]

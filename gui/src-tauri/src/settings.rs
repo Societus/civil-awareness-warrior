@@ -64,6 +64,15 @@ impl From<FieldError> for String {
 /// Local Model mode (`GuiSettings::normalize_local_model` keeps
 /// `classify == (mode != None)`), because offering classify without a
 /// healthy LLM lane would be a capability the client cannot execute.
+///
+/// `generic` (data-driven executor, prompt templates possibly delivered
+/// through update content) defaults OFF — an operator opts in. It rides the
+/// SAME gate as every other type here: the lease-poll capability list
+/// (`RunOptions::capabilities`). The REGISTRATION advertisement stays the
+/// sdk's fixed six-type `ALL_CHUNK_TYPES` — old trackers never see
+/// `generic` advertised, and a tracker whose vocabulary lacks the type
+/// simply never offers it. Enabling the flag therefore only ever widens
+/// what THIS client accepts when it is offered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub examination: bool,
@@ -73,6 +82,9 @@ pub struct Capabilities {
     pub search: bool,
     #[serde(default)]
     pub classify: bool,
+    /// Data-driven generic executor; opt-in (see the module doc above).
+    #[serde(default)]
+    pub generic: bool,
 }
 
 impl Default for Capabilities {
@@ -88,6 +100,9 @@ impl Default for Capabilities {
             // picked. This is what keeps the disabled path byte-identical
             // to the pre-change app.
             classify: false,
+            // Same doctrine as classify: a new executor ships opt-in until
+            // the volunteer (or LH_CAPABILITIES) turns it on.
+            generic: false,
         }
     }
 }
@@ -102,6 +117,7 @@ impl Capabilities {
             (ChunkType::StateWalk, self.state_walk),
             (ChunkType::Search, self.search),
             (ChunkType::Classify, self.classify),
+            (ChunkType::Generic, self.generic),
         ];
         flags
             .into_iter()
@@ -116,6 +132,7 @@ impl Capabilities {
             || self.state_walk
             || self.search
             || self.classify
+            || self.generic
     }
 
     /// Seed from `LH_CAPABILITIES` — comma list of type names. Unknown
@@ -130,17 +147,23 @@ impl Capabilities {
             state_walk: false,
             search: false,
             classify: false,
+            generic: false,
         };
         let mut seen = false;
         for token in csv.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            // Slice-1 sdk: `parse` classifies unknown strings as
+            // `Unknown` instead of failing, so THIS side keeps the strict
+            // env contract: an unrecognized token still rejects the whole
+            // list (a typo must not silently shrink the capability set).
             match ChunkType::parse(token) {
-                Some(ChunkType::Examination) => c.examination = true,
-                Some(ChunkType::Ingest) => c.ingest = true,
-                Some(ChunkType::AltSource) => c.alt_source = true,
-                Some(ChunkType::StateWalk) => c.state_walk = true,
-                Some(ChunkType::Search) => c.search = true,
-                Some(ChunkType::Classify) => c.classify = true,
-                None => return None,
+                ChunkType::Examination => c.examination = true,
+                ChunkType::Ingest => c.ingest = true,
+                ChunkType::AltSource => c.alt_source = true,
+                ChunkType::StateWalk => c.state_walk = true,
+                ChunkType::Search => c.search = true,
+                ChunkType::Classify => c.classify = true,
+                ChunkType::Generic => c.generic = true,
+                ChunkType::Unknown(_) => return None,
             }
             seen = true;
         }
@@ -934,6 +957,16 @@ pub fn write_llm_key(dir: &Path, key: Option<&str>) -> Result<(), String> {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RuntimeState {
     pub total_runtime_secs: u64,
+    /// Whether the contributor loop is SUPPOSED to be running (one byte,
+    /// persisted with the same crash-safety discipline as the runtime
+    /// total: written on every run start and on user pause). The
+    /// auto-restore tick reads it to self-heal a loop task killed by a
+    /// suspend/crash; a user pause persists it false across restarts, so
+    /// "I stopped this on purpose" is honored even after an app reboot.
+    /// NOT user settings — it is runtime intent, which is why it lives in
+    /// runtime.json next to the total rather than settings.json.
+    #[serde(default)]
+    pub loop_wanted_running: bool,
 }
 
 pub fn runtime_path(dir: &Path) -> std::path::PathBuf {
@@ -1039,14 +1072,19 @@ mod tests {
         let dir = std::env::temp_dir().join("lhc-gui-runtime-test");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(load_runtime(&dir).total_runtime_secs, 0);
+        // serde(default): a pre-flag runtime.json keeps loop intent OFF —
+        // an app restart after this change must never spontaneously run.
+        assert!(!load_runtime(&dir).loop_wanted_running);
         write_runtime(
             &dir,
             &RuntimeState {
                 total_runtime_secs: 123,
+                loop_wanted_running: true,
             },
         )
         .expect("write");
         assert_eq!(load_runtime(&dir).total_runtime_secs, 123);
+        assert!(load_runtime(&dir).loop_wanted_running);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1066,6 +1104,7 @@ mod tests {
                 state_walk: true,
                 search: true,
                 classify: true,
+                generic: false,
             },
             schedule: ScheduleCfg {
                 enabled: true,
@@ -1292,6 +1331,7 @@ mod tests {
             state_walk: false,
             search: false,
             classify: false,
+            generic: false,
         };
         let err = no_caps.validate().unwrap_err();
         assert_eq!(err.field, "capabilities");
@@ -1394,6 +1434,13 @@ mod tests {
         assert_eq!(
             c2.enabled_list(),
             vec![ChunkType::Search, ChunkType::Classify]
+        );
+        // generic is a real token too (LH_CAPABILITIES opt-in; slice 2).
+        let c3 = Capabilities::from_csv("ingest,generic").expect("generic parses");
+        assert!(c3.generic);
+        assert_eq!(
+            c3.enabled_list(),
+            vec![ChunkType::Ingest, ChunkType::Generic]
         );
     }
 

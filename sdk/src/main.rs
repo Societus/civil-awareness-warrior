@@ -130,6 +130,7 @@ async fn cmd_run(
             capabilities: caps,
             dry_run,
             shutdown_rx: None,
+            content_dir: None,
         },
     )?
     .run()
