@@ -1,2 +1,4 @@
-self_hosted_runner_labels:
-  - caw-macos
+self-hosted-runner:
+  # Labels of the self-hosted caw-macos runner (m2mini).
+  labels:
+    - caw-macos
