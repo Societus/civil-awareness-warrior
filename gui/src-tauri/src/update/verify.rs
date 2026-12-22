@@ -671,6 +671,17 @@ fn is_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
+/// The full per-segment rule [`path_problems`] applies, for a lone directory
+/// name: a path segment with no trailing dot and no Windows device stem.
+pub(crate) fn is_portable_segment(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or_default();
+    is_path_segment(s)
+        && !s.ends_with('.')
+        && !WINDOWS_RESERVED_STEMS
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(stem))
+}
+
 /// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` — one portable path segment.
 fn is_path_segment(s: &str) -> bool {
     let bytes = s.as_bytes();

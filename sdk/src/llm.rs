@@ -90,12 +90,43 @@ fn builtin_template(id: &str) -> Option<PromptTemplate> {
     })
 }
 
+/// Device names Windows refuses as a file stem, whatever the extension.
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// One portable path segment: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, no
+/// trailing dot, no Windows device name. Same rule as the GUI's update
+/// verifier, so a contract-supplied id cannot leave the content dir.
+fn is_path_segment(s: &str) -> bool {
+    let Some((&first, rest)) = s.as_bytes().split_first() else {
+        return false;
+    };
+    let stem = s.split('.').next().unwrap_or_default();
+    first.is_ascii_alphanumeric()
+        && rest.len() <= 63
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !s.ends_with('.')
+        && !WINDOWS_RESERVED_STEMS
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(stem))
+}
+
 /// Load + validate a content-dir template: `<content_dir>/rules/<id>/
 /// template.json` carrying
 /// `{"id","verdict_schema","max_input_chars","system","user_template"}`.
-/// Validation: `id` must match the directory-contracted id, `user_template`
-/// must be non-empty, `max_input_chars` must be positive and ≤ 1_000_000.
+/// Validation: `id` must be one portable path segment (checked before any
+/// filesystem read) and match the declared id, `user_template` must be
+/// non-empty, `max_input_chars` must be positive and ≤ 1_000_000.
 pub fn content_template_from_dir(content_dir: &Path, id: &str) -> Result<PromptTemplate, String> {
+    if !is_path_segment(id) {
+        return Err(format!(
+            "content template id {id:?} is not a safe path segment; refusing to read it"
+        ));
+    }
     let path = content_dir.join("rules").join(id).join("template.json");
     let raw = std::fs::read_to_string(&path).map_err(|e| {
         format!(
@@ -543,6 +574,21 @@ mod tests {
             Some(CLASSIFY_VERDICT_SCHEMA_V1)
         );
         assert!(template_for("something_else_v9").is_none());
+    }
+
+    #[test]
+    fn content_template_id_must_be_a_safe_path_segment() {
+        let dir = Path::new("/nonexistent-content-dir");
+        let too_long = "a".repeat(65);
+        for id in ["../evil", "a/b", "", &too_long, "name.", "nul.json"] {
+            let err = content_template_from_dir(dir, id).unwrap_err();
+            assert!(err.contains("not a safe path segment"), "{id:?}: {err}");
+        }
+        let longest = "a".repeat(64);
+        for id in ["generic_extract_v1", &longest] {
+            let err = content_template_from_dir(dir, id).unwrap_err();
+            assert!(err.contains("unreadable at"), "{id:?}: {err}");
+        }
     }
 
     #[tokio::test]
