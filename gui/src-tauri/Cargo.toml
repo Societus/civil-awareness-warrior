@@ -76,7 +76,7 @@ base64 = "0.23"
 # back are the same versions the client lib compiles (zero extra build).
 # Direct deps so this crate may call them (same zero-cost precedent as
 # chrono).
-ed25519-dalek = { version = "2" }
+ed25519-dalek = { version = "3" }
 hex = "0.4"
 # Operator-bridge deposit secret (CAW-BRIDGE-2 / FE-FIX1b): the console's
 # `handoff-deposit.secret` is read from the console config dir. The SAME
@@ -102,5 +102,5 @@ windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_S
 # (sdk::crypto); the Verifier trait and the `hex` crate it hands back are
 # the same versions the client lib compiles (zero extra build). Direct deps
 # so this crate may call them (same zero-cost precedent as chrono).
-ed25519-dalek = { version = "2" }
+ed25519-dalek = { version = "3" }
 hex = "0.4"
