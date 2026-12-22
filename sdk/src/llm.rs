@@ -12,6 +12,7 @@
 use crate::api::{ClassifyRubric, LlmCapability};
 use crate::error::LlmError;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::Duration;
 use url::Url;
 
@@ -23,32 +24,149 @@ pub const CLASSIFY_VERDICT_SCHEMA_V1: &str = "classify_verdict_v1";
 // Prompt template registry
 // ---------------------------------------------------------------------------
 
-/// A built-in prompt template. Templates version by ID: changing the text is
-/// a NEW id (`..._v2`), so a chunk's meaning can never drift under a lease.
-/// Contracts carry only the ID; the text lives here in the SDK.
+/// A resolved prompt template: the fixed instruction text plus its input
+/// budget. Templates version by ID: changing the text is a NEW id
+/// (`..._v2`), so a chunk's meaning can never drift under a lease.
+/// Contracts carry only the ID; the text is either built into the SDK or
+/// delivered by an update's content dir (see [`template_for_in`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct PromptTemplate {
-    pub id: &'static str,
-    pub verdict_schema: &'static str,
+    pub id: String,
+    /// Named output schema the template produces, when the built-in
+    /// registry pins one (content-dir templates leave it `None` — the
+    /// contract's own `output_schema` governs).
+    pub verdict_schema: Option<String>,
     /// Serialized-input budget (chars) before rendering; truncation is
     /// recorded in the result manifest so the operator can tell.
     pub max_input_chars: usize,
+    pub system: String,
+    /// User-message template. Slot filling is plain `{slot}` replacement
+    /// (no format machinery, no injection surface beyond operator-signed
+    /// text): `{input}` for the serialized input JSON, `{urls}` for a
+    /// bullet list of the input URLs.
+    pub user_template: String,
 }
 
-/// Prompt template for grading a search-result set against a rubric.
-/// Rubric slots are fixed; instructions are fixed; only the rubric content
-/// and the input vary.
-pub const SEARCH_RESULT_RELEVANCE_V1: PromptTemplate = PromptTemplate {
-    id: "search_result_relevance_v1",
-    verdict_schema: CLASSIFY_VERDICT_SCHEMA_V1,
-    max_input_chars: 60_000,
-};
+/// Hard sanity bound on a content-dir template's input budget.
+const MAX_TEMPLATE_INPUT_CHARS: usize = 1_000_000;
 
-pub fn template_for(id: &str) -> Option<&'static PromptTemplate> {
-    match id {
-        "search_result_relevance_v1" => Some(&SEARCH_RESULT_RELEVANCE_V1),
-        _ => None,
+/// Resolve a prompt template by id: built-in registry first, then the
+/// update-content dir (`<content_dir>/rules/<id>/template.json`, shape
+/// documented in [`content_template_from_dir`]). With `content_dir = None`
+/// the lookup is byte-identical to the pre-content SDK behavior.
+pub fn template_for_in(id: &str, content_dir: Option<&Path>) -> Result<PromptTemplate, String> {
+    if let Some(t) = builtin_template(id) {
+        return Ok(t);
     }
+    let dir = match content_dir {
+        Some(d) => d,
+        None => {
+            return Err(format!(
+                "unknown template id {id:?} (built-in registry only)"
+            ))
+        }
+    };
+    content_template_from_dir(dir, id)
 }
+
+/// Built-in-only lookup (SDK default path; no content dir consulted).
+pub fn template_for(id: &str) -> Option<PromptTemplate> {
+    template_for_in(id, None).ok()
+}
+
+/// Built-in registry. Text lives here in the SDK; classify renders its
+/// rubric slots from [`render_search_result_relevance`], whose output this
+/// entry mirrors exactly.
+fn builtin_template(id: &str) -> Option<PromptTemplate> {
+    if id != "search_result_relevance_v1" {
+        return None;
+    }
+    Some(PromptTemplate {
+        id: id.to_string(),
+        verdict_schema: Some(CLASSIFY_VERDICT_SCHEMA_V1.to_string()),
+        max_input_chars: 60_000,
+        system: BUILTIN_CLASSIFY_SYSTEM.to_string(),
+        user_template: BUILTIN_CLASSIFY_USER_TEMPLATE.to_string(),
+    })
+}
+
+/// Load + validate a content-dir template: `<content_dir>/rules/<id>/
+/// template.json` carrying
+/// `{"id","verdict_schema","max_input_chars","system","user_template"}`.
+/// Validation: `id` must match the directory-contracted id, `user_template`
+/// must be non-empty, `max_input_chars` must be positive and ≤ 1_000_000.
+pub fn content_template_from_dir(content_dir: &Path, id: &str) -> Result<PromptTemplate, String> {
+    let path = content_dir.join("rules").join(id).join("template.json");
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "content template {id:?} unreadable at {}: {e}",
+            path.display()
+        )
+    })?;
+    #[derive(Deserialize)]
+    struct FileTemplate {
+        id: String,
+        #[serde(default)]
+        verdict_schema: Option<String>,
+        max_input_chars: usize,
+        #[serde(default)]
+        system: String,
+        user_template: String,
+    }
+    let f: FileTemplate = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "content template {id:?} at {} is not valid template.json: {e}",
+            path.display()
+        )
+    })?;
+    if f.id != id {
+        return Err(format!(
+            "content template at {} declares id {:?}, contract asked for {id:?}",
+            path.display(),
+            f.id
+        ));
+    }
+    if f.user_template.is_empty() {
+        return Err(format!(
+            "content template {id:?} has an empty user_template"
+        ));
+    }
+    if f.max_input_chars == 0 || f.max_input_chars > MAX_TEMPLATE_INPUT_CHARS {
+        return Err(format!(
+            "content template {id:?} max_input_chars {} outside 1..={MAX_TEMPLATE_INPUT_CHARS}",
+            f.max_input_chars
+        ));
+    }
+    Ok(PromptTemplate {
+        id: f.id,
+        verdict_schema: f.verdict_schema,
+        max_input_chars: f.max_input_chars,
+        system: if f.system.is_empty() {
+            BUILTIN_CLASSIFY_SYSTEM.to_string()
+        } else {
+            f.system
+        },
+        user_template: f.user_template,
+    })
+}
+
+/// System message shared by built-in templates (and the default for
+/// content-dir templates that omit `system`).
+const BUILTIN_CLASSIFY_SYSTEM: &str =
+    "You are a precise classification assistant for a civil-data research pipeline. \
+You grade search result sets strictly against a rubric. \
+You output ONLY a single JSON object — no prose, no markdown fences, no explanations.";
+
+/// User-message slots for the built-in classify template. Kept in lockstep
+/// with [`render_search_result_relevance`] (same bytes when rendered).
+const BUILTIN_CLASSIFY_USER_TEMPLATE: &str = "Objective: {objective}\n\
+A result set is relevant only if it satisfies the relevant criteria; it is irrelevant if it matches any irrelevant criterion or fails the relevant ones.\n\
+\nRelevant criteria:\n{relevant}\n\
+\nIrrelevant criteria:\n{irrelevant}\n\
+\nResult set (JSON):\n{input}\n\
+\nGrade the result set. Respond with EXACTLY one JSON object of this shape and nothing else:\n\
+{{\"verdict\":\"relevant\"|\"irrelevant\",\"confidence\":<number 0.0-1.0>,\"candidate_urls\":[<subset of input URLs you judge usable, max 20>]}}\n\
+Omit candidate_urls when the verdict is irrelevant. No other fields are allowed.";
 
 /// Render the system + user messages for a template. Slot filling is plain
 /// replacement — no format machinery, no injection surface beyond the rubric
@@ -57,24 +175,14 @@ pub fn render_search_result_relevance(
     rubric: &ClassifyRubric,
     input_json: &str,
 ) -> (String, String) {
-    let system = "You are a precise classification assistant for a civil-data research pipeline. \
-You grade search result sets strictly against a rubric. \
-You output ONLY a single JSON object — no prose, no markdown fences, no explanations.";
-    let user = format!(
-        "Objective: {objective}\n\
-A result set is relevant only if it satisfies the relevant criteria; it is irrelevant if it matches any irrelevant criterion or fails the relevant ones.\n\
-\nRelevant criteria:\n{relevant}\n\
-\nIrrelevant criteria:\n{irrelevant}\n\
-\nResult set (JSON):\n{input}\n\
-\nGrade the result set. Respond with EXACTLY one JSON object of this shape and nothing else:\n\
-{{\"verdict\":\"relevant\"|\"irrelevant\",\"confidence\":<number 0.0-1.0>,\"candidate_urls\":[<subset of input URLs you judge usable, max 20>]}}\n\
-Omit candidate_urls when the verdict is irrelevant. No other fields are allowed.",
-        objective = rubric.objective,
-        relevant = bullet_list(&rubric.relevant_criteria),
-        irrelevant = bullet_list(&rubric.irrelevant_criteria),
-        input = input_json,
-    );
-    (system.to_string(), user)
+    // Plain slot replacement over the same constant text the built-in
+    // registry serves — one source of truth for the prompt bytes.
+    let user = BUILTIN_CLASSIFY_USER_TEMPLATE
+        .replace("{objective}", &rubric.objective)
+        .replace("{relevant}", &bullet_list(&rubric.relevant_criteria))
+        .replace("{irrelevant}", &bullet_list(&rubric.irrelevant_criteria))
+        .replace("{input}", input_json);
+    (BUILTIN_CLASSIFY_SYSTEM.to_string(), user)
 }
 
 fn bullet_list(items: &[String]) -> String {
@@ -144,6 +252,15 @@ pub fn parse_verdict(content: &str) -> Result<Verdict, LlmError> {
     }
     verdict.candidate_urls.truncate(20);
     Ok(verdict)
+}
+
+/// Extract + parse a single JSON object from model output (bare JSON or a
+/// ```json fence, exactly like [`parse_verdict`] tolerates). Shared by the
+/// classify and generic executors; schema checking stays with the caller.
+pub fn parse_json_object(content: &str) -> Result<serde_json::Value, LlmError> {
+    let raw = extract_json_object(content)?;
+    serde_json::from_str(raw)
+        .map_err(|e| LlmError::MalformedVerdict(format!("model output is not valid JSON: {e}")))
 }
 
 /// Extract the outermost JSON object from model output: accepts a bare
@@ -421,7 +538,10 @@ mod tests {
     #[test]
     fn template_registry_knows_the_builtin_id() {
         let t = template_for("search_result_relevance_v1").expect("registered");
-        assert_eq!(t.verdict_schema, CLASSIFY_VERDICT_SCHEMA_V1);
+        assert_eq!(
+            t.verdict_schema.as_deref(),
+            Some(CLASSIFY_VERDICT_SCHEMA_V1)
+        );
         assert!(template_for("something_else_v9").is_none());
     }
 

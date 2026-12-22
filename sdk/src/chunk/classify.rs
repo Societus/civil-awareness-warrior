@@ -67,7 +67,7 @@ pub(crate) async fn execute(
         )
     })?;
     if let Some(named) = &payload.verdict_schema {
-        if named != template.verdict_schema {
+        if template.verdict_schema.as_deref() != Some(named.as_str()) {
             return Err(ChunkFailure::new(
                 FailureType::ContractUnknownParser,
                 format!(

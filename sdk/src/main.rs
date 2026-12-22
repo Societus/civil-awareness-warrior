@@ -105,8 +105,12 @@ async fn cmd_run(
         Some(csv) => {
             let mut out = Vec::new();
             for part in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let t = ChunkType::parse(part)
-                    .ok_or_else(|| anyhow::anyhow!("unknown chunk type {part:?}"))?;
+                let t = ChunkType::parse(part);
+                // The capability list is advertised at register; an
+                // unrecognized name would silently lease nothing.
+                if !ALL_CHUNK_TYPES.contains(&t) {
+                    bail!("unknown chunk type {part:?}");
+                }
                 if !out.contains(&t) {
                     out.push(t);
                 }

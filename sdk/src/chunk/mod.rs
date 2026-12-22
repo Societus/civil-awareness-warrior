@@ -10,6 +10,7 @@ pub mod alt_source;
 pub mod classify;
 pub mod examination;
 pub mod fetch;
+pub mod generic;
 pub mod ingest;
 pub mod search;
 pub mod state_walk;
@@ -70,6 +71,11 @@ pub struct ExecContext {
     pub lease_lost: watch::Receiver<bool>,
     /// Dry runs stage locally and never submit.
     pub dry_run: bool,
+    /// Update-content root passed through from the GUI (slice 2). Template
+    /// ids not in the built-in registry resolve here
+    /// (`<content_dir>/rules/<id>/template.json`). `None` (CLI default)
+    /// keeps behavior byte-identical to the pre-content SDK.
+    pub content_dir: Option<std::path::PathBuf>,
 }
 
 impl ExecContext {
@@ -91,13 +97,28 @@ pub async fn execute(
     ctx: &ExecContext,
     contract: &SignedChunkContract,
 ) -> Result<Outcome, ChunkFailure> {
-    match contract.core.chunk_type {
+    match &contract.core.chunk_type {
         ChunkType::Ingest => ingest::execute(ctx, contract).await,
         ChunkType::AltSource => alt_source::execute(ctx, contract).await,
         ChunkType::StateWalk => state_walk::execute(ctx, contract).await,
         ChunkType::Search => search::execute(ctx, contract).await,
         ChunkType::Examination => examination::execute(ctx, contract).await,
         ChunkType::Classify => classify::execute(ctx, contract).await,
+        ChunkType::Generic => generic::execute(ctx, contract).await,
+        ChunkType::Unknown(name) => {
+            let name = name.clone();
+            // Graceful decline: a typed, retryable failure the tracker
+            // understands — the lease settles through the normal /v1/fail
+            // path (requeued for a capable client version), never a panic
+            // or a hang.
+            Err(ChunkFailure::new(
+                FailureType::ContractUnknownParser,
+                format!(
+                    "unsupported chunk type {name:?} (client sdk v{} lacks an executor); lease released unworked",
+                    crate::client_version()
+                ),
+            ))
+        }
     }
 }
 
@@ -256,7 +277,7 @@ pub(crate) fn manifest_scaffold(
     page_sha256: Vec<String>,
 ) -> WorkerManifest {
     WorkerManifest {
-        chunk_type: contract.core.chunk_type,
+        chunk_type: contract.core.chunk_type.clone(),
         target: contract.core.target_key.clone(),
         source_urls,
         page_count: page_sha256.len() as i64,
@@ -329,6 +350,7 @@ mod tests {
             search_proxy: None,
             lease_lost: lost_rx,
             dry_run: true,
+            content_dir: None,
         }
     }
 

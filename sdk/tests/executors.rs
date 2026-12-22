@@ -63,6 +63,7 @@ fn exec_ctx_with_prefix(
         search_proxy: None,
         lease_lost: lost_rx,
         dry_run: true,
+        content_dir: None,
     }
 }
 

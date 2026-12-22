@@ -141,6 +141,7 @@ impl Harness {
             search_proxy: Some(api.search_proxy(&creds())),
             lease_lost: lost_rx,
             dry_run: true,
+            content_dir: None,
         }
     }
 }

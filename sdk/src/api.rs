@@ -25,8 +25,12 @@ pub const ALL_CHUNK_TYPES: [ChunkType; 6] = [
     ChunkType::Classify,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+// Serde is manual: known variants round-trip as their snake_case string
+// exactly as before, and an unrecognized string deserializes into
+// `Unknown` (instead of failing the whole lease response) so the client
+// can decline it gracefully. `Copy` is gone because `Unknown` owns a
+// `String`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ChunkType {
     Examination,
     Ingest,
@@ -34,10 +38,19 @@ pub enum ChunkType {
     StateWalk,
     Search,
     Classify,
+    /// Data-driven executor: contract payload carries the prompt template
+    /// id, input set and output schema; text templates may live in
+    /// update-delivered content (see `crate::llm::template_for_in`). NOT in
+    /// `ALL_CHUNK_TYPES` — old trackers never see it advertised.
+    Generic,
+    /// Any chunk type this SDK build does not know. Never leased-to by a
+    /// well-behaved tracker (capabilities are matched at register), but a
+    /// lease for one is declined as a typed failure, not a crash.
+    Unknown(String),
 }
 
 impl ChunkType {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             ChunkType::Examination => "examination",
             ChunkType::Ingest => "ingest",
@@ -45,11 +58,35 @@ impl ChunkType {
             ChunkType::StateWalk => "state_walk",
             ChunkType::Search => "search",
             ChunkType::Classify => "classify",
+            ChunkType::Generic => "generic",
+            ChunkType::Unknown(s) => s,
         }
     }
 
-    pub fn parse(s: &str) -> Option<ChunkType> {
-        ALL_CHUNK_TYPES.iter().copied().find(|t| t.as_str() == s)
+    /// Parse a chunk-type string. `ALL_CHUNK_TYPES` (the registration
+    /// advertisement) is consulted first; `generic` is known to this build
+    /// but not advertised; anything else becomes `Unknown(s)`.
+    pub fn parse(s: &str) -> ChunkType {
+        if let Some(t) = ALL_CHUNK_TYPES.iter().find(|t| t.as_str() == s) {
+            return t.clone();
+        }
+        match s {
+            "generic" => ChunkType::Generic,
+            _ => ChunkType::Unknown(s.to_string()),
+        }
+    }
+}
+
+impl Serialize for ChunkType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ChunkType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(ChunkType::parse(&s))
     }
 }
 
@@ -259,6 +296,35 @@ pub struct ClassifyPayload {
     /// Informational client-side; the tracker owns retirement.
     #[serde(default)]
     pub expected_verdicts: Option<u32>,
+}
+
+/// Input set for a `generic` chunk: contracted URLs fetched through the
+/// shared polite fetch lane, plus any operator-supplied structured data
+/// (passed through to the prompt verbatim).
+#[derive(Debug, Clone, Deserialize)]
+pub struct GenericInput {
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// Payload for the data-driven `generic` chunk executor. The prompt
+/// template is resolved by id (built-in registry first, then the
+/// update-content dir); `output_schema` is a JSON-Schema SUBSET —
+/// `{"type":"object","required":[...],"properties":{name:{"type":...}}}` —
+/// enforced shallowly by the executor (see `crate::chunk::generic`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct GenericPayload {
+    pub instruction_template_id: String,
+    pub input: GenericInput,
+    pub output_schema: Value,
+    #[serde(default = "default_max_output_chars")]
+    pub max_output_chars: u64,
+}
+
+fn default_max_output_chars() -> u64 {
+    8_000
 }
 
 // ---------------------------------------------------------------------------

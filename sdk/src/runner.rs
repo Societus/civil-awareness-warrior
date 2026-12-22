@@ -473,7 +473,7 @@ async fn lease_round(
         slot as usize,
         SlotActivity::Verifying {
             chunk_id: lease.chunk_id.clone(),
-            chunk_type: lease.contract.core.chunk_type,
+            chunk_type: lease.contract.core.chunk_type.clone(),
         },
     );
 
@@ -512,7 +512,7 @@ async fn lease_round(
         slot as usize,
         SlotActivity::Executing {
             chunk_id: lease.chunk_id.clone(),
-            chunk_type: lease.contract.core.chunk_type,
+            chunk_type: lease.contract.core.chunk_type.clone(),
         },
     );
 
@@ -588,6 +588,7 @@ async fn lease_round(
         search_proxy: Some(state.api.search_proxy(&creds_snapshot)),
         lease_lost: lost_rx,
         dry_run: state.dry_run,
+        content_dir: None,
     };
 
     let executed = execute(&exec_ctx, &lease.contract).await;
