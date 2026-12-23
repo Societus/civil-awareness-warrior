@@ -243,11 +243,26 @@ jobs:
           # dpkg refuses the co-install with the :amd64 set from step 5
           # (first real run 2026-12-05: libpango1.0-dev:arm64 unpack error).
           # Rust/gtk-rs builds never read .gir data, so the overwrite is inert.
-          sudo apt-get install -y --no-install-recommends \
-            -o Dpkg::Options::="--force-overwrite" \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 \
-            libayatana-appindicator3-dev:arm64 librsvg2-dev:arm64
+          # The arm64 -dev set rides ubuntu-ports, whose mirrors propagate a
+          # glib point release out of sync across -dev/-bin packages for
+          # hours (Dec 9/12/22 outages). Retry the install with backoff:
+          # the skew self-heals server-side, so wait instead of failing the
+          # whole release run.
+          for attempt in 1 2 3 4 5 6; do
+            if sudo apt-get install -y --no-install-recommends \
+              -o Dpkg::Options::="--force-overwrite" \
+              gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+              libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 \
+              libayatana-appindicator3-dev:arm64 librsvg2-dev:arm64; then
+              break
+            fi
+            if [ "$attempt" = 6 ]; then
+              echo "arm64 apt install still failing after 6 attempts" >&2
+              exit 100
+            fi
+            echo "arm64 apt install failed (attempt $attempt) — mirror skew, retrying in 5 min"
+            sleep 300
+          done
 
       - name: npm ci
         working-directory: gui
