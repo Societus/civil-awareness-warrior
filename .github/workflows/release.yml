@@ -2,9 +2,13 @@
 # rebrand t_417bde85; 4-target matrix t_f92d75ec / UPD-E).
 #
 # Targets: windows-x64, macos-universal (arm64 + x86_64 slices), linux-x64,
-# linux-aarch64. linux-aarch64 is CROSS-COMPILED on the same x86_64 runner
-# as linux-x64 (replaces the former native ARM-runner leg); it ships the
-# .deb only — the Tauri bundler cannot cross-build ARM AppImages on x86_64
+# linux-aarch64. linux-aarch64 builds NATIVELY on the self-hosted aarch64
+# Linux runner (caw-x13s, label caw-arm64-linux): native ports-archive apt
+# has no version skew, unlike the cross co-install this replaces (v0.1.13:
+# libglib2.0-dev-bin-linux:arm64 held broken, 6 retries). The runner is a
+# intermittently-online laptop — a release needing the ARM deb waits for
+# one of its online windows; the leg is mandatory again (no best-effort).
+# It ships the .deb only (same asset shape as the cross-compile era).
 # ("ARM AppImages can only be built on ARM devices or emulators", official
 # AppImage docs), and emulated ARM CI is out of scope.
 #
@@ -162,25 +166,13 @@ jobs:
               gui/src-tauri/target/release/bundle/**/*.deb
               gui/src-tauri/target/release/bundle/**/*.AppImage
           # UPD-E (t_f92d75ec): built on the SAME x86_64 runner as linux-x64,
-          # cross-compiled for aarch64 — no native ARM runner leg anymore.
-          # .deb only: Tauri's bundler cannot cross-build ARM AppImages on
-          # x86_64 (see header comment), so the .deb is the aarch64 asset.
-          # optional: the multiarch apt co-install rides Ubuntu's arm64
-          # PORTS archive, whose -dev versions skew against the amd64
-          # archive (v0.1.13: libglib2.0-dev-bin-linux held broken, 6
-          # retries) — a red leg must not hold the whole release. The
-          # durable fix is a NATIVE arm64 runner (self-hosted, container
-          # on the Apple Silicon box: native ports apt has no skew);
-          # until that runner exists this leg is best-effort.
+          # superseded 2026-12-23 by the native self-hosted arm64 runner.
+          # Still .deb only: keep the asset shape stable.
           - name: linux-aarch64
-            os: ubuntu-24.04
+            os: caw-arm64-linux
             bundles: deb
-            tauri_extra: --target aarch64-unknown-linux-gnu
-            rust_targets: aarch64-unknown-linux-gnu
-            bundle_dir: aarch64-unknown-linux-gnu/release
-            optional: true
             artifact_globs: |
-              gui/src-tauri/target/aarch64-unknown-linux-gnu/release/bundle/**/*.deb
+              gui/src-tauri/target/release/bundle/**/*.deb
           - name: windows-x64
             os: windows-latest
             bundles: nsis
@@ -200,11 +192,6 @@ jobs:
             artifact_globs: |
               gui/src-tauri/target/universal-apple-darwin/release/bundle/**/*.dmg
     runs-on: ${{ matrix.os }}
-    # optional matrix legs (linux-aarch64 while the native-arm64 runner is
-    # pending) may fail without failing the job — the publish job then
-    # ships the remaining bundles. A FAILED optional leg still shows red
-    # on the run, so the gap is never silent.
-    continue-on-error: ${{ matrix.optional == true }}
     steps:
       - name: Checkout this repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -229,53 +216,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-
-      # UPD-E: aarch64 cross-compile prep (same x86_64 runner). Ubuntu's deb822
-      # sources pin the default archive to amd64, then the ports archive serves
-      # arm64; without the arch restriction apt-get update tries to fetch arm64
-      # indexes from hosts that do not carry them. The :arm64 dev libs give
-      # pkg-config the foreign-arch .pc files (each lands under
-      # /usr/lib/aarch64-linux-gnu/pkgconfig, so both arches co-install).
-      - name: AArch64 cross toolchain + multiarch system libs
-        if: matrix.name == 'linux-aarch64'
-        run: |
-          set -euo pipefail
-          sudo dpkg --add-architecture arm64
-          sudo sed -i '/^Types: deb$/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
-          printf '%s\n' \
-            'Types: deb' \
-            'URIs: http://ports.ubuntu.com/ubuntu-ports' \
-            'Suites: noble noble-updates noble-backports noble-security' \
-            'Components: main universe restricted multiverse' \
-            'Architectures: arm64' \
-            'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
-            | sudo tee /etc/apt/sources.list.d/ubuntu-ports-arm64.sources >/dev/null
-          sudo apt-get update
-          # --force-overwrite: some :arm64 -dev packages (libpango1.0-dev etc.)
-          # ship arch-differing copies of shared /usr/share/gir-1.0/*.gir data;
-          # dpkg refuses the co-install with the :amd64 set from step 5
-          # (first real run 2026-12-05: libpango1.0-dev:arm64 unpack error).
-          # Rust/gtk-rs builds never read .gir data, so the overwrite is inert.
-          # The arm64 -dev set rides ubuntu-ports, whose mirrors propagate a
-          # glib point release out of sync across -dev/-bin packages for
-          # hours (Dec 9/12/22 outages). Retry the install with backoff:
-          # the skew self-heals server-side, so wait instead of failing the
-          # whole release run.
-          for attempt in 1 2 3 4 5 6; do
-            if sudo apt-get install -y --no-install-recommends \
-              -o Dpkg::Options::="--force-overwrite" \
-              gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-              libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 \
-              libayatana-appindicator3-dev:arm64 librsvg2-dev:arm64; then
-              break
-            fi
-            if [ "$attempt" = 6 ]; then
-              echo "arm64 apt install still failing after 6 attempts" >&2
-              exit 100
-            fi
-            echo "arm64 apt install failed (attempt $attempt) — mirror skew, retrying in 5 min"
-            sleep 300
-          done
 
       - name: npm ci
         working-directory: gui
