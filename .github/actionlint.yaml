@@ -1,4 +1,6 @@
 self-hosted-runner:
-  # Labels of the self-hosted caw-macos runner (m2mini).
+  # Labels of the self-hosted runners: caw-macos (m2mini, mac leg) and
+  # caw-arm64-linux (caw-x13s laptop, native arm64 deb leg).
   labels:
     - caw-macos
+    - caw-arm64-linux
