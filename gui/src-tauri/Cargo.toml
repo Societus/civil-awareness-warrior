@@ -82,7 +82,7 @@ base64 = "0.23"
 # back are the same versions the client lib compiles (zero extra build).
 # Direct deps so this crate may call them (same zero-cost precedent as
 # chrono).
-ed25519-dalek = { version = "2" }
+ed25519-dalek = { version = "3" }
 # v2 hybrid update-channel signatures: ML-DSA-65 (FIPS 204) verification is
 # added beside ed25519. Pure-Rust RustCrypto impl, MSRV 1.87 (below this
 # crate's toolchain). `alloc` only — the wrapper only VERIFIES (never
@@ -114,5 +114,5 @@ windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_S
 # (sdk::crypto); the Verifier trait and the `hex` crate it hands back are
 # the same versions the client lib compiles (zero extra build). Direct deps
 # so this crate may call them (same zero-cost precedent as chrono).
-ed25519-dalek = { version = "2" }
+ed25519-dalek = { version = "3" }
 hex = "0.4"
