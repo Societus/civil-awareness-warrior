@@ -984,11 +984,13 @@ mod tests {
         let dir = temp_dir("stale-pointer");
         let root = store::content_root(&dir);
         let built_in = store::built_in_version();
-        let older = Version::new(
-            built_in.major,
-            built_in.minor,
-            built_in.patch.saturating_sub(1),
-        );
+        let older = if built_in.patch > 0 {
+            Version::new(built_in.major, built_in.minor, built_in.patch - 1)
+        } else if built_in.minor > 0 {
+            Version::new(built_in.major, built_in.minor - 1, 0)
+        } else {
+            Version::new(built_in.major.saturating_sub(1), 0, 0)
+        };
         assert!(
             older < built_in,
             "fixture needs a version below the built-in"

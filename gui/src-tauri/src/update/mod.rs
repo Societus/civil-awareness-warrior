@@ -88,11 +88,11 @@ pub const PINNED_RELEASE_KEY_HEX: &str =
 /// roster change re-pins the newest (key, digest, seq) — release checklist,
 /// MANIFEST.md §8.2 / §9.
 pub const PINNED_ROSTER_DIGEST_HEX: &str =
-    "bc5c5d27a35520b59c519516d07177c45f187c04c084a7d89c44c963b7dab6dc";
+    "ebd2bc1f8f239b07dd66c38e6c36dc5ae68170ba769037850ad164eec1bc9977";
 
 /// The `seq` of the pinned roster (`1` at the key ceremony; re-pinned
 /// together with [`PINNED_ROSTER_DIGEST_HEX`] when a build moves the anchor).
-pub const PINNED_ROSTER_SEQ: u64 = 1;
+pub const PINNED_ROSTER_SEQ: u64 = 2;
 
 /// The roster anchor this build pins, or `None` while the digest is empty
 /// or malformed (no ceremony yet — the channel is disabled).

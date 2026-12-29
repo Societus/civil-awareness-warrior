@@ -2576,13 +2576,13 @@ fn release_key_precedence_and_wire_shapes_for_the_ui() {
         Some(pin.as_str()),
         "trimmed"
     );
-    // Post-ceremony build (pins landed 2026-12-06): the anchor is baked in —
-    // seq 1 with the roster digest, exactly the ceremony values. The channel
-    // is ON.
-    let anchor = pinned_roster_anchor().expect("ceremony landed → anchor pinned");
+    // Post re-pin build (roster v2 replacement landed): the anchor is baked in —
+    // seq 2 with the replacement roster digest, exactly the re-pin values. The
+    // channel is ON.
+    let anchor = pinned_roster_anchor().expect("re-pin landed → anchor pinned");
     assert_eq!(anchor.seq, PINNED_ROSTER_SEQ);
     assert_eq!(anchor.core_digest, PINNED_ROSTER_DIGEST_HEX);
-    assert_eq!(PINNED_ROSTER_SEQ, 1, "roster v1 at the ceremony");
+    assert_eq!(PINNED_ROSTER_SEQ, 2, "roster v2 replacement at the re-pin");
     assert_eq!(
         DEFAULT_UPDATE_BASE_URL,
         format!("{}/updates", crate::settings::DEFAULT_COORDINATOR)
