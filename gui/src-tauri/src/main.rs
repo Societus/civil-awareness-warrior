@@ -7,6 +7,7 @@ mod hardware;
 mod operator_bridge;
 mod settings;
 mod sidecar;
+mod tray_status;
 mod update;
 mod web_auth;
 mod web_dashboard;
@@ -43,6 +44,11 @@ fn main() {
         // Tray "Copy Web Dashboard URL" (WD-1) writes the clipboard from
         // Rust menu-event code; no webview permission is added.
         .plugin(tauri_plugin_clipboard_manager::init())
+        // Wake/login tray notification — the Rust-side API posts the OS
+        // notification when the machine wakes or the app starts with an
+        // update pending (no webview permission; only Rust background code
+        // sends).
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
 
@@ -98,6 +104,10 @@ fn main() {
             // ONE builder, shared with the Pause⇄Resume rebuild.
             let menu = contributor::build_tray_menu(&handle)?;
 
+            // TRAY-STATUS: click-gate state shared by the tray event
+            // handler and the debounced popup-toggle task.
+            app.manage(Arc::new(tray_status::TrayClickGate::default()));
+
             TrayIconBuilder::with_id(contributor::TRAY_ID)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -108,6 +118,13 @@ fn main() {
                         .cloned()
                         .expect("bundle icon missing in tauri.conf.json"),
                 )
+                // TRAY-STATUS: left click toggles the mini status popup,
+                // left double click shows the main window; right click
+                // keeps the menu.
+                .on_tray_icon_event({
+                    let handle = handle.clone();
+                    move |_tray, event| tray_status::handle_tray_event(&handle, &event)
+                })
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
                     "show" => {
                         if let Some(w) = app_handle.get_webview_window("main") {
@@ -131,6 +148,10 @@ fn main() {
                     _ => {}
                 })
                 .build(&handle)?;
+
+            // TRAY-STATUS: the hidden mini status popup — the left-click
+            // target.
+            tray_status::create_popup_window(&handle);
 
             contributor::start_background_tasks(&state);
 
@@ -173,6 +194,8 @@ fn main() {
             web_dashboard::remove_webauthn_key,
             hardware::check_hardware,
             contributor::quit_app,
+            tray_status::tray_summary,
+            tray_status::tray_toggle_run,
             update::check_for_updates,
             update::get_update_notice,
             update::ack_update_notice,

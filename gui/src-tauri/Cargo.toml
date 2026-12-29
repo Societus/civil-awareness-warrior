@@ -43,6 +43,12 @@ tauri-plugin-autostart = "2"
 # permission (no capability entry — the clipboard is only ever touched from
 # Rust menu-event code).
 tauri-plugin-clipboard-manager = "2"
+# Wake/login tray notification — the official plugin's Rust-side API posts
+# the OS notification when the machine wakes or the app starts with an
+# update pending. No capability entry: notifications are only ever sent
+# from Rust background code (same precedent as the clipboard manager).
+# Requires tauri >= 2.12 (this tree pins 2.12.7).
+tauri-plugin-notification = "2"
 # llama-server binary auto-acquisition (t_5f4b0943): archive extraction
 # only. tar+flate2 unpack the linux/macOS release tarballs, zip unpacks the
 # Windows zips. No system `tar`/`unzip` shell-outs (Windows bundles vary).
@@ -77,6 +83,12 @@ base64 = "0.23"
 # Direct deps so this crate may call them (same zero-cost precedent as
 # chrono).
 ed25519-dalek = { version = "2" }
+# v2 hybrid update-channel signatures: ML-DSA-65 (FIPS 204) verification is
+# added beside ed25519. Pure-Rust RustCrypto impl, MSRV 1.87 (below this
+# crate's toolchain). `alloc` only — the wrapper only VERIFIES (never
+# generates PQc keys), so the getrandom/pkcs8 default features are
+# deliberately off; fixtures supply the signed documents.
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
 hex = "0.4"
 # Operator-bridge deposit secret (CAW-BRIDGE-2 / FE-FIX1b): the console's
 # `handoff-deposit.secret` is read from the console config dir. The SAME

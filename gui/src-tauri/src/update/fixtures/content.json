@@ -1,4 +1,9 @@
 {
+  "app-update/artifact.bin": {
+    "content_utf8": "caw-self-update-test-artifact-v0.2.0\n",
+    "sha256": "8e5edb485c576e6ec751c0c2e44a526649e2cf126c2e0be2219034817aa1b03b",
+    "size": 37
+  },
   "data/notes.txt": {
     "content_utf8": "hello\n",
     "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",

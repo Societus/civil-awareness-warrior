@@ -12,6 +12,7 @@
 //! | [`verify`]  | the trust core: manifest + roster verification, quorum, rotation  |
 //! | [`store`]   | persistent trust state (adopted key, held roster, notices), the content pointer, the update log |
 //! | [`loader`]  | fetch + per-file sha256 gate + staging + atomic pointer switch   |
+//! | [`app_update`] | the wrapper's own binary over the same channel: signed app-release section → staged artifact → apply at the next start (MANIFEST.md §4.7) |
 //!
 //! and this file wires them into the app: the pinned release key, the
 //! known-category set, the notice states the UI layer consumes, the
@@ -43,6 +44,7 @@
 //! for it, because the pin is the *first* key and the first roster, and the
 //! client may have rotated past both.
 
+pub mod app_update;
 pub mod loader;
 pub mod store;
 pub mod verify;
@@ -298,7 +300,7 @@ pub async fn run_check(
             .fetch(&urls.manifest_url(&installed), loader::MAX_DOCUMENT_BYTES)
             .await?;
         let roster = fetcher
-            .fetch(&urls.roster_url(), loader::MAX_DOCUMENT_BYTES)
+            .fetch(&urls.roster_url(&installed), loader::MAX_DOCUMENT_BYTES)
             .await?;
         Ok::<_, String>((manifest, roster))
     }
@@ -467,7 +469,7 @@ struct PeekedManifest {
 }
 
 fn peek_manifest(bytes: &[u8]) -> Result<PeekedManifest, verify::Refusal> {
-    let doc = verify::parse_document(bytes, verify::MANIFEST_SCHEMA)?;
+    let doc = verify::parse_manifest_document(bytes)?;
     verify::validate_manifest(&doc)?;
     Ok(PeekedManifest {
         key: doc["signatures"]["release"]["key"]
@@ -839,7 +841,9 @@ fn hop_line(hop: &loader::Hop) -> String {
 }
 
 /// Steps 3–5 on a trusted manifest: stage + gate every file, switch, commit
-/// trust, emit the notice, report. Shared by the ordinary path and the
+/// trust, emit the notice, report. A manifest's app-release section (§4.7)
+/// is staged here too, independently of the content action — see
+/// [`app_update`]. Shared by the ordinary path and the
 /// last hop of a chain walk (whose manifest is the latest publication).
 async fn act_on(
     data_dir: &Path,
@@ -856,6 +860,84 @@ async fn act_on(
     // so a refused download or a failed switch cannot take it back — the next
     // check persists it with the rest of the store.
     trust.raise_high_water(&manifest.version);
+    // App self-update (MANIFEST.md §4.7): the manifest may also advertise a
+    // newer build of THIS wrapper inside its signed core. Staged
+    // independently of the content action — same verification, same
+    // download gate — and installed at the next start (`app_update`). A
+    // staging failure never blocks the content update.
+    let app_version = manifest.app.as_ref().map(|a| a.version.to_string());
+    let app_security = manifest.security;
+    let app_stage = app_update::stage_from_manifest(
+        fetcher,
+        urls,
+        data_dir,
+        manifest,
+        app_update::current_target(),
+        store::built_in_version(),
+    )
+    .await;
+    let report = act_on_content(
+        data_dir, trust, installed, urls, fetcher, decision, on_notice,
+    )
+    .await;
+    // The app notice goes out after the content action has written its
+    // own notice, so neither clobbers the other: the pending marker (on
+    // success) or trust.notice (on a security staging failure) carries
+    // it across restarts.
+    match app_stage {
+        Ok(app_update::StageOutcome::Staged(marker)) => {
+            let notice = app_update::notice_for(&marker);
+            on_notice(&notice);
+        }
+        Ok(app_update::StageOutcome::Nothing) => {}
+        Err(e) => {
+            store::log_line(
+                data_dir,
+                &format!("app update staging failed: {e}; keeping {installed}"),
+            );
+            if app_security {
+                if let Some(version) = app_version {
+                    let notice = NoticeOut::SecurityRequired {
+                        version: version.clone(),
+                        applied: false,
+                    };
+                    on_notice(&notice);
+                    // Persist the loud pending when nothing louder or
+                    // unrelated is pending (plan §5: loud at every start
+                    // until the build installs). No marker exists —
+                    // nothing was staged — so trust.notice is what
+                    // carries it. An ack-class SecurityApplied (the
+                    // content action's own) upgrades to the pending
+                    // loud incident: an uninstalled update outranks a
+                    // confirmation; an unresolved pending notice stays.
+                    let free = match &trust.notice {
+                        None => true,
+                        Some(Notice::SecurityApplied { .. }) => true,
+                        Some(n) => n.resolved_at(*installed),
+                    };
+                    if free {
+                        trust.notice = Some(Notice::SecurityRequired { version });
+                        trust.last_refusal = Some(format!("app update staging failed: {e}"));
+                        let _ = store::save_trust(data_dir, trust);
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+/// The content action itself — steps 3–5 per [`Action`], unchanged.
+async fn act_on_content(
+    data_dir: &Path,
+    trust: &mut TrustStore,
+    installed: &Version,
+    urls: &UpdateUrls,
+    fetcher: &dyn Fetcher,
+    decision: Decision,
+    on_notice: &mut (dyn FnMut(&NoticeOut) + Send),
+) -> CheckReport {
+    let manifest = &decision.manifest;
     match decision.action {
         Action::UpToDate => {
             if trust
@@ -1148,8 +1230,8 @@ fn verify_documents(
     anchor: Option<&RosterAnchor>,
     baseline: verify::Baseline,
 ) -> Result<Decision, verify::Refusal> {
-    let manifest = verify::parse_document(manifest_bytes, verify::MANIFEST_SCHEMA)?;
-    let roster = verify::parse_document(roster_bytes, verify::ROSTER_SCHEMA)?;
+    let manifest = verify::parse_manifest_document(manifest_bytes)?;
+    let roster = verify::parse_roster_document(roster_bytes)?;
     let held = store::held_roster(data_dir, trust);
     verify::verify_manifest(
         &manifest,
@@ -1303,6 +1385,32 @@ pub fn init(app: &AppHandle) {
             return;
         }
     };
+    // App self-update (MANIFEST.md §4.7): a verified pending build
+    // installs HERE, before anything else — on the platforms that can
+    // apply silently (Windows NSIS, Linux AppImage) the platform action
+    // has already run by the time this returns `Applied`, and the
+    // process exits so it can take over; where silent application is
+    // impossible (`.deb`, `.dmg`) the notice re-emits and the marker
+    // stays. Failures keep the running build and fall through to the
+    // content machinery below.
+    {
+        let appimage = app_update::running_appimage();
+        let outcome = app_update::apply_or_notice(
+            &data_dir,
+            appimage.as_deref(),
+            store::built_in_version(),
+            &mut |notice: &NoticeOut| {
+                let _ = app.emit(NOTICE_EVENT, notice);
+            },
+        );
+        if outcome == app_update::ApplyOutcome::Applied {
+            // The installer / the new AppImage was spawned: exit before
+            // the tray and the first check exist. `process::exit` on
+            // purpose — deterministic mid-setup, and the update log is
+            // written synchronously, so nothing is lost.
+            std::process::exit(0);
+        }
+    }
     match loader::reap_previous(&data_dir) {
         Ok(Some(removed)) => store::log_line(
             &data_dir,
@@ -1413,18 +1521,54 @@ pub async fn check_for_updates(app: AppHandle) -> Result<CheckReport, String> {
     Ok(mgr.finish(report))
 }
 
+/// The notice currently pending in the persisted trust store — what the
+/// notice event carries and what a late-mounted UI renders first, exposed
+/// for callers outside the Tauri command layer. A lost store answers with
+/// the trust-lost notice the check persisted — the incident must reach a
+/// late-mounted UI too.
+pub fn pending_update_notice(data_dir: &Path) -> Option<NoticeOut> {
+    let installed = store::installed_version(data_dir);
+    let trust = match store::load_trust(data_dir) {
+        Ok(trust) => trust,
+        Err(_) => return store::lost_notice(data_dir).map(|n| to_notice_out(&n)),
+    };
+    pending_notice(&trust, &installed, &mut |_| {}).or_else(|| {
+        // No persisted notice, but an app update is staged: the UI's
+        // first render still carries it (the marker is the source of
+        // truth for the pending self-update).
+        store::load_app_update(data_dir).map(|m| app_update::notice_for(&m))
+    })
+}
+
+/// The security update still outstanding, if any, and which version: the
+/// trust store's unresolved `SecurityRequired` notice, else a
+/// `security: true` app marker whose staged version parses newer than the
+/// installed one. Plan §5 keeps a pending security update loud at every
+/// start until it installs — this is what the UI consults so a closed
+/// window cannot silence it.
+pub fn security_update_pending(data_dir: &Path) -> Option<String> {
+    let installed = store::installed_version(data_dir);
+    if let Some(n) = store::load_trust(data_dir).ok().and_then(|t| t.notice) {
+        if matches!(n, Notice::SecurityRequired { .. }) && !n.resolved_at(installed) {
+            if let Notice::SecurityRequired { version } = n {
+                return Some(version);
+            }
+        }
+    }
+    let marker = store::load_app_update(data_dir)?;
+    if !marker.security {
+        return None;
+    }
+    let staged = Version::parse(&marker.version)?;
+    (staged > installed).then_some(marker.version)
+}
+
 /// The notice currently pending (what the event will carry), for the UI's
 /// first render. A lost store answers with the trust-lost notice the check
 /// persisted — the incident must reach a late-mounted UI too.
 #[tauri::command]
 pub fn get_update_notice(app: AppHandle) -> Option<NoticeOut> {
-    let data_dir = data_dir_of(&app).ok()?;
-    let installed = store::installed_version(&data_dir);
-    let trust = match store::load_trust(&data_dir) {
-        Ok(trust) => trust,
-        Err(_) => return store::lost_notice(&data_dir).map(|n| to_notice_out(&n)),
-    };
-    pending_notice(&trust, &installed, &mut |_| {})
+    pending_update_notice(&data_dir_of(&app).ok()?)
 }
 
 /// The notice dialog's OK button: acknowledge the persisted applied /

@@ -333,6 +333,8 @@ export function makeDemoStatus(tickSecs) {
 		dry_run: settings.dry_run,
 		concurrency,
 		pause_reason: running ? null : session.pauseReason ?? 'user',
+		// Browser demo never has a pending security update.
+		security_update_required: false,
 		schedule_enabled: schedule.enabled,
 		schedule_in_window: inWindow,
 		total_runtime_secs: PAST_SESSIONS_SECS + uptime_secs,

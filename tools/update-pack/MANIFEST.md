@@ -1,4 +1,4 @@
-# CAW update manifest + approver roster — format specification (v1)
+# CAW update manifest + approver roster — format specification (v1 · v2)
 
 **Status:** normative. Produced by `tools/update-pack/update_pack.py` (UPD-B). Consumed by the
 wrapper's updater (UPD-C). Design context: `~/.hermes/plans/2026-12-04-caw-update-system.md`
@@ -19,6 +19,8 @@ Two **signed** documents travel the update channel, plus one unsigned index that
 
 Both are JSON objects made of a **core** plus a `signatures` envelope. The core is what gets
 signed; the envelope carries the signatures over it.
+
+**v2** (the `*/v2` schemas) adds a mandatory ML-DSA-65 (FIPS 204) signature beside the Ed25519 one, over the *same* signed string; see §12. v1 is unchanged and stays valid — a v1 document never gains a v2 member.
 
 ---
 
@@ -50,6 +52,8 @@ signed_string = DOMAIN ":" canonical_json(core)
 |----------|-------------------------------|
 | manifest | `caw-update-manifest/v1`      |
 | roster   | `caw-approver-roster/v1`      |
+| manifest (v2) | `caw-update-manifest/v2` |
+| roster (v2) | `caw-approver-roster/v2` |
 
 - `core` = the document object with its `signatures` member removed. Nothing else is removed.
 - The domain tag is a domain-separation prefix: a roster core can never be replayed as a manifest
@@ -168,9 +172,10 @@ string and accepts this signature has the scheme right.
 | `version`    | string              | yes      | `MAJOR.MINOR.PATCH`: three decimal integers, no leading zeros (except `0`), nothing else. Compared as the integer triple (§10). |
 | `issued_at`  | integer             | yes      | Unix **milliseconds**, `0..2^53−1`. Informational/audit only. There is deliberately **no expiry**: volunteers may be offline for weeks; ordering is by `version`, never by time. |
 | `security`   | boolean             | yes      | `true` = security update → loud notice (plan §5). MUST be `true` when `key_rotation` is present.          |
-| `categories` | array of identifiers| yes      | Sorted ascending, unique. MUST equal the sorted set of `files[].category`. MAY be empty only when `files` is empty (rotation-only manifest). MUST NOT contain `resolver` (plan §8). |
-| `files`      | array of objects    | yes      | See 4.2. Sorted ascending by `path` (byte order). Paths unique and unique case-insensitively. MAY be empty only when `key_rotation` is present. |
+| `categories` | array of identifiers| yes      | Sorted ascending, unique. MUST equal the sorted set of `files[].category`. MAY be empty only when `files` is empty (rotation-only or app-only manifest). MUST NOT contain `resolver` (plan §8). |
+| `files`      | array of objects    | yes      | See 4.2. Sorted ascending by `path` (byte order). Paths unique and unique case-insensitively. MAY be empty only when `key_rotation` or `app` is present (§4.7). |
 | `key_rotation` | object            | no       | See 4.3.                                                                                                |
+| `app`        | object              | no       | See 4.7 — the signed app-release section (self-update): advertises a newer wrapper build and its per-platform artifacts. |
 
 *Identifier* = `^[a-z0-9][a-z0-9_-]{0,31}$` (lowercase ASCII letter or digit, then lowercase letters,
 digits, `_`, `-`; 1–32 chars). Used for category names and approver key IDs.
@@ -275,6 +280,58 @@ verifiable vector is §3.)
 
 ---
 
+### 4.7 `app` — the app-release section (optional, self-update)
+
+The wrapper's own binary updates through this channel. The optional `app` member advertises a
+newer wrapper build and its per-platform artifacts. Because it lives inside the signed canonical
+core (§2.1), the release signature and approver quorum cover it exactly like content files — a
+tampered artifact list fails verification like any other core edit.
+
+Exactly two members, both required:
+
+| Member      | Type             | Required | Rules                                                                                                   |
+|-------------|------------------|----------|---------------------------------------------------------------------------------------------------------|
+| `version`   | string           | yes      | `MAJOR.MINOR.PATCH`: three decimal integers, no leading zeros (except `0`), nothing else (§4.1). The advertised wrapper build, independent of the manifest's content `version`. |
+| `artifacts` | array of objects | yes      | Non-empty. Sorted ascending by `target`, unique `target`. See below.                                     |
+
+Each `artifacts[]` entry has exactly four members:
+
+| Member   | Type    | Rules                                                                                                    |
+|----------|---------|----------------------------------------------------------------------------------------------------------|
+| `target` | string  | One of `windows-x86_64`, `linux-x86_64`, `linux-aarch64`, `macos-universal`. macOS is one universal bundle for both architectures; Windows ships x86_64 only. |
+| `path`   | string  | The artifact's path under the host's app route `{base}/app/<version>/<path>`. The same portable, traversal-free path rules as §4.2, but a **single segment** is allowed — an artifact is one file. |
+| `sha256` | string  | 64 lowercase hex — SHA-256 of the artifact's bytes.                                                       |
+| `size`   | integer | Length in bytes, `1..=536870912` (512 MiB): an AppImage or `.dmg` can exceed the 64 MiB content-file cap. |
+
+No other members are permitted in `app` or in an artifact entry.
+
+**Wrapper behaviour** (the client side):
+
+- A manifest whose `app.version` is newer than the running wrapper build **for this platform**: the
+  artifact is downloaded from `{base}/app/<version>/<path>`, gated on `size` + `sha256` with the
+  same rigor as content files, then staged as a **pending app update** (`update/app-update.json` +
+  `update/app-update.bin` under the user data dir). It is **not** installed during the check.
+- At the next start the pending build is applied where possible **without privileges or
+  interaction**. Windows runs the NSIS installer silently (`/S`, current-user install, no
+  elevation) and exits. A Linux AppImage install atomically replaces its own file — the old one
+  kept beside it as `<name>.old` for rollback — launches the new file, and exits. A Linux `.deb`
+  or a macOS `.dmg` cannot be applied silently, so the client falls back to the notice path: tell
+  the user, keep the pending marker (a quiet notice stops after three starts; a `security` one
+  stays loud until the build installs — plan §5).
+- Any apply failure keeps the running build, logs, and retries at the next start, bounded by the
+  attempt cap. The artifact's `sha256` is re-verified before the next start executes it.
+- Notice semantics are the existing ones: `new_version` (badge) for a quiet build,
+  `security_required` (loud, pending) when the staging manifest carries `security: true`.
+
+**Issuance.** The `app` section is emitted on **v2** manifests only: `update_pack.py manifest-build
+--v2 --app-version … --app-artifact TARGET=LOCAL_PATH` hashes the real artifact file on disk. The
+verifier accepts the section in either schema generation — the signatures decide — but a v1
+document carrying it would be refused by wrappers predating the section, so tooling never emits
+one there. A manifest with an empty `files` list is legitimate when `app` (or `key_rotation`) is
+present (§4.1): a wrapper-only release carries no content change.
+
+---
+
 ## 5. Approver roster
 
 ### 5.1 Core members
@@ -336,7 +393,7 @@ now), optional `known_categories` (the wrapper's built-in set).
 
 1. **Parse** strictly: UTF-8 JSON object; refuse duplicate keys (RECOMMENDED) and non-finite
    numbers (MUST).
-2. **Structure** (§4.1–4.4, §2.4). Any problem → refuse.
+2. **Structure** (§4.1–4.4, §4.7, §2.4). Any problem → refuse.
 3. **Signed string** `S = "caw-update-manifest/v1:" + canonical_json(core)`.
 4. **Rotation sanity.** If `key_rotation` is present and `new_release_key == current_release_key`
    → refuse (no-op rotation is never legitimate).
@@ -676,6 +733,9 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | Step bundles: index shape, one hop verified under the key + roster held at that step, resume from the last adopted hop | **wrapper** | §8.2 (`parse_steps_index`, `verify_chain_hop`, `walk_chain`) |
 | Built-in known-category set; refusing unknown categories    | **wrapper**  | plan §3.5; §6 step 9           |
 | Download + per-file `sha256`/`size` verification, atomic switch, delete-after-clean-run; redirects never followed (UPD-RT U11) | **wrapper** | plan §3.6–3.7 |
+| App-release section (§4.7): artifact fetch + `size`/`sha256` gate, pending marker, apply-at-next-start (Windows NSIS silent / AppImage replace; `.deb`/`.dmg` fall back to the notice), attempt cap, re-verification before execution | **wrapper** | §4.7; `update/app_update.rs` |
+| Serving app artifacts: `{base}/app/<version>/<path>` | host (UPD-F) | §4.7 |
+| App-section issuance: hash the real artifact file, target/path/size rules, v2-only emission | tool | `build_app_section`, `manifest-build --app-version/--app-artifact` (§11) |
 | Persisting the adopted release key, hop by hop        | **wrapper**  | §8.2                            |
 | Publishing the chain: `steps/<n>/{manifest,roster}.json` + `steps/index.json`, immutable | host / `steps-emit` | §8.1 step 7, §8.2 |
 | Notices (silent / badge / loud security modal); precedence — security + unknown category is loud, a pending loud notice is never downgraded (UPD-RT U4) | **wrapper**  | plan §5; `security` flag; §6 step 9 |
@@ -709,5 +769,132 @@ openssl pkey -in release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32   
 | `steps-emit`: verify first, byte-exact copies, immutable steps (§8.1 step 7) | `cmd_steps_emit`, `atomic_write_bytes` | step bundles §8b: CLI |
 | Dry-run default, `--yes`                    | `cmd_sign`, `cmd_cosign`, `cmd_roster_sign`, `cmd_keygen` | CLI §9                       |
 | TEST keys only (§9)                         | `is_test_dir`, `cmd_keygen`                             | keygen §3, CLI §9                     |
+| v2 hybrid signing (§12) | `sign_core_hybrid`, `openssl_sign_mldsa`, `openssl_verify_mldsa`, `add_release_signature(mldsa_key_path=…)` | v2 hybrid §12 |
+| v2 member sets + PQC hex lengths (§12.3–12.4) | `validate_manifest_document`, `validate_roster_document`, `RELEASE_SIG_KEYS_V2`, `APPROVER_SIG_KEYS_V2`, `APPROVER_ENTRY_KEYS_V2`, `KEY_ROTATION_KEYS_V2` | v2 half-signed, generation mismatch |
+| v2 rotation names both halves (§12.4) | `build_manifest_core`, `verify_manifest` | v2 rotation |
+| App-release section (§4.7): structure, target/path/sha/size rules, v2-only emission | `validate_manifest_core` (`app` block), `app_artifact_path_problems`, `build_app_section`, `manifest-build --app-version/--app-artifact` | §9b: build/tamper/structure rules, CLI end-to-end |
 
 Exit codes: `0` ok · `1` verification failure · `2` usage or safety abort.
+
+---
+
+## 12. v2 — hybrid post-quantum signatures (Ed25519 + ML-DSA-65)
+
+**Status:** normative for `*/v2` documents. v1 (§2–§11) is unchanged and remains valid: every v1
+rule below still governs v1 documents, and a v1 document never gains a v2 member. v2 is an
+*addition* — a second, post-quantum signature beside the existing Ed25519 one — not a mutation of
+v1 semantics. Chunk contracts stay Ed25519-only (deferred); this section covers the update channel
+(manifest + roster) only.
+
+### 12.1 Why
+
+Ed25519 is quantum-broken (Shor). The update channel is the natural "easy PQC now" target: it is
+small, versioned, and already has a pin/rotation ceremony. v2 keeps Ed25519 (so a compromised
+classical CA is not the only failure mode) and adds ML-DSA-65 (FIPS 204), so an attacker must break
+**both** schemes to forge. Verification requires **both** halves; a half-signed v2 document is
+refused.
+
+### 12.2 Domain tags
+
+The v2 documents use their own domain tags, so a v2 core can never be replayed as a v1 core (the
+signed bytes differ):
+
+| Document        | `DOMAIN`                   |
+|-----------------|----------------------------|
+| manifest (v2)   | `caw-update-manifest/v2`   |
+| roster (v2)     | `caw-approver-roster/v2`   |
+
+The signed string is unchanged in shape: `signed_string = DOMAIN ":" canonical_json(core)` (§2.1),
+with the v2 `DOMAIN` and the **identical** canonical JSON rules (§2.2). Both signatures cover the
+**same** signed string.
+
+### 12.3 Algorithm and sizes
+
+ML-DSA-65 (FIPS 204), the NIST medium-strength tier. Fixed-size keys/signatures:
+
+| Quantity                    | Bytes | Lowercase hex |
+|-----------------------------|-------|---------------|
+| ML-DSA-65 public key        | 1952  | **3904**      |
+| ML-DSA-65 signature         | 3309  | **6618**      |
+
+A v2 `pqc_key` MUST be exactly 3904 lowercase hex chars; a `pqc_signature` exactly 6618. The shape
+check is algorithm-aware: v1 fields keep the 64-hex-key / 128-hex-signature rules, v2 PQC fields use
+the sizes above. Mixing shapes (e.g. a 64-hex `pqc_key`) is refused.
+
+### 12.4 Wire shape
+
+The `signatures` envelope gains the PQC half; nothing is removed.
+
+**Manifest release signature** (v2):
+
+```json
+{"key": "<64-hex ed25519>", "signature": "<128-hex ed25519>",
+ "pqc_key": "<3904-hex ML-DSA-65>", "pqc_signature": "<6618-hex ML-DSA-65>"}
+```
+
+**Manifest approver signature** (v2): `{"key_id", "key", "signature", "pqc_key", "pqc_signature"}` —
+the same five members, the approver's own two key pairs.
+
+**Roster approver entry** (v2): `{"key_id", "key", "pqc_key"}` — the approver's ML-DSA-65 public key
+is listed beside the Ed25519 one.
+
+**Roster release signature** (v2): same four-member form as the manifest release signature.
+
+**`key_rotation`** (v2, §4.3 extended): `{"new_release_key": "<64-hex>", "new_release_pqc_key":
+"<3904-hex>"}`. A v2 rotation MUST name both halves; naming only the Ed25519 key is refused.
+
+Exact member sets are enforced (`RELEASE_SIG_KEYS_V2`, `APPROVER_SIG_KEYS_V2`,
+`APPROVER_ENTRY_KEYS_V2`, `KEY_ROTATION_KEYS_V2`): unknown or missing members are refused.
+
+### 12.5 Verification rules (normative)
+
+A v2 document verifies iff **all** of:
+
+1. Structure: every v2 member set is exact (§12.4); PQC hex lengths are exact (§12.3).
+2. Ed25519 half verifies under the bound key (as v1, §6).
+3. **ML-DSA-65 half verifies** under the `pqc_key` in the same envelope, over the same signed string.
+4. **Generation consistency:** a v2 manifest pairs only with a v2 roster, and a v1 manifest only with
+   a v1 roster. A v2/v1 mix is refused (the two generations pin different key material).
+5. Everything v1 checks (quorum §7, rotation no-op refusal, allowlist, content hashes) still applies,
+   now over the hybrid envelope.
+
+A v2 document missing either half — or carrying a half whose signature does not verify — is refused,
+structurally and at verification time. There is no "Ed25519-only v2": the ML-DSA half is mandatory.
+
+### 12.6 Trust binding (what pins what)
+
+- **Release PQC key is not separately pinned.** The client pins the Ed25519 release key (as v1). The
+  release `pqc_key` is bound transitively: the Ed25519 release signature asserts
+  `key == <pinned release key>`, and the ML-DSA half is self-consistent under the `pqc_key` in the
+  same envelope. A rotation to a new release key must carry **both** the new Ed25519 and the new
+  ML-DSA key (§12.4), so the chain never leaves a generation without its PQ half.
+- **Roster approver PQC keys** are bound by the release-signed roster: an approver's `pqc_key` is
+  trusted only because the release key signed the roster listing it.
+- **`RosterAnchor` stays a SHA-256 digest** — no algorithm axis. The digest covers the canonical
+  roster bytes, so it is unchanged by the addition of PQC members and remains PQ-safe (SHA-256 is not
+  the broken primitive here; Ed25519 signatures are).
+
+### 12.7 Migration
+
+- **v1 stays valid.** Old wrappers verify v1 exactly as today. New wrappers accept **both** v1 and v2
+  (a v2 document is accepted iff the hybrid check passes; a v1 document iff the v1 check passes). v1
+  fixtures and vectors are unchanged.
+- **Transitional window.** While a v1 roster is still held, a v2 replacement can be co-signed: the
+  Ed25519 half binds the held roster and the ML-DSA half is self-consistent (a v1 roster carries no
+  `pqc_key` to bind). Once the v2 roster is held, `pqc_key` binds strictly.
+- **Serving.** The tracker serves `?from=<installed>`: clients below `0.2.0` get the v1 documents,
+  clients at/above `0.2.0` get v2. The v2 flip is coordinated with the re-pin ceremony (a human step,
+  §9); routing alone does not re-pin.
+
+### 12.8 Implementation choices
+
+- **Rust verification** uses the `ml-dsa` crate (RustCrypto, FIPS 204) — pure Rust, no C/asm,
+  `default-features = false, features = ["alloc"]`. Verification only, so no `getrandom`/pkcs8 path
+  is pulled in.
+- **Issuing** uses openssl ≥ 3.5 ML-DSA-65 (`genpkey -algorithm ML-DSA-65`, `pkeyutl -rawin`); the
+  host's openssl 4.1.1 provides it, so no in-repo Rust signing helper is needed.
+- **Key handling is unchanged:** 0600 PEMs, openssl-only reading (§9). ML-DSA private keys are
+  generated with `update_pack.py keygen --mldsa` (test) and the manual ceremony (§9) for real use.
+- **Byte-exactness:** canonical JSON is identical across serializers (§2.2, §2.4); the v2 test
+  fixtures and vectors in `tests/run_update_pack.py` and
+  `gui/src-tauri/src/update/fixtures/` pin every v2 rule.

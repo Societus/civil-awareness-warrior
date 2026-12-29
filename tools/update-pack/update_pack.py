@@ -89,6 +89,31 @@ STEPS_SCHEMA = "caw-update-steps/v1"
 # 32-byte public key yields the full DER openssl reads as a public key.
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
+# --- v2: hybrid PQ constants -------------------------------------------------
+# v2 adds a hybrid ML-DSA-65 signature (FIPS 204) beside the ed25519 one, over
+# the SAME signed string — both signatures cover identical bytes and BOTH must
+# verify. The roster anchor stays a sha256 (PQ-safe), so RosterAnchor needs no
+# algorithm axis.
+MANIFEST_SCHEMA_V2 = "caw-update-manifest/v2"
+ROSTER_SCHEMA_V2 = "caw-approver-roster/v2"
+# Algorithm label for the v2 mldsa block (FIPS 204, parameter set 65).
+MLDSA_ALG = "ML-DSA-65"
+# SPKI DER prefix for an ML-DSA-65 SubjectPublicKeyInfo (OID
+# 2.16.840.1.101.3.4.3.18); appending the raw 1952-byte public key yields the
+# full DER openssl reads. Same shape as the ed25519 prefix above, including
+# the trailing BIT STRING unused-bits byte.
+MLDSA65_SPKI_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+# ML-DSA-65 sizes, hex-encoded: 1952-byte key, 3309-byte signature.
+PQC_KEY_HEX_LEN = 3904
+PQC_SIG_HEX_LEN = 6618
+PQC_KEY_RE = re.compile(rf"^[0-9a-f]{{{PQC_KEY_HEX_LEN}}}$")
+PQC_SIG_RE = re.compile(rf"^[0-9a-f]{{{PQC_SIG_HEX_LEN}}}$")
+
+
+def is_v2_schema(schema):
+    return schema in (MANIFEST_SCHEMA_V2, ROSTER_SCHEMA_V2)
+
+
 # Identifiers (category names, approver key IDs): lowercase, starts alnum.
 IDENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 # Path segments: portable across Windows/macOS/Linux — no spaces, no
@@ -171,7 +196,7 @@ WINDOWS_RESERVED_STEMS = frozenset(
 )
 
 MANIFEST_CORE_KEYS = ("schema", "version", "issued_at", "security",
-                      "categories", "files", "key_rotation")
+                      "categories", "files", "key_rotation", "app")
 MANIFEST_REQUIRED_KEYS = ("schema", "version", "issued_at", "security",
                           "categories", "files")
 FILE_ENTRY_KEYS = ("path", "category", "sha256", "size")
@@ -182,6 +207,28 @@ STEPS_DOCUMENT_KEYS = ("schema", "steps")
 APPROVER_ENTRY_KEYS = ("key_id", "key")
 RELEASE_SIG_KEYS = ("key", "signature")
 APPROVER_SIG_KEYS = ("key_id", "key", "signature")
+# v2 signature records and roster approver entries carry the ML-DSA key and
+# signature beside the ed25519 ones; a v2 key_rotation names both halves of
+# the new release key.
+APPROVER_ENTRY_KEYS_V2 = ("key_id", "key", "pqc_key")
+RELEASE_SIG_KEYS_V2 = ("key", "signature", "pqc_key", "pqc_signature")
+APPROVER_SIG_KEYS_V2 = ("key_id", "key", "signature", "pqc_key", "pqc_signature")
+KEY_ROTATION_KEYS_V2 = ("new_release_key", "new_release_pqc_key")
+# --- self-update app-release section (MANIFEST.md §4.7) ----------------------
+# An optional core member advertising a newer build of the wrapper itself.
+# Inside the signed core, so the release and approver signatures cover it
+# exactly like content files. Emitted on v2 manifests only (a v1 document
+# carrying it would be refused by wrappers predating the section); the
+# verifier accepts it in either generation — the signatures decide.
+APP_SECTION_KEYS = ("version", "artifacts")
+APP_ARTIFACT_KEYS = ("target", "path", "sha256", "size")
+# Platform-target naming. macOS is one universal bundle for both architectures;
+# Windows ships x86_64 only.
+APP_TARGETS = ("windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-universal")
+# App artifact bound: an AppImage or dmg can exceed the 64 MiB content-file
+# cap. The structural rule refuses anything above it, so a hostile host
+# cannot make the client buffer unbounded before a byte is fetched.
+MAX_APP_ARTIFACT_BYTES = 512 * 1024 * 1024
 
 
 class ToolError(Exception):
@@ -348,6 +395,35 @@ def path_problems(path):
     return probs
 
 
+def app_artifact_path_problems(path):
+    """The same portable, traversal-free rules as `path_problems`, but a
+    SINGLE segment is allowed: an artifact is one file, and the host serves
+    it under `{base}/app/<version>/<path>` (MANIFEST.md §4.7). The content
+    rule requires `<category>/<file>` because its first segment names the
+    category."""
+    if not isinstance(path, str) or not path:
+        return ["path must be a non-empty string"]
+    probs = []
+    if len(path) > MAX_PATH_LEN:
+        probs.append(f"path longer than {MAX_PATH_LEN} chars")
+    if path.startswith("/") or path.endswith("/") or "//" in path:
+        probs.append("path must be relative, with no leading, trailing or empty component")
+    if "\\" in path:
+        probs.append("backslash is not a path separator")
+    if any(unicodedata.category(ch) in ("Cc", "Cs") for ch in path):
+        probs.append("control characters in path")
+    for seg in path.split("/"):
+        if not PATH_SEGMENT_RE.match(seg):
+            probs.append(f"segment {seg!r} must match {PATH_SEGMENT_RE.pattern} "
+                         f"(no dotfiles, no '..', no spaces/non-ASCII)")
+            continue
+        if seg.endswith("."):
+            probs.append(f"segment {seg!r} ends with '.' (Windows strips it)")
+        if seg.split(".", 1)[0].lower() in WINDOWS_RESERVED_STEMS:
+            probs.append(f"segment {seg!r} is a reserved Windows device name")
+    return probs
+
+
 def _check_strings(value, problems, where):
     r"""Cross-serializer determinism constraints + hygiene on everything signed:
     - No Cc control characters (U+0000-001F, U+007F-009F). Hygiene first: a
@@ -403,8 +479,9 @@ def validate_manifest_core(core):
     probs = []
     _exact_keys(core, MANIFEST_CORE_KEYS, "manifest", probs, required=MANIFEST_REQUIRED_KEYS)
 
-    if core.get("schema") != MANIFEST_SCHEMA:
-        probs.append(f"manifest.schema must be {MANIFEST_SCHEMA!r}")
+    v2 = is_v2_schema(core.get("schema"))
+    if core.get("schema") not in (MANIFEST_SCHEMA, MANIFEST_SCHEMA_V2):
+        probs.append(f"manifest.schema must be {MANIFEST_SCHEMA!r} or {MANIFEST_SCHEMA_V2!r}")
     try:
         parse_version(core.get("version"))
     except ToolError as exc:
@@ -458,20 +535,58 @@ def validate_manifest_core(core):
             probs.append("manifest.files paths collide case-insensitively (Windows/macOS filesystems)")
         if cats is not None and sorted(file_cats) != cats:
             probs.append("manifest.categories must equal the sorted set of file categories")
-        if not files and "key_rotation" not in core:
-            probs.append("manifest with no files must carry key_rotation")
+        if not files and "key_rotation" not in core and "app" not in core:
+            probs.append("manifest with no files must carry key_rotation or app")
 
     if "key_rotation" in core:
         rot = core["key_rotation"]
-        if _exact_keys(rot, ("new_release_key",), "manifest.key_rotation", probs):
+        rotation_keys = KEY_ROTATION_KEYS_V2 if v2 else ("new_release_key",)
+        if _exact_keys(rot, rotation_keys, "manifest.key_rotation", probs,
+                       required=rotation_keys):
             if not (isinstance(rot["new_release_key"], str) and HEX64_RE.match(rot["new_release_key"])):
                 probs.append("manifest.key_rotation.new_release_key must be 64 lowercase hex")
             else:
                 problem = weak_key_problem(rot["new_release_key"])
                 if problem:
                     probs.append(f"manifest.key_rotation.new_release_key {problem}")
+            if v2 and not (isinstance(rot.get("new_release_pqc_key"), str)
+                           and PQC_KEY_RE.match(rot["new_release_pqc_key"])):
+                probs.append(f"manifest.key_rotation.new_release_pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex")
         if core.get("security") is not True:
             probs.append("key_rotation requires security=true (rotation shows the loud notice)")
+
+    if "app" in core:
+        app = core["app"]
+        if _exact_keys(app, APP_SECTION_KEYS, "manifest.app", probs, required=APP_SECTION_KEYS):
+            try:
+                parse_version(app.get("version"))
+            except ToolError as exc:
+                probs.append(f"manifest.app.version: {exc}")
+            artifacts = app.get("artifacts")
+            if not isinstance(artifacts, list) or not artifacts:
+                probs.append("manifest.app.artifacts must be a non-empty list")
+            else:
+                targets = []
+                for i, entry in enumerate(artifacts):
+                    where = f"manifest.app.artifacts[{i}]"
+                    if not _exact_keys(entry, APP_ARTIFACT_KEYS, where, probs,
+                                       required=APP_ARTIFACT_KEYS):
+                        continue
+                    target = entry["target"]
+                    if target in APP_TARGETS:
+                        targets.append(target)
+                    else:
+                        probs.append(f"{where}.target {target!r} must be one of {list(APP_TARGETS)}")
+                    probs.extend(f"{where}.path: {p}"
+                                 for p in app_artifact_path_problems(entry["path"]))
+                    if not (isinstance(entry["sha256"], str) and HEX64_RE.match(entry["sha256"])):
+                        probs.append(f"{where}.sha256 must be 64 lowercase hex")
+                    size = entry.get("size")
+                    if not is_json_int(size) or not (1 <= size <= MAX_APP_ARTIFACT_BYTES):
+                        probs.append(f"{where}.size must be a JSON integer (bytes) "
+                                     f"in 1..={MAX_APP_ARTIFACT_BYTES}")
+                if targets != sorted(set(targets)):
+                    probs.append("manifest.app.artifacts must be sorted by target and unique")
 
     _check_strings(core, probs, "manifest")
     return probs
@@ -481,9 +596,11 @@ def _validate_signatures(doc, probs, label):
     sigs = doc.get("signatures")
     if not _exact_keys(sigs, ("approvers", "release"), f"{label}.signatures", probs):
         return None
+    v2 = is_v2_schema(doc.get("schema"))
     rel = sigs["release"]
     if rel is not None:
-        if _exact_keys(rel, RELEASE_SIG_KEYS, f"{label}.signatures.release", probs):
+        rel_keys = RELEASE_SIG_KEYS_V2 if v2 else RELEASE_SIG_KEYS
+        if _exact_keys(rel, rel_keys, f"{label}.signatures.release", probs):
             if not (isinstance(rel["key"], str) and HEX64_RE.match(rel["key"])):
                 probs.append(f"{label}.signatures.release.key must be 64 lowercase hex")
             else:
@@ -492,13 +609,21 @@ def _validate_signatures(doc, probs, label):
                     probs.append(f"{label}.signatures.release.key {problem}")
             if not (isinstance(rel["signature"], str) and HEX128_RE.match(rel["signature"])):
                 probs.append(f"{label}.signatures.release.signature must be 128 lowercase hex")
+            if v2:
+                if not (isinstance(rel.get("pqc_key"), str) and PQC_KEY_RE.match(rel["pqc_key"])):
+                    probs.append(f"{label}.signatures.release.pqc_key must be "
+                                 f"{PQC_KEY_HEX_LEN} lowercase hex (ML-DSA-65 public key)")
+                if not (isinstance(rel.get("pqc_signature"), str) and PQC_SIG_RE.match(rel["pqc_signature"])):
+                    probs.append(f"{label}.signatures.release.pqc_signature must be "
+                                 f"{PQC_SIG_HEX_LEN} lowercase hex (ML-DSA-65 signature)")
     if not isinstance(sigs["approvers"], list):
         probs.append(f"{label}.signatures.approvers must be a list")
     else:
         ids = []
+        sig_keys = APPROVER_SIG_KEYS_V2 if v2 else APPROVER_SIG_KEYS
         for i, s in enumerate(sigs["approvers"]):
             where = f"{label}.signatures.approvers[{i}]"
-            if not _exact_keys(s, APPROVER_SIG_KEYS, where, probs):
+            if not _exact_keys(s, sig_keys, where, probs):
                 continue
             if not (isinstance(s["key_id"], str) and IDENT_RE.match(s["key_id"])):
                 probs.append(f"{where}.key_id must be an identifier")
@@ -506,6 +631,13 @@ def _validate_signatures(doc, probs, label):
                 probs.append(f"{where}.key must be 64 lowercase hex")
             if not (isinstance(s["signature"], str) and HEX128_RE.match(s["signature"])):
                 probs.append(f"{where}.signature must be 128 lowercase hex")
+            if v2:
+                if not (isinstance(s.get("pqc_key"), str) and PQC_KEY_RE.match(s["pqc_key"])):
+                    probs.append(f"{where}.pqc_key must be "
+                                 f"{PQC_KEY_HEX_LEN} lowercase hex (ML-DSA-65 public key)")
+                if not (isinstance(s.get("pqc_signature"), str) and PQC_SIG_RE.match(s["pqc_signature"])):
+                    probs.append(f"{where}.pqc_signature must be "
+                                 f"{PQC_SIG_HEX_LEN} lowercase hex (ML-DSA-65 signature)")
             ids.append(s.get("key_id"))
         if ids != sorted(ids) or len(set(ids)) != len(ids):
             probs.append(f"{label}.signatures.approvers must be sorted by key_id and unique")
@@ -525,8 +657,9 @@ def validate_roster_core(core):
     probs = []
     if not isinstance(core, dict) or not _exact_keys(core, ROSTER_CORE_KEYS, "roster", probs):
         return probs
-    if core["schema"] != ROSTER_SCHEMA:
-        probs.append(f"roster.schema must be {ROSTER_SCHEMA!r}")
+    v2 = is_v2_schema(core.get("schema"))
+    if core["schema"] not in (ROSTER_SCHEMA, ROSTER_SCHEMA_V2):
+        probs.append(f"roster.schema must be {ROSTER_SCHEMA!r} or {ROSTER_SCHEMA_V2!r}")
     if not (is_json_int(core["seq"]) and core["seq"] >= 1):
         probs.append("roster.seq must be a JSON integer ≥ 1 (monotonic; the wrapper refuses lower)")
     if not is_json_int(core["issued_at"]):
@@ -538,7 +671,8 @@ def validate_roster_core(core):
         ids, keys = [], []
         for i, a in enumerate(approvers):
             where = f"roster.approvers[{i}]"
-            if not _exact_keys(a, APPROVER_ENTRY_KEYS, where, probs):
+            entry_keys = APPROVER_ENTRY_KEYS_V2 if v2 else APPROVER_ENTRY_KEYS
+            if not _exact_keys(a, entry_keys, where, probs):
                 continue
             if not (isinstance(a["key_id"], str) and IDENT_RE.match(a["key_id"])):
                 probs.append(f"{where}.key_id must be an identifier ({IDENT_RE.pattern})")
@@ -548,6 +682,8 @@ def validate_roster_core(core):
                 problem = weak_key_problem(a["key"])
                 if problem:
                     probs.append(f"{where}.key {problem}")
+            if v2 and not (isinstance(a.get("pqc_key"), str) and PQC_KEY_RE.match(a["pqc_key"])):
+                probs.append(f"{where}.pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex")
             ids.append(a.get("key_id"))
             keys.append(a.get("key"))
         if ids != sorted(ids) or len(set(ids)) != len(ids):
@@ -743,6 +879,107 @@ def generate_test_key(out_path):
 
 
 # -----------------------------------------------------------------------------
+# ML-DSA-65 plumbing — hybrid PQ signature (FIPS 204), mirrors the ed25519
+# helpers above; both signature paths cover the SAME signed string
+# -----------------------------------------------------------------------------
+
+def generate_test_mldsa_key(out_path):
+    """openssl-generated ML-DSA-65 key, 0600 from the moment it exists.
+    Overwrite/temp-dir safety is enforced by the caller, as with
+    generate_test_key."""
+    out_path = Path(out_path)
+    if out_path.exists():
+        raise ToolError(f"refusing to overwrite {out_path}")
+    old_umask = os.umask(0o077)
+    try:
+        run_openssl(["genpkey", "-algorithm", MLDSA_ALG, "-out", str(out_path)])
+    finally:
+        os.umask(old_umask)
+    os.chmod(out_path, 0o600)
+
+
+def mldsa_public_key_pem(public_key_hex):
+    """SPKI DER = MLDSA65_SPKI_PREFIX + raw 1952-byte key, base64-wrapped in PEM.
+    Hex shape is validated first: a bad key must fail loudly here, not hand
+    openssl something it silently misparses."""
+    if not (isinstance(public_key_hex, str) and PQC_KEY_RE.match(public_key_hex)):
+        raise ToolError(f"ML-DSA-65 public key must be {PQC_KEY_HEX_LEN} lowercase hex chars")
+    der = MLDSA65_SPKI_PREFIX + bytes.fromhex(public_key_hex)
+    b64 = base64.b64encode(der).decode()
+    lines = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+    return f"-----BEGIN PUBLIC KEY-----\n{lines}\n-----END PUBLIC KEY-----\n"
+
+
+def derive_mldsa_public_key_hex(key_path):
+    """SPKI DER of the public key -> strip the prefix -> 1952 bytes -> hex."""
+    der = run_openssl(["pkey", "-in", str(key_path), "-pubout", "-outform", "DER"])
+    if not der.startswith(MLDSA65_SPKI_PREFIX) or len(der) != len(MLDSA65_SPKI_PREFIX) + 1952:
+        raise ToolError(f"{key_path} is not an ML-DSA-65 private key (unexpected SPKI DER shape)")
+    return der[-1952:].hex()
+
+
+def openssl_sign_mldsa(key_path, payload, workdir):
+    with tempfile.NamedTemporaryFile(suffix=".payload", dir=workdir, delete=False) as f:
+        f.write(payload)
+        payload_path = f.name
+    sig_path = payload_path + ".sig"
+    try:
+        run_openssl(["pkeyutl", "-sign", "-inkey", str(key_path), "-rawin",
+                     "-in", payload_path, "-out", sig_path])
+        sig = Path(sig_path).read_bytes()
+    finally:
+        for p in (payload_path, sig_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    if len(sig) != 3309:
+        raise ToolError(f"openssl produced a {len(sig)}-byte signature, expected 3309 (ML-DSA-65)")
+    return sig.hex()
+
+
+def openssl_verify_mldsa(public_key_hex, payload, sig_hex, workdir=None):
+    """True iff openssl accepts the ML-DSA-65 signature. Malformed hex = invalid,
+    never an exception: this runs on untrusted input — same fail-closed contract
+    as openssl_verify."""
+    if not (isinstance(public_key_hex, str) and PQC_KEY_RE.match(public_key_hex)):
+        return False
+    if not (isinstance(sig_hex, str) and PQC_SIG_RE.match(sig_hex)):
+        return False
+    own_tmp = workdir is None
+    if own_tmp:
+        workdir = tempfile.mkdtemp(prefix="caw-update-pack-mldsa-verify-")
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pem", dir=workdir, delete=False, mode="w") as f:
+            f.write(mldsa_public_key_pem(public_key_hex))
+            pem_path = f.name
+        with tempfile.NamedTemporaryFile(suffix=".payload", dir=workdir, delete=False) as f:
+            f.write(payload)
+            payload_path = f.name
+        sig_path = payload_path + ".sig"
+        Path(sig_path).write_bytes(bytes.fromhex(sig_hex))
+        try:
+            proc = subprocess.run(
+                ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pem_path, "-rawin",
+                 "-in", payload_path, "-sigfile", sig_path],
+                capture_output=True,
+            )
+            return proc.returncode == 0
+        finally:
+            for p in (pem_path, payload_path, sig_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    finally:
+        if own_tmp:
+            try:
+                os.rmdir(workdir)
+            except OSError:
+                pass
+
+
+# -----------------------------------------------------------------------------
 # Building
 # -----------------------------------------------------------------------------
 
@@ -829,7 +1066,49 @@ def scan_content_dir(content_dir, allowlist):
     return entries
 
 
-def build_manifest_core(content_dir, allowlist, version, security, rotate_to=None, issued_at=None):
+def build_app_section(version, artifact_specs):
+    """Self-update app-release section (MANIFEST.md §4.7).
+
+    `artifact_specs` are `TARGET=LOCAL_PATH` strings: the tool hashes the
+    real build artifact on disk (sha256 + size), exactly like the content
+    scan does for content files; the manifest `path` is the file name the
+    host serves under `{base}/app/<version>/<path>`. Targets are validated,
+    unique, and sorted ascending."""
+    try:
+        parse_version(version)
+    except ToolError as exc:
+        raise ToolError(f"--app-version: {exc}")
+    artifacts = []
+    seen = set()
+    for spec in artifact_specs:
+        target, sep, local = spec.partition("=")
+        if not sep or not target or not local:
+            raise ToolError(f"--app-artifact {spec!r} must be TARGET=LOCAL_PATH "
+                            f"(TARGET one of: {', '.join(APP_TARGETS)})")
+        if target not in APP_TARGETS:
+            raise ToolError(f"--app-artifact target {target!r} must be one of: {', '.join(APP_TARGETS)}")
+        if target in seen:
+            raise ToolError(f"--app-artifact target {target!r} appears more than once")
+        seen.add(target)
+        path = Path(local)
+        if path.is_symlink():
+            raise ToolError(f"--app-artifact {local!r}: symlinks are refused (same rule as the content scan)")
+        if not path.is_file():
+            raise ToolError(f"--app-artifact {local!r}: not a readable file")
+        size = path.stat().st_size
+        if size < 1 or size > MAX_APP_ARTIFACT_BYTES:
+            raise ToolError(f"--app-artifact {local!r}: size {size} outside 1..={MAX_APP_ARTIFACT_BYTES}")
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        artifacts.append({"target": target, "path": path.name,
+                          "sha256": digest.hexdigest(), "size": size})
+    artifacts.sort(key=lambda a: a["target"])
+    return {"version": version, "artifacts": artifacts}
+
+
+def build_manifest_core(content_dir, allowlist, version, security, rotate_to=None, issued_at=None, v2=False, rotate_pqc=None, app=None):
     parse_version(version)
     if not is_bool(security):
         raise ToolError("security must be a boolean")
@@ -842,7 +1121,7 @@ def build_manifest_core(content_dir, allowlist, version, security, rotate_to=Non
         raise ToolError("--issued-at must be a JSON integer (unix milliseconds)")
     files = scan_content_dir(content_dir, allowlist) if content_dir is not None else []
     core = {
-        "schema": MANIFEST_SCHEMA,
+        "schema": MANIFEST_SCHEMA_V2 if v2 else MANIFEST_SCHEMA,
         "version": version,
         "issued_at": issued_at,
         "security": security,
@@ -850,15 +1129,23 @@ def build_manifest_core(content_dir, allowlist, version, security, rotate_to=Non
         "files": files,
     }
     if rotate_to is not None:
-        core["key_rotation"] = {"new_release_key": rotate_to}
+        if v2:
+            if not (isinstance(rotate_pqc, str) and PQC_KEY_RE.match(rotate_pqc)):
+                raise ToolError("--rotate-to-pqc-key is required for a v2 rotation (the ML-DSA-65 public key of the new release key)")
+            core["key_rotation"] = {"new_release_key": rotate_to, "new_release_pqc_key": rotate_pqc}
+        else:
+            core["key_rotation"] = {"new_release_key": rotate_to}
+    if app is not None:
+        core["app"] = app
     probs = validate_manifest_core(core)
     if probs:
         raise ToolError("built manifest is invalid:\n  " + "\n  ".join(probs))
     return core
 
 
-def parse_approvers_file(path):
-    """Lines of `key_id <64-hex>`; '#' comments; blank lines ignored."""
+def parse_approvers_file(path, v2=False):
+    """Lines of `key_id <64-hex>` (v2: `key_id <ed25519-hex> <mldsa-hex>`);
+    '#' comments; blank lines ignored."""
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as exc:
@@ -869,21 +1156,39 @@ def parse_approvers_file(path):
         if not s:
             continue
         parts = s.split()
-        if len(parts) != 2:
-            raise ToolError(f"{path}: expected 'key_id <64-hex public key>', got {s!r}")
-        pairs.append((parts[0], parts[1]))
+        if v2:
+            if len(parts) != 3:
+                raise ToolError(f"{path}: expected 'key_id <ed25519-hex> <mldsa-hex>', got {s!r}")
+            pairs.append((parts[0], parts[1], parts[2]))
+        else:
+            if len(parts) != 2:
+                raise ToolError(f"{path}: expected 'key_id <64-hex public key>', got {s!r}")
+            pairs.append((parts[0], parts[1]))
     if not pairs:
         raise ToolError(f"{path} lists no approvers")
     return pairs
 
 
-def build_roster_core(pairs, seq, issued_at=None, release_key=None):
+def build_roster_core(pairs, seq, issued_at=None, release_key=None, v2=False):
     approvers = []
-    for kid, key in pairs:
-        if not IDENT_RE.match(kid):
-            raise ToolError(f"approver key ID {kid!r} must be an identifier ({IDENT_RE.pattern})")
-        normalize_hex64(key, f"approver {kid!r} public key")
-        approvers.append({"key_id": kid, "key": key})
+    for pair in pairs:
+        if v2:
+            if len(pair) != 3:
+                raise ToolError(f"a v2 roster approver needs its ML-DSA-65 public key too "
+                                f"(key_id <ed25519-hex> <mldsa-hex>), got {pair!r}")
+            kid, key, pqc = pair
+            if not IDENT_RE.match(kid):
+                raise ToolError(f"approver key ID {kid!r} must be an identifier ({IDENT_RE.pattern})")
+            normalize_hex64(key, f"approver {kid!r} public key")
+            if not (isinstance(pqc, str) and PQC_KEY_RE.match(pqc)):
+                raise ToolError(f"approver {kid!r} pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex")
+            approvers.append({"key_id": kid, "key": key, "pqc_key": pqc})
+        else:
+            kid, key = pair
+            if not IDENT_RE.match(kid):
+                raise ToolError(f"approver key ID {kid!r} must be an identifier ({IDENT_RE.pattern})")
+            normalize_hex64(key, f"approver {kid!r} public key")
+            approvers.append({"key_id": kid, "key": key})
     approvers.sort(key=lambda a: a["key_id"])
     ids = [a["key_id"] for a in approvers]
     keys = [a["key"] for a in approvers]
@@ -891,12 +1196,17 @@ def build_roster_core(pairs, seq, issued_at=None, release_key=None):
         raise ToolError(f"duplicate approver key ID(s): {sorted({i for i in ids if ids.count(i) > 1})}")
     if len(set(keys)) != len(keys):
         raise ToolError("one public key is listed under two key IDs")
+    if v2:
+        pqcs = [a["pqc_key"] for a in approvers]
+        if len(set(pqcs)) != len(pqcs):
+            raise ToolError("one ML-DSA public key is listed under two key IDs")
     if release_key is not None and release_key in keys:
         raise ToolError("the approver roster must not contain the release key — "
                         "one key must never be able to satisfy both signatures")
     if issued_at is None:
         issued_at = now_ms()
-    core = {"schema": ROSTER_SCHEMA, "seq": seq, "issued_at": issued_at, "approvers": approvers}
+    core = {"schema": ROSTER_SCHEMA_V2 if v2 else ROSTER_SCHEMA, "seq": seq,
+            "issued_at": issued_at, "approvers": approvers}
     probs = validate_roster_core(core)
     if probs:
         raise ToolError("built roster is invalid:\n  " + "\n  ".join(probs))
@@ -925,23 +1235,52 @@ def sign_core(key_path, domain, core, allow_loose=False, expect_key=None,
     return pub, sig
 
 
-def add_release_signature(doc, domain, key_path, allow_loose=False, expect_key=None):
+def sign_core_hybrid(ed_key_path, mldsa_key_path, domain, core, allow_loose=False,
+                     expect_key=None, forbid_keys=(), forbid_reason=""):
+    """Sign one core with BOTH keys (ed25519 + ML-DSA-65) over the SAME signed
+    string; each half self-verifies before returning (ed pub/sig, mldsa pub/sig)."""
+    ed_pub, ed_sig = sign_core(ed_key_path, domain, core, allow_loose, expect_key,
+                               forbid_keys, forbid_reason)
+    check_key_file(mldsa_key_path, allow_loose)
+    mldsa_pub = derive_mldsa_public_key_hex(mldsa_key_path)
+    payload = signed_string(domain, core).encode("utf-8")
+    with tempfile.TemporaryDirectory(prefix="caw-update-pack-mldsa-") as tmp:
+        mldsa_sig = openssl_sign_mldsa(mldsa_key_path, payload, tmp)
+        if not openssl_verify_mldsa(mldsa_pub, payload, mldsa_sig, tmp):
+            raise ToolError("ML-DSA self-verification FAILED — nothing written")
+    return ed_pub, ed_sig, mldsa_pub, mldsa_sig
+
+
+def add_release_signature(doc, domain, key_path, allow_loose=False, expect_key=None,
+                          mldsa_key_path=None):
     if doc["signatures"]["release"] is not None:
         raise ToolError(f"{domain} document already has a release signature (rebuild to re-sign)")
     core = document_core(doc)
+    is_manifest = domain in (MANIFEST_SCHEMA, MANIFEST_SCHEMA_V2)
+    is_roster = domain in (ROSTER_SCHEMA, ROSTER_SCHEMA_V2)
     forbid, reason = (), ""
-    if domain == MANIFEST_SCHEMA and "key_rotation" in core:
+    if is_manifest and "key_rotation" in core:
         forbid = (core["key_rotation"]["new_release_key"],)
         reason = "key_rotation names the signing key itself — a no-op rotation is refused"
-    elif domain == ROSTER_SCHEMA:
+    elif is_roster:
         forbid = tuple(a["key"] for a in core["approvers"])
         reason = "the release key must not be an approver — one key must never satisfy both signatures"
+    if is_v2_schema(domain):
+        if not mldsa_key_path:
+            raise ToolError(f"schema {domain!r} is v2 — the release signature needs both keys; "
+                            f"pass --mldsa-key (ML-DSA-65 private key)")
+        ed_pub, ed_sig, pqc_pub, pqc_sig = sign_core_hybrid(
+            key_path, mldsa_key_path, domain, core, allow_loose, expect_key, forbid, reason)
+        doc["signatures"]["release"] = {"key": ed_pub, "signature": ed_sig,
+                                        "pqc_key": pqc_pub, "pqc_signature": pqc_sig}
+        return ed_pub
     pub, sig = sign_core(key_path, domain, core, allow_loose, expect_key, forbid, reason)
     doc["signatures"]["release"] = {"key": pub, "signature": sig}
     return pub
 
 
-def add_approver_signature(doc, domain, key_path, key_id, allow_loose=False):
+def add_approver_signature(doc, domain, key_path, key_id, allow_loose=False,
+                           mldsa_key_path=None):
     """An approver co-signs the IDENTICAL signed string, and only a document
     the release key has already signed (two-key discipline: the second key
     attests to a release-key-approved artifact)."""
@@ -951,18 +1290,34 @@ def add_approver_signature(doc, domain, key_path, key_id, allow_loose=False):
                         f"approvers co-sign a release-signed document")
     if any(s["key_id"] == key_id for s in sigs["approvers"]):
         raise ToolError(f"approver '{key_id}' has already signed this document")
-    pub, sig = sign_core(key_path, domain, document_core(doc), allow_loose)
-    if any(s["key"] == pub for s in sigs["approvers"]):
-        raise ToolError(f"the key behind '{key_id}' has already signed this document under another key ID")
-    sigs["approvers"].append({"key_id": key_id, "key": pub, "signature": sig})
+    if is_v2_schema(domain):
+        if not mldsa_key_path:
+            raise ToolError(f"schema {domain!r} is v2 — the approver signature needs both keys; "
+                            f"pass --mldsa-key (ML-DSA-65 private key)")
+        ed_pub, ed_sig, pqc_pub, pqc_sig = sign_core_hybrid(
+            key_path, mldsa_key_path, domain, document_core(doc), allow_loose)
+        if any(s["key"] == ed_pub for s in sigs["approvers"]):
+            raise ToolError(f"the key behind '{key_id}' has already signed this document under another key ID")
+        if any(s.get("pqc_key") == pqc_pub for s in sigs["approvers"]):
+            raise ToolError(f"the ML-DSA key behind '{key_id}' has already signed this document under another key ID")
+        sigs["approvers"].append({"key_id": key_id, "key": ed_pub, "signature": ed_sig,
+                                  "pqc_key": pqc_pub, "pqc_signature": pqc_sig})
+        pub = ed_pub
+    else:
+        pub, sig = sign_core(key_path, domain, document_core(doc), allow_loose)
+        if any(s["key"] == pub for s in sigs["approvers"]):
+            raise ToolError(f"the key behind '{key_id}' has already signed this document under another key ID")
+        sigs["approvers"].append({"key_id": key_id, "key": pub, "signature": sig})
     sigs["approvers"].sort(key=lambda s: s["key_id"])
     return pub
 
 
-def check_approver_signatures(payload, sigs, roster_core):
+def check_approver_signatures(payload, sigs, roster_core, v2=False):
     """Distinct roster members whose signature over `payload` verifies under
-    exactly the key the roster lists for them. Returns (valid_ids, problems)."""
-    by_id = {a["key_id"]: a["key"] for a in roster_core["approvers"]}
+    exactly the key the roster lists for them. For v2 documents the ML-DSA-65
+    signature must verify too (against the entry's pqc_key when it lists one).
+    Returns (valid_ids, problems)."""
+    by_id = {a["key_id"]: a for a in roster_core["approvers"]}
     valid, probs, seen = set(), [], set()
     for s in sigs:
         kid = s["key_id"]
@@ -973,12 +1328,24 @@ def check_approver_signatures(payload, sigs, roster_core):
         if kid not in by_id:
             probs.append(f"'{kid}' is not in the roster")
             continue
-        if by_id[kid] != s["key"]:
-            probs.append(f"'{kid}' signed with {s['key']}; the roster lists {by_id[kid]}")
+        entry = by_id[kid]
+        if entry["key"] != s["key"]:
+            probs.append(f"'{kid}' signed with {s['key']}; the roster lists {entry['key']}")
             continue
         if not openssl_verify(s["key"], payload, s["signature"]):
             probs.append(f"'{kid}' signature INVALID")
             continue
+        if v2:
+            pqc_key = s.get("pqc_key")
+            if entry.get("pqc_key") is not None and entry["pqc_key"] != pqc_key:
+                probs.append(f"'{kid}' signed with ML-DSA key {pqc_key}; the roster lists {entry['pqc_key']}")
+                continue
+            if not (isinstance(pqc_key, str) and PQC_KEY_RE.match(pqc_key)):
+                probs.append(f"'{kid}' ML-DSA key must be {PQC_KEY_HEX_LEN} lowercase hex")
+                continue
+            if not openssl_verify_mldsa(pqc_key, payload, s.get("pqc_signature", "")):
+                probs.append(f"'{kid}' ML-DSA signature INVALID")
+                continue
         valid.add(kid)
     return valid, probs
 
@@ -998,8 +1365,9 @@ def _check_roster_release(roster_doc, release_key_hex, ok_, fail, new_key=None):
             fail(f"roster: {p}")
         return None
     rcore = document_core(roster_doc)
+    rschema = roster_doc.get("schema")
     rrel = roster_doc["signatures"]["release"]
-    rpayload = signed_string(ROSTER_SCHEMA, rcore).encode("utf-8")
+    rpayload = signed_string(rschema, rcore).encode("utf-8")
     if rrel is None:
         fail("roster has no release signature")
         return None
@@ -1009,6 +1377,10 @@ def _check_roster_release(roster_doc, release_key_hex, ok_, fail, new_key=None):
         return None
     if not openssl_verify(rrel["key"], rpayload, rrel["signature"]):
         fail("roster release signature INVALID")
+        return None
+    if is_v2_schema(rschema) and not openssl_verify_mldsa(rrel.get("pqc_key", ""), rpayload,
+                                                         rrel.get("pqc_signature", "")):
+        fail("roster ML-DSA release signature INVALID")
         return None
     if any(a["key"] == release_key_hex for a in rcore["approvers"]):
         fail("roster lists the pinned release key as an approver — one key must never satisfy both signatures")
@@ -1041,8 +1413,10 @@ def verify_manifest(doc, release_key_hex, roster_doc, allowlist=None, content_di
             fail(p)
         return False, report, None
     core = document_core(doc)
-    payload = signed_string(MANIFEST_SCHEMA, core).encode("utf-8")
-    ok_(f"structure valid; core sha256 {core_digest(MANIFEST_SCHEMA, core)}")
+    schema = doc.get("schema")
+    v2 = is_v2_schema(schema)
+    payload = signed_string(schema, core).encode("utf-8")
+    ok_(f"structure valid; core sha256 {core_digest(schema, core)}")
 
     new_key = core["key_rotation"]["new_release_key"] if "key_rotation" in core else None
     if new_key is not None:
@@ -1059,23 +1433,31 @@ def verify_manifest(doc, release_key_hex, roster_doc, allowlist=None, content_di
         fail(f"release signature was made by {rel['key']}, not the pinned key {release_key_hex}")
     elif not openssl_verify(rel["key"], payload, rel["signature"]):
         fail("release signature INVALID")
+    elif v2 and not openssl_verify_mldsa(rel.get("pqc_key", ""), payload, rel.get("pqc_signature", "")):
+        fail("release ML-DSA signature INVALID")
     else:
-        ok_(f"release signature valid ({release_key_hex})")
+        ok_(f"release signature valid ({release_key_hex})" + (" + ML-DSA-65" if v2 else ""))
 
     if roster_doc is None:
         fail("no roster supplied — approver quorum cannot be checked")
     else:
-        rcore = _check_roster_release(roster_doc, release_key_hex, ok_, fail)
-        if rcore is not None:
-            valid, aprops = check_approver_signatures(payload, sigs["approvers"], rcore)
-            for p in aprops:
-                fail(f"approver: {p}")
-            required = required_approver_signatures(len(rcore["approvers"]))
-            if len(valid) < required:
-                fail(f"quorum NOT met: {len(valid)} valid approver signature(s), {required} required")
-            else:
-                ok_(f"quorum met: {len(valid)} valid approver signature(s) "
-                    f"({', '.join(sorted(valid))}), {required} required")
+        rschema = roster_doc.get("schema")
+        if is_v2_schema(rschema) != v2:
+            fail(f"schema generation mismatch: manifest is {'v2' if v2 else 'v1'} "
+                 f"but roster is {'v2' if is_v2_schema(rschema) else 'v1'} "
+                 f"(a v2 manifest must pair with a v2 roster, v1 with v1) — roster checks skipped")
+        else:
+            rcore = _check_roster_release(roster_doc, release_key_hex, ok_, fail)
+            if rcore is not None:
+                valid, aprops = check_approver_signatures(payload, sigs["approvers"], rcore, v2=v2)
+                for p in aprops:
+                    fail(f"approver: {p}")
+                required = required_approver_signatures(len(rcore["approvers"]))
+                if len(valid) < required:
+                    fail(f"quorum NOT met: {len(valid)} valid approver signature(s), {required} required")
+                else:
+                    ok_(f"quorum met: {len(valid)} valid approver signature(s) "
+                        f"({', '.join(sorted(valid))}), {required} required")
 
     if allowlist is not None:
         unknown = sorted(set(core["categories"]) - set(allowlist))
@@ -1132,7 +1514,8 @@ def verify_roster(doc, release_key_hex, current_roster=None):
             fail(p)
         return False, report
     core = document_core(doc)
-    payload = signed_string(ROSTER_SCHEMA, core).encode("utf-8")
+    v2 = is_v2_schema(doc.get("schema"))
+    payload = signed_string(doc.get("schema"), core).encode("utf-8")
     trusted = _check_roster_release(doc, release_key_hex, ok_, fail) is not None
 
     cosigs = doc["signatures"]["approvers"]
@@ -1149,7 +1532,7 @@ def verify_roster(doc, release_key_hex, current_roster=None):
                      f"(the wrapper refuses non-increasing seq — rollback protection)")
             else:
                 ok_(f"seq {ccore['seq']} -> {core['seq']} increases")
-            valid, aprops = check_approver_signatures(payload, cosigs, ccore)
+            valid, aprops = check_approver_signatures(payload, cosigs, ccore, v2=v2)
             for p in aprops:
                 fail(f"approver co-signature: {p}")
             required = required_approver_signatures(len(ccore["approvers"]))
@@ -1160,7 +1543,7 @@ def verify_roster(doc, release_key_hex, current_roster=None):
                 ok_(f"roster replacement approved by {len(valid)} current approver(s) "
                     f"({', '.join(sorted(valid))}), {required} required")
     elif trusted:
-        valid, aprops = check_approver_signatures(payload, cosigs, core)
+        valid, aprops = check_approver_signatures(payload, cosigs, core, v2=v2)
         for p in aprops:
             fail(f"approver co-signature: {p}")
         info(f"approver co-signatures: {len(valid)} valid (no --current-roster: quorum not evaluated)")
@@ -1432,6 +1815,7 @@ def print_report(report):
 
 def _add_signing_args(ap):
     ap.add_argument("--key", required=True, help="ed25519 PRIVATE key, 0600 PEM — never read or printed by this tool")
+    ap.add_argument("--mldsa-key", help="ML-DSA-65 PRIVATE key (0600 PEM) for a v2 document's hybrid signature — required when the document's schema is a /v2 one, ignored for v1")
     ap.add_argument("--expect-key", help="public key (64 hex) the signing key must derive to")
     ap.add_argument("--yes", action="store_true", help="actually sign + write (default: dry run)")
     ap.add_argument("--allow-loose-key", action="store_true", help="skip the 0600 mode check (odd filesystems only)")
@@ -1448,30 +1832,51 @@ def cmd_keygen(args):
             "MANIFEST.md §9. Keys never pass through chat.")
     if not IDENT_RE.match(args.name):
         raise ToolError(f"--name must be an identifier ({IDENT_RE.pattern})")
-    pem = out_dir / f"{args.name}.pem"
-    pub_file = out_dir / f"{args.name}.pub.hex"
-    marker = out_dir / f"{args.name}.TEST-KEY"
+    if args.mldsa:
+        alg = "ML-DSA-65"
+        pem = out_dir / f"{args.name}.mldsa.pem"
+        pub_file = out_dir / f"{args.name}.mldsa.pub.hex"
+        marker = out_dir / f"{args.name}.mldsa.TEST-KEY"
+    else:
+        alg = "ed25519"
+        pem = out_dir / f"{args.name}.pem"
+        pub_file = out_dir / f"{args.name}.pub.hex"
+        marker = out_dir / f"{args.name}.TEST-KEY"
     for p in (pem, pub_file, marker):
         if p.exists():
             raise ToolError(f"refusing to overwrite {p}")
     if not args.yes:
-        print(f"DRY RUN — would generate a TEST ed25519 key at {pem} (0600), its public key at "
+        print(f"DRY RUN — would generate a TEST {alg} key at {pem} (0600), its public key at "
               f"{pub_file}, and the marker {marker}. Re-run with --yes.")
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
-    generate_test_key(pem)
-    pub = derive_public_key_hex(pem)
+    if args.mldsa:
+        generate_test_mldsa_key(pem)
+        pub = derive_mldsa_public_key_hex(pem)
+    else:
+        generate_test_key(pem)
+        pub = derive_public_key_hex(pem)
     pub_file.write_text(pub + "\n", encoding="utf-8")
     marker.write_text("TEST KEY — generated by tools/update-pack/update_pack.py keygen. "
                       "Never use for a release.\n", encoding="utf-8")
-    print(f"TEST key: {pem} (mode 0600)\npublic key: {pub}")
+    print(f"TEST {alg} key: {pem} (mode 0600)\npublic key: {pub}")
     return 0
 
 
 def cmd_manifest_build(args):
     allowlist = load_allowlist(args.allowlist, args.category)
+    app = None
+    if args.app_version is not None or args.app_artifact:
+        if not args.v2:
+            raise ToolError("the app-release section is only emitted on --v2 manifests "
+                            "(a v1 document carrying it would be refused by wrappers predating the section)")
+        if args.app_version is None or not args.app_artifact:
+            raise ToolError("the app-release section needs both --app-version and "
+                            "at least one --app-artifact TARGET=LOCAL_PATH")
+        app = build_app_section(args.app_version, args.app_artifact)
     core = build_manifest_core(args.content_dir, allowlist, args.version, args.security,
-                               args.rotate_to_key, args.issued_at)
+                               args.rotate_to_key, args.issued_at,
+                               v2=args.v2, rotate_pqc=args.rotate_to_pqc_key, app=app)
     doc = {**core, "signatures": {"approvers": [], "release": None}}
     probs = validate_manifest_document(doc)
     if probs:
@@ -1479,8 +1884,9 @@ def cmd_manifest_build(args):
     summary = (f"manifest v{core['version']}: {len(core['files'])} file(s), "
                f"categories {core['categories']}, security={str(core['security']).lower()}"
                + (f", key_rotation -> {core['key_rotation']['new_release_key']}" if "key_rotation" in core else "")
+               + (f", app {core['app']['version']} ({len(core['app']['artifacts'])} artifact(s))" if "app" in core else "")
                + f"\ncore sha256 (the string approvers co-sign): "
-               f"{core_digest(MANIFEST_SCHEMA, core)}\nunsigned — next: sign (release key), then co-sign (approver)")
+               f"{core_digest(core['schema'], core)}\nunsigned — next: sign (release key), then co-sign (approver)")
     write_or_print(doc, args, summary)
     return 0
 
@@ -1496,13 +1902,14 @@ def cmd_sign(args):
     expect = normalize_hex64(args.expect_key, "--expect-key") if args.expect_key else None
     out = resolve_output(args, args.manifest)
     core = document_core(doc)
-    digest = core_digest(MANIFEST_SCHEMA, core)
+    domain = doc["schema"]
+    digest = core_digest(domain, core)
     if not args.yes:
         print(f"DRY RUN — validated manifest v{core['version']}; core sha256 {digest}\n"
               f"would sign with {args.key}" + (f" (expected public key {expect})" if expect else "")
               + f" -> {out}\nRe-run with --yes to sign. No key was touched; nothing was written.")
         return 0
-    pub = add_release_signature(doc, MANIFEST_SCHEMA, args.key, args.allow_loose_key, expect)
+    pub = add_release_signature(doc, domain, args.key, args.allow_loose_key, expect, mldsa_key_path=args.mldsa_key)
     probs = validate_manifest_document(doc)
     if probs:
         raise ToolError("signed manifest failed validation — nothing written:\n  " + "\n  ".join(probs))
@@ -1587,7 +1994,9 @@ def cmd_cosign(args):
         raise ToolError(f"{args.roster} is not a valid roster document:\n  " + "\n  ".join(probs))
     release_key = normalize_hex64(args.release_key, "--release-key")
     core = document_core(doc)
-    payload = signed_string(MANIFEST_SCHEMA, core).encode("utf-8")
+    domain = doc["schema"]
+    v2 = is_v2_schema(domain)
+    payload = signed_string(domain, core).encode("utf-8")
     rel = doc["signatures"]["release"]
     if rel is None:
         raise ToolError(f"{args.manifest} has no release signature — sign it first; approvers only "
@@ -1595,6 +2004,8 @@ def cmd_cosign(args):
     if rel["key"] != release_key or not openssl_verify(rel["key"], payload, rel["signature"]):
         raise ToolError(f"{args.manifest} release signature does not verify under --release-key "
                         f"{release_key} — refusing to co-sign")
+    if v2 and not openssl_verify_mldsa(rel.get("pqc_key", ""), payload, rel.get("pqc_signature", "")):
+        raise ToolError(f"{args.manifest} release ML-DSA signature does not verify — refusing to co-sign")
     roster_problems = []
     rcore = _check_roster_release(roster_doc, release_key, lambda t: None, roster_problems.append)
     if rcore is None:
@@ -1617,7 +2028,7 @@ def cmd_cosign(args):
                                if previous is not None else (None, []))
     check_key_file(args.key, args.allow_loose_key)
     out = resolve_output(args, args.manifest)
-    digest = core_digest(MANIFEST_SCHEMA, core)
+    digest = core_digest(domain, core)
     expect = normalize_digest_hex(args.expect_digest, "--expect-digest") if args.expect_digest else None
     print(f"release signature verified; roster seq {rcore['seq']} "
           f"({len(rcore['approvers'])} approver(s), quorum "
@@ -1652,8 +2063,9 @@ def cmd_cosign(args):
     if not members:
         raise ToolError(f"the co-signing key ({pub}) is not in the roster — an approver must be a "
                         f"roster member; update the roster first")
-    add_approver_signature(doc, MANIFEST_SCHEMA, args.key, members[0], args.allow_loose_key)
-    valid, aprops = check_approver_signatures(payload, doc["signatures"]["approvers"], rcore)
+    add_approver_signature(doc, domain, args.key, members[0], args.allow_loose_key,
+                           mldsa_key_path=args.mldsa_key)
+    valid, aprops = check_approver_signatures(payload, doc["signatures"]["approvers"], rcore, v2=v2)
     for p in aprops:
         print(f"warning: existing approver signature problem: {p}")
     required = required_approver_signatures(len(rcore["approvers"]))
@@ -1671,12 +2083,22 @@ def cmd_cosign(args):
 def cmd_roster_build(args):
     pairs = []
     for item in args.approver:
-        kid, sep, key = item.partition("=")
-        if not sep or not kid or not key:
-            raise ToolError(f"--approver {item!r} must be ID=HEX")
-        pairs.append((kid, key))
+        if args.v2:
+            kid, sep, value = item.partition("=")
+            if not sep or not kid or not value:
+                raise ToolError(f"--approver {item!r} must be ID=HEX")
+            ed, colon, pqc = value.partition(":")
+            if not colon or not ed or not pqc:
+                raise ToolError(f"--approver {item!r} for a v2 roster must be "
+                                f"ID=<ed25519-hex>:<mldsa-hex>")
+            pairs.append((kid, ed, pqc))
+        else:
+            kid, sep, key = item.partition("=")
+            if not sep or not kid or not key:
+                raise ToolError(f"--approver {item!r} must be ID=HEX")
+            pairs.append((kid, key))
     if args.approvers:
-        pairs += parse_approvers_file(args.approvers)
+        pairs += parse_approvers_file(args.approvers, args.v2)
     if not pairs:
         raise ToolError("pass --approvers FILE and/or --approver ID=HEX")
     release_key = None
@@ -1694,12 +2116,12 @@ def cmd_roster_build(args):
         seq = args.seq
     if current and seq <= document_core(current)["seq"]:
         raise ToolError(f"seq {seq} must exceed the current roster's seq {document_core(current)['seq']}")
-    core = build_roster_core(pairs, seq, args.issued_at, release_key)
+    core = build_roster_core(pairs, seq, args.issued_at, release_key, v2=args.v2)
     doc = {**core, "signatures": {"approvers": [], "release": None}}
     summary = (f"roster seq {seq}: {len(core['approvers'])} approver(s) "
                f"({', '.join(a['key_id'] for a in core['approvers'])}); quorum "
                f"{required_approver_signatures(len(core['approvers']))}\n"
-               f"core sha256: {core_digest(ROSTER_SCHEMA, core)}\nunsigned — next: roster-sign (release key)")
+               f"core sha256: {core_digest(core['schema'], core)}\nunsigned — next: roster-sign (release key)")
     write_or_print(doc, args, summary)
     return 0
 
@@ -1738,7 +2160,9 @@ def cmd_roster_sign(args):
     expect = normalize_hex64(args.expect_key, "--expect-key") if args.expect_key else None
     out = resolve_output(args, args.roster)
     core = document_core(doc)
-    digest = core_digest(ROSTER_SCHEMA, core)
+    domain = doc["schema"]
+    v2 = is_v2_schema(domain)
+    digest = core_digest(domain, core)
     if not args.yes:
         print(f"DRY RUN — validated roster seq {core['seq']} ({len(core['approvers'])} approver(s)); "
               f"core sha256 {digest}\nwould sign with {args.key}"
@@ -1746,19 +2170,25 @@ def cmd_roster_sign(args):
               + (f"\nwould add approver co-signature(s) from {', '.join(args.approver_key)}" if args.approver_key else "")
               + f" -> {out}\nRe-run with --yes. No key was touched; nothing was written.")
         return 0
-    pub = add_release_signature(doc, ROSTER_SCHEMA, args.key, args.allow_loose_key, expect)
+    pub = add_release_signature(doc, domain, args.key, args.allow_loose_key, expect, mldsa_key_path=args.mldsa_key)
     membership_core = document_core(current) if current else core
-    for k in args.approver_key:
+    mldsa_keys = args.approver_mldsa_key or []
+    if v2 and args.approver_key and len(mldsa_keys) != len(args.approver_key):
+        raise ToolError(f"schema {domain!r} is v2 — each --approver-key needs one matching "
+                        f"--approver-mldsa-key (ML-DSA-65 private key): got {len(args.approver_key)} "
+                        f"ed25519 key(s) and {len(mldsa_keys)} ML-DSA key(s)")
+    for idx, k in enumerate(args.approver_key):
         apub = derive_public_key_hex(k)
         members = [a["key_id"] for a in membership_core["approvers"] if a["key"] == apub]
         if not members:
             whose = "current roster" if current else "roster"
             raise ToolError(f"co-signing key {apub} is not in the {whose} — nothing written")
-        add_approver_signature(doc, ROSTER_SCHEMA, k, members[0], args.allow_loose_key)
+        add_approver_signature(doc, domain, k, members[0], args.allow_loose_key,
+                               mldsa_key_path=(mldsa_keys[idx] if v2 else None))
     if current:
         valid, aprops = check_approver_signatures(
-            signed_string(ROSTER_SCHEMA, core).encode("utf-8"),
-            doc["signatures"]["approvers"], document_core(current))
+            signed_string(domain, core).encode("utf-8"),
+            doc["signatures"]["approvers"], document_core(current), v2=v2)
         required = required_approver_signatures(len(document_core(current)["approvers"]))
         if len(valid) < required:
             raise ToolError(f"roster replacement has {len(valid)} co-signature(s) from current approvers, "
@@ -1810,10 +2240,12 @@ def cmd_roster_cosign(args):
                         f"the wrapper refuses a non-increasing seq; refusing to co-sign")
     check_key_file(args.key, args.allow_loose_key)
     expect = normalize_hex64(args.expect_key, "--expect-key") if args.expect_key else None
+    domain = doc["schema"]
+    v2 = is_v2_schema(domain)
     out = resolve_output(args, args.roster)
-    digest = core_digest(ROSTER_SCHEMA, core)
-    payload = signed_string(ROSTER_SCHEMA, core).encode("utf-8")
-    valid, _ = check_approver_signatures(payload, doc["signatures"]["approvers"], ccore)
+    digest = core_digest(domain, core)
+    payload = signed_string(domain, core).encode("utf-8")
+    valid, _ = check_approver_signatures(payload, doc["signatures"]["approvers"], ccore, v2=v2)
     required = required_approver_signatures(len(ccore["approvers"]))
     if not args.yes:
         print(f"DRY RUN — release signature verified under the held key; roster seq "
@@ -1831,8 +2263,9 @@ def cmd_roster_cosign(args):
         raise ToolError(f"the co-signing key ({pub}) is not in the CURRENT roster (seq "
                         f"{ccore['seq']}) — only a current approver can approve a replacement (a "
                         f"new approver co-signs the NEXT roster); nothing written")
-    add_approver_signature(doc, ROSTER_SCHEMA, args.key, members[0], args.allow_loose_key)
-    valid, aprops = check_approver_signatures(payload, doc["signatures"]["approvers"], ccore)
+    add_approver_signature(doc, domain, args.key, members[0], args.allow_loose_key,
+                           mldsa_key_path=args.mldsa_key)
+    valid, aprops = check_approver_signatures(payload, doc["signatures"]["approvers"], ccore, v2=v2)
     for p in aprops:
         print(f"warning: existing co-signature problem: {p}")
     state = ("quorum MET — this copy is the one to publish"
@@ -1920,9 +2353,12 @@ def build_parser():
                     "format: MANIFEST.md). Signing subcommands are dry-run unless --yes.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("keygen", help="generate a TEST ed25519 key (never a real one)")
+    p = sub.add_parser("keygen", help="generate a TEST ed25519 or ML-DSA-65 key (never a real one)")
     p.add_argument("--out-dir", required=True, help="directory with a 'test'/'tmp' path component")
     p.add_argument("--name", required=True, help="file base name, e.g. release / alice")
+    p.add_argument("--mldsa", action="store_true",
+                   help="generate a TEST ML-DSA-65 key instead of ed25519 "
+                        "(writes <name>.mldsa.pem / <name>.mldsa.pub.hex)")
     p.add_argument("--yes", action="store_true", help="actually write (default: dry run)")
     p.set_defaults(func=cmd_keygen)
 
@@ -1932,6 +2368,13 @@ def build_parser():
     p.add_argument("--version", required=True, help="X.Y.Z")
     p.add_argument("--security", action="store_true", help="security update -> loud notice (§5)")
     p.add_argument("--rotate-to-key", help="new release public key (64 hex): adds key_rotation, forces security")
+    p.add_argument("--v2", action="store_true", help="emit the hybrid v2 schema (caw-update-manifest/v2): the release signature will need --mldsa-key at sign time")
+    p.add_argument("--rotate-to-pqc-key", help="new release ML-DSA-65 public key (3904 hex): required with --rotate-to-key on a --v2 rotation")
+    p.add_argument("--app-version", help="self-update (§4.7): advertise a newer wrapper build (X.Y.Z) — adds the signed app-release section; requires --v2")
+    p.add_argument("--app-artifact", action="append", default=[], metavar="TARGET=LOCAL_PATH",
+                   help="self-update (§4.7): a build artifact to advertise (repeatable, one per target: "
+                        "windows-x86_64, linux-x86_64, linux-aarch64, macos-universal). The file is hashed "
+                        "on disk (sha256 + size); the manifest path is its file name (repeatable)")
     p.add_argument("--issued-at", type=int, help="issued_at in unix ms (default: now; pin for reproducible builds)")
     p.add_argument("--out", help="write here (default: stdout)")
     p.set_defaults(func=cmd_manifest_build)
@@ -1959,12 +2402,15 @@ def build_parser():
     p.set_defaults(func=cmd_cosign)
 
     p = sub.add_parser("roster-build", help="build an UNSIGNED approver roster")
-    p.add_argument("--approvers", help="file: 'key_id <64-hex>' per line, '#' comments")
-    p.add_argument("--approver", action="append", default=[], help="ID=HEX (repeatable; combines with --approvers)")
+    p.add_argument("--approvers", help="file: 'key_id <64-hex>' per line, '#' comments "
+                                       "(v2: 'key_id <ed25519-hex> <mldsa-hex>' — three fields per line)")
+    p.add_argument("--approver", action="append", default=[], help="ID=HEX (repeatable; combines with --approvers; "
+                                                                   "v2: ID=<ed25519-hex>:<mldsa-hex>)")
     p.add_argument("--seq", type=int, help="roster seq (default: 1, or current+1 with --current-roster)")
     p.add_argument("--issued-at", type=int, help="issued_at in unix ms (default: now)")
     p.add_argument("--current-roster", help="roster being replaced (seq must increase; default seq = current+1)")
     p.add_argument("--release-key", help="release public key (64 hex); refuses a roster containing it")
+    p.add_argument("--v2", action="store_true", help="emit the hybrid v2 schema (caw-approver-roster/v2): every approver needs an ML-DSA-65 public key (approvers file gains a third field; --approver becomes ID=<ed25519-hex>:<mldsa-hex>)")
     p.add_argument("--out", help="write here (default: stdout)")
     p.set_defaults(func=cmd_roster_build)
 
@@ -1974,6 +2420,9 @@ def build_parser():
     p.add_argument("--approver-key", action="append", default=[],
                    help="approver private key to co-sign with (repeatable; REQUIRES --keys-colocated "
                         "— each approver should co-sign on their own machine with roster-cosign)")
+    p.add_argument("--approver-mldsa-key", action="append", default=[],
+                   help="ML-DSA-65 private key paired with each --approver-key in order "
+                        "(one per --approver-key on a v2 roster; ignored for v1)")
     p.add_argument("--current-roster", help="roster being replaced: co-signers must be CURRENT approvers at quorum")
     p.add_argument("--keys-colocated", action="store_true",
                    help="explicitly acknowledge that approver private keys sit in this process next "

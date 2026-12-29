@@ -869,10 +869,12 @@ if shutil.which("bash"):
                               capture_output=True, text=True)
 
     digest = hashlib.sha256(b"roster v1").hexdigest()
-    # The repo as committed: no ceremony yet — the gate must fail the release.
+    # The repo as committed has run the key ceremony — the pins are real, so the
+    # gate passes on them (whether they are the RIGHT ones is the release
+    # checklist's question, not the gate's).
     p = gate(MOD)
-    check("the committed pins (no ceremony yet) fail the release gate",
-          p.returncode == 1 and "PINNED_RELEASE_KEY_HEX is empty" in p.stdout, p.stdout + p.stderr)
+    check("the committed pins are real -> the release gate passes on them",
+          p.returncode == 0 and "real values" in p.stdout, p.stdout + p.stderr)
     p = gate(pins("", digest, 1))
     check("empty release key -> exit 1", p.returncode == 1 and "is empty" in p.stdout, p.stdout + p.stderr)
     p = gate(pins(json.loads(FIXTURE_KEYS.read_text())["release"], digest, 1))
@@ -1013,6 +1015,297 @@ check("U9: the typed digest + matching tree -> exit 0, content-bound co-signatur
       and len(json.loads((work / "manifest-v2.json").read_text())["signatures"]["approvers"]) == 1,
       p.stdout + p.stderr)
 (work / "content" / "rules" / "us-az" / "rules.json").write_bytes(b'{"z":1}')
+
+# -----------------------------------------------------------------------------
+# N. v2 hybrid signing (Ed25519 + ML-DSA-65, FIPS 204)
+# -----------------------------------------------------------------------------
+print("\n== v2 hybrid (Ed25519 + ML-DSA-65) ==")
+M2, R2 = up.MANIFEST_SCHEMA_V2, up.ROSTER_SCHEMA_V2
+
+
+def mk(name):
+    return KEYS / f"{name}.mldsa.pem"
+
+
+def mpub(name):
+    return up.derive_mldsa_public_key_hex(mk(name))
+
+
+pqc_keys = ("release", "release2", "alice", "bob", "carol")
+for _n in pqc_keys:
+    if not mk(_n).is_file():
+        up.generate_test_mldsa_key(mk(_n))
+check("ML-DSA-65 test keys are distinct 3904-hex public keys",
+      len({mpub(n) for n in pqc_keys}) == len(pqc_keys)
+      and all(len(mpub(n)) == up.PQC_KEY_HEX_LEN and mpub(n) == mpub(n).lower() for n in pqc_keys))
+
+
+def make_roster_v2(members, seq=1, release="release", cosigners=()):
+    core = up.build_roster_core([(m, pub(m), mpub(m)) for m in members], seq, ISSUED, pub(release), v2=True)
+    doc = {**core, "signatures": {"approvers": [], "release": None}}
+    up.add_release_signature(doc, R2, key(release), mldsa_key_path=mk(release))
+    for c in cosigners:
+        up.add_approver_signature(doc, R2, key(c), c, mldsa_key_path=mk(c))
+    return doc
+
+
+def make_core_v2(files, version="0.2.0", security=False, rotate_to=None, rotate_pqc=None):
+    """Hand-built v2 core: mirrors make_core, with the hybrid rotation record."""
+    core = {
+        "schema": M2, "version": version, "issued_at": ISSUED, "security": security,
+        "categories": sorted({f["category"] for f in files}),
+        "files": sorted(files, key=lambda f: f["path"]),
+    }
+    if rotate_to is not None:
+        core["key_rotation"] = {"new_release_key": rotate_to, "new_release_pqc_key": rotate_pqc}
+        core["security"] = True
+    return core
+
+
+def make_manifest_v2(core, release="release", approvers=()):
+    doc = {**copy.deepcopy(core), "signatures": {"approvers": [], "release": None}}
+    up.add_release_signature(doc, M2, key(release), mldsa_key_path=mk(release))
+    for a in approvers:
+        up.add_approver_signature(doc, M2, key(a), a, mldsa_key_path=mk(a))
+    return doc
+
+
+roster_v2 = make_roster_v2(["alice", "bob"])
+ok_v2, report_v2 = up.verify_roster(roster_v2, pub("release"))
+check("v2 roster: hybrid release signature verifies", ok_v2, str(report_v2))
+good_v2 = make_manifest_v2(make_core_v2([F_RULES, F_DATA]), approvers=["alice"])
+ok, report, new_key = up.verify_manifest(good_v2, pub("release"), roster_v2)
+check("v2 manifest: hybrid roundtrip verifies (2-approver roster, quorum 1)", ok, str(report))
+check("v2 manifest: no rotation -> no new key", new_key is None)
+core_v2 = up.document_core(good_v2)
+payload_v2 = up.signed_string(M2, core_v2).encode("utf-8")
+sig_v2 = good_v2["signatures"]["release"]
+check("v2 manifest: release + approver BOTH halves verify over the identical signed string",
+      up.openssl_verify(pub("release"), payload_v2, sig_v2["signature"])
+      and up.openssl_verify_mldsa(mpub("release"), payload_v2, sig_v2["pqc_signature"])
+      and up.openssl_verify(pub("alice"), payload_v2, good_v2["signatures"]["approvers"][0]["signature"])
+      and up.openssl_verify_mldsa(mpub("alice"), payload_v2, good_v2["signatures"]["approvers"][0]["pqc_signature"]))
+
+
+def tamper_v2(mutate):
+    doc = copy.deepcopy(good_v2)
+    mutate(doc)
+    return up.verify_manifest(doc, pub("release"), roster_v2)[0]
+
+
+check("v2 tamper: release pqc_signature first hex flipped -> FAIL",
+      not tamper_v2(lambda d: d["signatures"]["release"].__setitem__(
+          "pqc_signature", ("0" if d["signatures"]["release"]["pqc_signature"][0] != "0" else "1")
+          + d["signatures"]["release"]["pqc_signature"][1:])))
+check("v2 tamper: file sha256 -> FAIL", not tamper_v2(lambda d: d["files"][1].__setitem__("sha256", "0" * 64)))
+check("v2 tamper: ed25519 release signature swapped for a foreign valid one -> FAIL",
+      not tamper_v2(lambda d: d["signatures"]["release"].__setitem__("signature", VEC_SIG)))
+check("v2 tamper: approver pqc_signature first hex flipped -> FAIL",
+      not tamper_v2(lambda d: d["signatures"]["approvers"][0].__setitem__(
+          "pqc_signature", ("0" if d["signatures"]["approvers"][0]["pqc_signature"][0] != "0" else "1")
+          + d["signatures"]["approvers"][0]["pqc_signature"][1:])))
+half = copy.deepcopy(good_v2)
+del half["signatures"]["release"]["pqc_key"]
+del half["signatures"]["release"]["pqc_signature"]
+half_issues = up.validate_manifest_document(half)
+check("v2 half-signed (release ML-DSA half dropped) -> structural refusal",
+      any("pqc" in i for i in half_issues), str(half_issues))
+check("v2 half-signed also refused at verify time", not up.verify_manifest(half, pub("release"), roster_v2)[0])
+v1_manifest = make_manifest(make_core([F_RULES, F_DATA]), approvers=["alice"])
+v1_roster = make_roster(["alice", "bob"])
+check("v2 manifest + v1 roster -> FAIL (generation mismatch)",
+      not up.verify_manifest(good_v2, pub("release"), v1_roster)[0])
+check("v1 manifest + v2 roster -> FAIL (generation mismatch)", not verify(v1_manifest, roster_v2)[0])
+rot = make_manifest_v2(make_core_v2([F_RULES, F_DATA], version="0.2.1",
+                                    rotate_to=pub("release2"), rotate_pqc=mpub("release2")), approvers=["alice"])
+ok, report, new_key = up.verify_manifest(rot, pub("release"), roster_v2)
+check("v2 rotation manifest verifies under the current release key", ok, str(report))
+check("v2 rotation surfaces the new ed25519 release key", new_key == pub("release2"))
+check("v2 rotation carries the new ML-DSA release key alongside",
+      up.document_core(rot)["key_rotation"]["new_release_pqc_key"] == mpub("release2"))
+
+# -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# 9b. Self-update app-release section (MANIFEST.md §4.7)
+# -----------------------------------------------------------------------------
+print("\n== self-update app-release section (§4.7) ==")
+
+check("app constants: 512 MiB artifact bound (mirrors the wrapper)",
+      up.MAX_APP_ARTIFACT_BYTES == 512 * 1024 * 1024)
+check("app targets match the wrapper's platform-target naming",
+      set(up.APP_TARGETS) == {"windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-universal"})
+
+appwork = TMP / "app-section"
+appwork.mkdir(parents=True, exist_ok=True)
+app_bin = appwork / "caw-test-appimage"
+app_bin.write_bytes(b"cli app artifact bytes\n")
+
+# --- build_app_section: the real file is hashed, never trusted by hand -------
+sec = up.build_app_section("0.2.0", [f"linux-x86_64={app_bin}"])
+check("build_app_section: version + single artifact, hashed from the real file",
+      sec["version"] == "0.2.0"
+      and sec["artifacts"] == [{"target": "linux-x86_64", "path": app_bin.name,
+                                "sha256": hashlib.sha256(app_bin.read_bytes()).hexdigest(),
+                                "size": app_bin.stat().st_size}])
+
+expect_error("bad --app-artifact spec (no TARGET=PATH) refused",
+             lambda: up.build_app_section("0.2.0", ["linux-x86_64"]),
+             contains="must be TARGET=LOCAL_PATH")
+expect_error("unknown target refused",
+             lambda: up.build_app_section("0.2.0", [f"plan9={app_bin}"]),
+             contains="must be one of")
+expect_error("duplicate target refused",
+             lambda: up.build_app_section("0.2.0", [f"linux-x86_64={app_bin}",
+                                                    f"linux-x86_64={appwork}/x"]),
+            contains="more than once")
+link = appwork / "link.bin"
+if not link.exists():
+    link.symlink_to(app_bin)
+expect_error("symlinked artifact refused",
+             lambda: up.build_app_section("0.2.0", [f"linux-x86_64={link}"]),
+             contains="symlink")
+expect_error("missing artifact refused",
+             lambda: up.build_app_section("0.2.0", [f"linux-x86_64={appwork}/nope.bin"]),
+             contains="not a readable file")
+empty_bin = appwork / "empty.bin"
+empty_bin.write_bytes(b"")
+expect_error("empty artifact refused",
+             lambda: up.build_app_section("0.2.0", [f"linux-x86_64={empty_bin}"]),
+             contains="outside 1..=")
+expect_error("bad app version refused",
+             lambda: up.build_app_section("0.2", [f"linux-x86_64={app_bin}"]),
+             contains="X.Y.Z")
+sec = up.build_app_section("0.2.0", [f"windows-x86_64={app_bin}", f"linux-x86_64={app_bin}",
+                                     f"macos-universal={app_bin}"])
+check("build_app_section: artifacts sorted ascending by target",
+      [a["target"] for a in sec["artifacts"]] == ["linux-x86_64", "macos-universal", "windows-x86_64"])
+
+# --- A manifest with the app section: hybrid roundtrip ------------------------
+app_core = make_core_v2([F_RULES, F_DATA])
+app_core["app"] = up.build_app_section("0.2.0", [f"linux-x86_64={app_bin}",
+                                                 f"windows-x86_64={app_bin}"])
+probs = up.validate_manifest_core(app_core)
+check("core with app section validates", not probs, str(probs))
+app_doc = make_manifest_v2(app_core, approvers=["alice"])
+ok, report, _ = up.verify_manifest(app_doc, pub("release"), roster_v2)
+check("v2 manifest with app section: hybrid roundtrip verifies", ok, str(report))
+check("app section lives inside the signed core",
+      up.document_core(app_doc)["app"]["version"] == "0.2.0")
+
+
+def tamper_app(mutate):
+    doc = copy.deepcopy(app_doc)
+    mutate(doc)
+    return up.verify_manifest(doc, pub("release"), roster_v2)[0]
+
+
+check("app tamper: artifact sha256 flipped -> FAIL (inside the signed core)",
+      not tamper_app(lambda d: d["app"]["artifacts"][0].__setitem__("sha256", "0" * 64)))
+check("app tamper: artifact path swapped -> FAIL",
+      not tamper_app(lambda d: d["app"]["artifacts"][0].__setitem__("path", "evil.bin")))
+check("app tamper: app version bumped -> FAIL",
+      not tamper_app(lambda d: d["app"].__setitem__("version", "9.9.9")))
+check("app tamper: artifact appended after signing -> FAIL",
+      not tamper_app(lambda d: d["app"]["artifacts"].append(
+          {"target": "macos-universal", "path": "x.dmg", "sha256": "0" * 64, "size": 1})))
+
+# --- Structural rules ----------------------------------------------------------
+def app_problems(mutate):
+    doc = copy.deepcopy(app_doc)
+    mutate(doc)
+    return up.validate_manifest_document(doc)
+
+
+check("app: unknown member refused",
+      any("unknown" in p for p in app_problems(lambda d: d["app"].__setitem__("note", "x"))))
+check("app: missing artifacts refused",
+      any("artifacts" in p for p in app_problems(lambda d: d["app"].pop("artifacts"))))
+check("app: empty artifacts refused",
+      any("non-empty" in p for p in app_problems(lambda d: d["app"].__setitem__("artifacts", []))))
+check("app: unknown target refused",
+      any("must be one of" in p
+          for p in app_problems(lambda d: d["app"]["artifacts"][0].__setitem__("target", "plan9"))))
+check("app: unsorted targets refused",
+      any("sorted" in p for p in app_problems(lambda d: d["app"]["artifacts"].reverse())))
+check("app: bad sha256 refused",
+      any("sha256" in p
+          for p in app_problems(lambda d: d["app"]["artifacts"][0].__setitem__("sha256", "ZZ"))))
+check("app: zero size refused",
+      any("size" in p for p in app_problems(lambda d: d["app"]["artifacts"][0].__setitem__("size", 0))))
+check("app: oversize refused",
+      any("size" in p for p in app_problems(
+          lambda d: d["app"]["artifacts"][0].__setitem__("size", up.MAX_APP_ARTIFACT_BYTES + 1))))
+check("app: bad app version refused",
+      any("version" in p for p in app_problems(lambda d: d["app"].__setitem__("version", "0.2"))))
+check("app: traversal path refused",
+      any("path" in p
+          for p in app_problems(lambda d: d["app"]["artifacts"][0].__setitem__("path", "../evil.bin"))))
+check("app: absolute path refused",
+      any("path" in p
+          for p in app_problems(lambda d: d["app"]["artifacts"][0].__setitem__("path", "/abs.bin"))))
+
+# --- An app-only manifest is a legitimate wrapper update -----------------------
+app_only = make_core_v2([])
+app_only["app"] = up.build_app_section("0.2.0", [f"linux-x86_64={app_bin}"])
+probs = up.validate_manifest_core(app_only)
+check("app-only manifest (no files, no rotation) validates", not probs, str(probs))
+no_app = copy.deepcopy(app_only)
+del no_app["app"]
+check("no files, no key_rotation, no app -> refused",
+      any("key_rotation or app" in p for p in up.validate_manifest_core(no_app)))
+
+# --- The verifier is generation-agnostic; issuance is v2-only ------------------
+v1_app = make_core([F_RULES, F_DATA], version="0.1.10")
+v1_app["app"] = up.build_app_section("0.2.0", [f"linux-x86_64={app_bin}"])
+check("v1 core with app section validates (either generation)",
+      not up.validate_manifest_core(v1_app), str(up.validate_manifest_core(v1_app)))
+check("v1 manifest with app section: roundtrip verifies",
+      verify(make_manifest(v1_app, approvers=["alice"]), make_roster(["alice", "bob"]))[0])
+
+# --- CLI: build -> sign -> co-sign -> verify, end to end -----------------------
+p = cli("manifest-build", "--content-dir", content, "--allowlist", work / "allowlist.txt",
+        "--version", "0.3.0",
+        "--app-version", "0.2.0", "--app-artifact", f"linux-x86_64={app_bin}",
+        "--out", work / "bad-v1.json")
+check("manifest-build: app section without --v2 -> exit 2",
+      p.returncode == 2 and "--v2" in p.stderr, p.stderr)
+p = cli("manifest-build", "--content-dir", content, "--allowlist", work / "allowlist.txt",
+        "--version", "0.3.0", "--v2",
+        "--app-version", "0.2.0", "--out", work / "bad-noartifact.json")
+check("manifest-build: --app-version without --app-artifact -> exit 2",
+      p.returncode == 2 and "--app-artifact" in p.stderr, p.stderr)
+p = cli("manifest-build", "--content-dir", content, "--allowlist", work / "allowlist.txt",
+        "--version", "0.3.0", "--v2",
+        "--app-version", "0.2.0", "--app-artifact", f"plan9={app_bin}",
+        "--out", work / "bad-target.json")
+check("manifest-build: unknown app target -> exit 2",
+      p.returncode == 2 and "must be one of" in p.stderr, p.stderr)
+p = cli("manifest-build", "--content-dir", content, "--allowlist", work / "allowlist.txt",
+        "--version", "0.3.0", "--v2",
+        "--app-version", "0.2.0", "--app-artifact", f"linux-x86_64={app_bin}",
+        "--issued-at", ISSUED, "--out", work / "app-manifest.json")
+check("manifest-build with app section -> exit 0", p.returncode == 0, p.stderr)
+built = json.loads((work / "app-manifest.json").read_text())
+check("built manifest carries the app section, hashed from the real file",
+      built["app"]["version"] == "0.2.0"
+      and built["app"]["artifacts"] == [{"target": "linux-x86_64", "path": app_bin.name,
+                                         "sha256": hashlib.sha256(app_bin.read_bytes()).hexdigest(),
+                                         "size": app_bin.stat().st_size}])
+roster_file = work / "app-roster.json"
+roster_file.write_text(up.render_document(make_roster_v2(["alice", "bob"])))
+p = cli("sign", "--manifest", work / "app-manifest.json", "--key", key("release"),
+        "--mldsa-key", mk("release"), "--expect-key", REL, "--yes", "--in-place")
+check("sign: v2 app manifest -> exit 0", p.returncode == 0, p.stderr)
+built = json.loads((work / "app-manifest.json").read_text())
+digest = up.core_digest(built["schema"], up.document_core(built))
+p = cli("co-sign", "--manifest", work / "app-manifest.json", "--roster", roster_file,
+        "--key", key("alice"), "--mldsa-key", mk("alice"), "--release-key", REL,
+        "--content-dir", content, "--expect-digest", digest, "--yes", "--in-place")
+check("co-sign: v2 app manifest -> exit 0", p.returncode == 0, p.stderr)
+p = cli("verify", "--manifest", work / "app-manifest.json", "--roster", roster_file,
+        "--release-key", REL)
+check("verify: fully signed app-section manifest -> exit 0",
+      p.returncode == 0, p.stderr + p.stdout)
 
 # -----------------------------------------------------------------------------
 # 10. cross-check against the operator chunk tool this scheme mirrors

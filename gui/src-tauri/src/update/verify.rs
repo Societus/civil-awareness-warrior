@@ -41,6 +41,22 @@ use sha2::{Digest, Sha256};
 
 pub const MANIFEST_SCHEMA: &str = "caw-update-manifest/v1";
 pub const ROSTER_SCHEMA: &str = "caw-approver-roster/v1";
+/// v2 is the hybrid generation: every signature is Ed25519 **and** ML-DSA-65
+/// over the SAME signed string, and both must verify. v1 stays accepted for
+/// the transitional window while keys roll over.
+pub const MANIFEST_SCHEMA_V2: &str = "caw-update-manifest/v2";
+pub const ROSTER_SCHEMA_V2: &str = "caw-approver-roster/v2";
+/// Hex length of an ML-DSA-65 public key (1952 bytes).
+pub const PQC_KEY_HEX_LEN: usize = 3904;
+/// Hex length of an ML-DSA-65 signature (3309 bytes).
+pub const PQC_SIG_HEX_LEN: usize = 6618;
+
+/// The document's `schema` member sets the algorithm axis for the whole
+/// document: v2 demands the dual Ed25519 + ML-DSA-65 signatures on every
+/// signature envelope; v1 is the Ed25519-only transitional form.
+pub fn is_v2_schema(schema: &str) -> bool {
+    schema == MANIFEST_SCHEMA_V2 || schema == ROSTER_SCHEMA_V2
+}
 /// Never a content category (plan §8): resolution logic stays out of the
 /// update channel. A signed manifest carrying it is refused like any other
 /// structural violation.
@@ -57,6 +73,9 @@ const MANIFEST_CORE_KEYS: &[&str] = &[
     "categories",
     "files",
     "key_rotation",
+    // "app" — the self-update app-release section (MANIFEST.md §4.7),
+    // permitted in either schema generation but emitted only on v2.
+    "app",
 ];
 const MANIFEST_REQUIRED_KEYS: &[&str] = &[
     "schema",
@@ -72,6 +91,30 @@ const APPROVER_ENTRY_KEYS: &[&str] = &["key_id", "key"];
 const ENVELOPE_KEYS: &[&str] = &["approvers", "release"];
 const RELEASE_SIG_KEYS: &[&str] = &["key", "signature"];
 const APPROVER_SIG_KEYS: &[&str] = &["key_id", "key", "signature"];
+// v2 (hybrid) key sets: every signature carries the classical pair plus its
+// ML-DSA-65 counterpart, and approver entries carry both public keys.
+const APPROVER_ENTRY_KEYS_V2: &[&str] = &["key_id", "key", "pqc_key"];
+const RELEASE_SIG_KEYS_V2: &[&str] = &["key", "signature", "pqc_key", "pqc_signature"];
+const APPROVER_SIG_KEYS_V2: &[&str] = &["key_id", "key", "signature", "pqc_key", "pqc_signature"];
+const KEY_ROTATION_KEYS_V2: &[&str] = &["new_release_key", "new_release_pqc_key"];
+
+/// The app-release section (§4.7): exactly these two members, both required.
+const APP_SECTION_KEYS: &[&str] = &["version", "artifacts"];
+/// One app-release artifact entry: exactly these four members.
+const APP_ARTIFACT_KEYS: &[&str] = &["target", "path", "sha256", "size"];
+/// The platform-target naming of the app-release section (§4.7). macOS is
+/// one universal bundle for both architectures; Windows ships x86_64 only.
+pub const APP_TARGETS: &[&str] = &[
+    "windows-x86_64",
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-universal",
+];
+/// Largest app artifact the client will buffer or accept: an AppImage or
+/// dmg can exceed the 64 MiB content-file cap. The structural rule refuses
+/// anything above it, so a hostile host cannot make the client buffer
+/// unbounded before a byte is fetched.
+pub const MAX_APP_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 
 const WINDOWS_RESERVED_STEMS: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -208,11 +251,32 @@ impl fmt::Display for Version {
 // Step 1 — strict parse
 // ---------------------------------------------------------------------------
 
-/// §6 step 1: UTF-8 JSON object whose `schema` member equals the expected
-/// domain (checked before anything else, §2.1). Numbers and strings are
-/// type-checked by the structure step, which also covers callers handing in
-/// an in-memory `Value`.
+/// §6 step 1: UTF-8 JSON object whose `schema` member is one of the allowed
+/// domains for this call site (checked before anything else, §2.1). Numbers
+/// and strings are type-checked by the structure step, which also covers
+/// callers handing in an in-memory `Value`.
 pub fn parse_document(bytes: &[u8], expected_schema: &str) -> Result<Value, Refusal> {
+    parse_document_allowed(bytes, &[expected_schema])
+}
+
+/// Accepts a manifest document of either schema generation (v1 or v2).
+/// Which generation's rules apply is decided by the document's own `schema`
+/// member; the structure step applies that generation's rules (§4).
+pub fn parse_manifest_document(bytes: &[u8]) -> Result<Value, Refusal> {
+    parse_document_allowed(bytes, &[MANIFEST_SCHEMA, MANIFEST_SCHEMA_V2])
+}
+
+/// Accepts an approver-roster document of either schema generation (v1 or
+/// v2). Which generation's rules apply is decided by the document's own
+/// `schema` member; the structure step applies that generation's rules (§5).
+pub fn parse_roster_document(bytes: &[u8]) -> Result<Value, Refusal> {
+    parse_document_allowed(bytes, &[ROSTER_SCHEMA, ROSTER_SCHEMA_V2])
+}
+
+/// Shared step-1 body: UTF-8, JSON, object shape, then `schema` membership in
+/// `allowed`. Fails closed: anything outside the list is refused here, before
+/// the structure step can read a document from the wrong domain.
+fn parse_document_allowed(bytes: &[u8], allowed: &[&str]) -> Result<Value, Refusal> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| Refusal::new(Step::Parse, format!("document is not UTF-8: {e}")))?;
     let doc: Value = serde_json::from_str(text)
@@ -223,10 +287,14 @@ pub fn parse_document(bytes: &[u8], expected_schema: &str) -> Result<Value, Refu
         .get("schema")
         .and_then(Value::as_str)
         .ok_or_else(|| Refusal::new(Step::Parse, "missing or non-string schema member"))?;
-    if schema != expected_schema {
+    if !allowed.contains(&schema) {
         return Err(Refusal::new(
             Step::Parse,
-            format!("schema must be {expected_schema}, found {schema}"),
+            if allowed.len() == 1 {
+                format!("schema must be {}, found {schema}", allowed[0])
+            } else {
+                format!("schema must be one of {allowed:?}, found {schema}")
+            },
         ));
     }
     Ok(doc)
@@ -274,8 +342,15 @@ fn manifest_problems(doc: &Value) -> Vec<String> {
         return probs;
     };
 
-    if obj.get("schema").and_then(Value::as_str) != Some(MANIFEST_SCHEMA) {
-        probs.push(format!("manifest.schema must be {MANIFEST_SCHEMA}"));
+    let schema = obj
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let v2 = is_v2_schema(schema);
+    if schema != MANIFEST_SCHEMA && !v2 {
+        probs.push(format!(
+            "manifest.schema must be {MANIFEST_SCHEMA} or {MANIFEST_SCHEMA_V2}"
+        ));
     }
     let version_ok = obj
         .get("version")
@@ -381,8 +456,8 @@ fn manifest_problems(doc: &Value) -> Vec<String> {
                 }
                 _ => {}
             }
-            if files.is_empty() && !obj.contains_key("key_rotation") {
-                probs.push("manifest with no files must carry key_rotation".to_string());
+            if files.is_empty() && !obj.contains_key("key_rotation") && !obj.contains_key("app") {
+                probs.push("manifest with no files must carry key_rotation or app".to_string());
             }
         }
         _ => probs.push("manifest.files must be a list".to_string()),
@@ -390,10 +465,15 @@ fn manifest_problems(doc: &Value) -> Vec<String> {
 
     // key_rotation
     if let Some(rot) = obj.get("key_rotation") {
+        let rotation_keys: &[&str] = if v2 {
+            KEY_ROTATION_KEYS_V2
+        } else {
+            &["new_release_key"]
+        };
         if let Some(r) = exact_keys(
             rot,
-            &["new_release_key"],
-            &["new_release_key"],
+            rotation_keys,
+            rotation_keys,
             "manifest.key_rotation",
             &mut probs,
         ) {
@@ -404,11 +484,97 @@ fn manifest_problems(doc: &Value) -> Vec<String> {
             ) {
                 probs.push(format!("manifest.key_rotation.new_release_key {problem}"));
             }
+            if v2
+                && !r
+                    .get("new_release_pqc_key")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_pqc_key)
+            {
+                probs.push(format!(
+                    "manifest.key_rotation.new_release_pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex"
+                ));
+            }
         }
         if obj.get("security") != Some(&Value::Bool(true)) {
             probs.push(
                 "key_rotation requires security=true (rotation shows the loud notice)".to_string(),
             );
+        }
+    }
+
+    // app — the self-update app-release section (§4.7). Optional, inside the
+    // signed core: release tooling emits it on v2 only, but the verifier
+    // accepts it in either generation — the signatures cover it either way.
+    if let Some(app) = obj.get("app") {
+        if let Some(a) = exact_keys(
+            app,
+            APP_SECTION_KEYS,
+            APP_SECTION_KEYS,
+            "manifest.app",
+            &mut probs,
+        ) {
+            let app_version_ok = a
+                .get("version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| Version::parse(v).is_some());
+            if !app_version_ok {
+                probs.push(format!(
+                    "manifest.app.version {:?} must be X.Y.Z (the advertised wrapper build)",
+                    a.get("version")
+                ));
+            }
+            match a.get("artifacts") {
+                Some(Value::Array(items)) if !items.is_empty() => {
+                    let mut targets: Vec<&str> = Vec::new();
+                    for (i, entry) in items.iter().enumerate() {
+                        let where_ = format!("manifest.app.artifacts[{i}]");
+                        let Some(e) = exact_keys(
+                            entry,
+                            APP_ARTIFACT_KEYS,
+                            APP_ARTIFACT_KEYS,
+                            &where_,
+                            &mut probs,
+                        ) else {
+                            continue;
+                        };
+                        let target = e.get("target").and_then(Value::as_str).unwrap_or_default();
+                        if APP_TARGETS.contains(&target) {
+                            targets.push(target);
+                        } else {
+                            probs.push(format!(
+                                "{where_}.target {target:?} must be one of {APP_TARGETS:?}"
+                            ));
+                        }
+                        let path = e.get("path").and_then(Value::as_str).unwrap_or_default();
+                        let pp = app_artifact_path_problems(path);
+                        if !pp.is_empty() {
+                            probs.extend(pp.into_iter().map(|p| format!("{where_}.path: {p}")));
+                        }
+                        if !e
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_hex64)
+                        {
+                            probs.push(format!("{where_}.sha256 must be 64 lowercase hex"));
+                        }
+                        // `as_u64` is `None` for every float — the JSON-integer
+                        // rule of §2.4 — and the range is the artifact bound.
+                        match e.get("size").and_then(Value::as_u64) {
+                            Some(n) if (1..=MAX_APP_ARTIFACT_BYTES).contains(&n) => {}
+                            _ => probs.push(format!(
+                                "{where_}.size must be a JSON integer (bytes) in 1..={MAX_APP_ARTIFACT_BYTES}"
+                            )),
+                        }
+                    }
+                    if !is_sorted_unique(&targets) {
+                        probs.push(
+                            "manifest.app.artifacts must be sorted by target and unique"
+                                .to_string(),
+                        );
+                    }
+                }
+                _ => probs.push("manifest.app.artifacts must be a non-empty list".to_string()),
+            }
         }
     }
 
@@ -434,8 +600,15 @@ fn roster_problems(doc: &Value) -> Vec<String> {
         envelope_problems(doc, "roster", &mut probs);
         return probs;
     };
-    if obj.get("schema").and_then(Value::as_str) != Some(ROSTER_SCHEMA) {
-        probs.push(format!("roster.schema must be {ROSTER_SCHEMA}"));
+    let schema = obj
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let v2 = is_v2_schema(schema);
+    if schema != ROSTER_SCHEMA && !v2 {
+        probs.push(format!(
+            "roster.schema must be {ROSTER_SCHEMA} or {ROSTER_SCHEMA_V2}"
+        ));
     }
     match obj.get("seq") {
         Some(v) if is_json_int(Some(v)) && v.as_u64().is_some_and(|n| n >= 1) => {}
@@ -448,15 +621,14 @@ fn roster_problems(doc: &Value) -> Vec<String> {
         Some(Value::Array(list)) if !list.is_empty() => {
             let mut ids: Vec<&str> = Vec::new();
             let mut keys: Vec<&str> = Vec::new();
+            let entry_keys: &[&str] = if v2 {
+                APPROVER_ENTRY_KEYS_V2
+            } else {
+                APPROVER_ENTRY_KEYS
+            };
             for (i, a) in list.iter().enumerate() {
                 let where_ = format!("roster.approvers[{i}]");
-                let Some(e) = exact_keys(
-                    a,
-                    APPROVER_ENTRY_KEYS,
-                    APPROVER_ENTRY_KEYS,
-                    &where_,
-                    &mut probs,
-                ) else {
+                let Some(e) = exact_keys(a, entry_keys, entry_keys, &where_, &mut probs) else {
                     continue;
                 };
                 let id = e.get("key_id").and_then(Value::as_str).unwrap_or_default();
@@ -468,6 +640,16 @@ fn roster_problems(doc: &Value) -> Vec<String> {
                 let key = e.get("key").and_then(Value::as_str).unwrap_or_default();
                 if let Some(problem) = key_problem(key) {
                     probs.push(format!("{where_}.key {problem}"));
+                }
+                if v2
+                    && !e
+                        .get("pqc_key")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_pqc_key)
+                {
+                    probs.push(format!(
+                        "{where_}.pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex"
+                    ));
                 }
                 ids.push(id);
                 keys.push(key);
@@ -509,13 +691,23 @@ fn envelope_problems(doc: &Value, label: &str, probs: &mut Vec<String>) {
     ) else {
         return;
     };
+    let v2 = is_v2_schema(
+        doc.get("schema")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
     match sigs.get("release") {
         None | Some(Value::Null) => {}
         Some(rel) => {
+            let rel_keys: &[&str] = if v2 {
+                RELEASE_SIG_KEYS_V2
+            } else {
+                RELEASE_SIG_KEYS
+            };
             if let Some(r) = exact_keys(
                 rel,
-                RELEASE_SIG_KEYS,
-                RELEASE_SIG_KEYS,
+                rel_keys,
+                rel_keys,
                 &format!("{label}.signatures.release"),
                 probs,
             ) {
@@ -533,16 +725,40 @@ fn envelope_problems(doc: &Value, label: &str, probs: &mut Vec<String>) {
                         "{label}.signatures.release.signature must be 128 lowercase hex"
                     ));
                 }
+                if v2 {
+                    if !r
+                        .get("pqc_key")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_pqc_key)
+                    {
+                        probs.push(format!(
+                            "{label}.signatures.release.pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex"
+                        ));
+                    }
+                    if !r
+                        .get("pqc_signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_pqc_sig)
+                    {
+                        probs.push(format!(
+                            "{label}.signatures.release.pqc_signature must be {PQC_SIG_HEX_LEN} lowercase hex"
+                        ));
+                    }
+                }
             }
         }
     }
     match sigs.get("approvers") {
         Some(Value::Array(list)) => {
             let mut ids: Vec<&str> = Vec::new();
+            let sig_keys: &[&str] = if v2 {
+                APPROVER_SIG_KEYS_V2
+            } else {
+                APPROVER_SIG_KEYS
+            };
             for (i, s) in list.iter().enumerate() {
                 let where_ = format!("{label}.signatures.approvers[{i}]");
-                let Some(e) = exact_keys(s, APPROVER_SIG_KEYS, APPROVER_SIG_KEYS, &where_, probs)
-                else {
+                let Some(e) = exact_keys(s, sig_keys, sig_keys, &where_, probs) else {
                     continue;
                 };
                 let id = e.get("key_id").and_then(Value::as_str).unwrap_or_default();
@@ -558,6 +774,26 @@ fn envelope_problems(doc: &Value, label: &str, probs: &mut Vec<String>) {
                     .is_some_and(is_hex128)
                 {
                     probs.push(format!("{where_}.signature must be 128 lowercase hex"));
+                }
+                if v2 {
+                    if !e
+                        .get("pqc_key")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_pqc_key)
+                    {
+                        probs.push(format!(
+                            "{where_}.pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex"
+                        ));
+                    }
+                    if !e
+                        .get("pqc_signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_pqc_sig)
+                    {
+                        probs.push(format!(
+                            "{where_}.pqc_signature must be {PQC_SIG_HEX_LEN} lowercase hex"
+                        ));
+                    }
                 }
                 ids.push(id);
             }
@@ -720,6 +956,15 @@ fn is_hex128(s: &str) -> bool {
     is_hex(s, 128)
 }
 
+/// ML-DSA-65 (FIPS 204) key/signature shapes for v2.
+fn is_pqc_key(s: &str) -> bool {
+    is_hex(s, PQC_KEY_HEX_LEN)
+}
+
+fn is_pqc_sig(s: &str) -> bool {
+    is_hex(s, PQC_SIG_HEX_LEN)
+}
+
 /// Why a 64-hex string is not a public key this wrapper will trust *as a
 /// key* — a roster entry, a rotation target, a release-signature key — or
 /// `None` when it is one (UPD-RT U5).
@@ -788,6 +1033,39 @@ pub fn path_problems(path: &str) -> Vec<String> {
     probs
 }
 
+/// Path rules for an app-release artifact (§4.7): the same portable,
+/// traversal-free rules as the content paths — but a SINGLE segment is
+/// allowed. An artifact is one file, and the host serves it under
+/// `{base}/app/<version>/<path>`; the content rule requires `<category>/<file>`
+/// because its first segment names the category.
+pub fn app_artifact_path_problems(path: &str) -> Vec<String> {
+    let mut probs = Vec::new();
+    if path.is_empty() {
+        probs.push("path must be a non-empty string".to_string());
+        return probs;
+    }
+    if path.len() > MAX_PATH_LEN {
+        probs.push(format!("path longer than {MAX_PATH_LEN} chars"));
+    }
+    if path.starts_with('/') || path.ends_with('/') || path.contains("//") {
+        probs.push(
+            "path must be relative, with no leading, trailing or empty component".to_string(),
+        );
+    }
+    if path.contains('\\') {
+        probs.push("backslash is not a path separator".to_string());
+    }
+    if path.chars().any(char::is_control) {
+        probs.push("control characters in path".to_string());
+    }
+    for seg in path.split('/') {
+        if let Some(problem) = segment_problem(seg) {
+            probs.push(format!("segment {seg:?} {problem}"));
+        }
+    }
+    probs
+}
+
 // ---------------------------------------------------------------------------
 // Signatures
 // ---------------------------------------------------------------------------
@@ -818,6 +1096,35 @@ pub fn verify_signature(public_key_hex: &str, payload: &[u8], signature_hex: &st
     };
     key.verify_strict(payload, &Signature::from_bytes(&arr))
         .is_ok()
+}
+
+/// ML-DSA-65 (FIPS 204) over the payload bytes for v2 hybrid signatures;
+/// `false` (never an error) for a malformed key or signature: this runs on
+/// untrusted input.
+///
+/// Unlike the ed25519 path there is no small-order/weak-key analogue to
+/// reject — an ML-DSA public key is just (rho, t1) data and forging a
+/// signature requires solving module-LWE — so any correctly-sized key is
+/// accepted and the signature check is the gate. The crate's decode already
+/// rejects non-canonical signatures (z out of range), so a tampered
+/// signature fails here instead of panicking.
+pub fn verify_pqc_signature(public_key_hex: &str, payload: &[u8], signature_hex: &str) -> bool {
+    use ml_dsa::{EncodedVerifyingKey, Signature as MlDsaSignature, Verifier as _, VerifyingKey};
+
+    let Ok(key_bytes) = hex::decode(public_key_hex) else {
+        return false;
+    };
+    let Ok(enc) = EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(key_bytes.as_slice()) else {
+        return false;
+    };
+    let vk = VerifyingKey::<ml_dsa::MlDsa65>::decode(&enc);
+    let Ok(sig_bytes) = hex::decode(signature_hex) else {
+        return false;
+    };
+    let Ok(sig) = MlDsaSignature::<ml_dsa::MlDsa65>::try_from(sig_bytes.as_slice()) else {
+        return false;
+    };
+    vk.verify(payload, &sig).is_ok()
 }
 
 /// §2.1: `<schema>:<canonical core>`. The document must have passed
@@ -860,6 +1167,9 @@ pub fn required_approver_signatures(n_approvers: usize) -> usize {
 pub struct Approver {
     pub key_id: String,
     pub key: String,
+    /// The ML-DSA-65 public key (3904 lowercase hex) for v2 roster entries;
+    /// `None` for v1 entries, which carry no PQc key.
+    pub pqc_key: Option<String>,
 }
 
 /// A roster document that verified under a release key the client holds.
@@ -899,13 +1209,6 @@ impl Roster {
 
     pub fn required_signatures(&self) -> usize {
         required_approver_signatures(self.approvers.len())
-    }
-
-    fn key_for(&self, key_id: &str) -> Option<&str> {
-        self.approvers
-            .iter()
-            .find(|a| a.key_id == key_id)
-            .map(|a| a.key.as_str())
     }
 }
 
@@ -950,6 +1253,7 @@ fn roster_members(document: &Value) -> (u64, Vec<Approver>) {
                 .map(|a| Approver {
                     key_id: a["key_id"].as_str().unwrap_or_default().to_string(),
                     key: a["key"].as_str().unwrap_or_default().to_string(),
+                    pqc_key: a["pqc_key"].as_str().map(str::to_string),
                 })
                 .collect()
         })
@@ -1014,6 +1318,18 @@ pub fn verify_roster(
             "roster release signature INVALID",
         ));
     }
+    if is_v2_schema(document["schema"].as_str().unwrap_or_default())
+        && !verify_pqc_signature(
+            release["pqc_key"].as_str().unwrap_or_default(),
+            payload.as_bytes(),
+            release["pqc_signature"].as_str().unwrap_or_default(),
+        )
+    {
+        return Err(Refusal::new(
+            Step::Roster,
+            "roster ML-DSA release signature INVALID",
+        ));
+    }
 
     let (seq, approvers) = roster_members(document);
     if approvers.iter().any(|a| a.key == current_key) {
@@ -1035,6 +1351,7 @@ pub fn verify_roster(
         .cloned()
         .unwrap_or_default();
     let step = Step::Roster;
+    let hybrid = is_v2_schema(document["schema"].as_str().unwrap_or_default());
     match held {
         None => {
             // Nothing held: the pinned anchor is the only roster that may
@@ -1068,7 +1385,7 @@ pub fn verify_roster(
             }
             // The anchor's core is pinned; any co-signature record present
             // is still validated against the roster itself.
-            check_approver_signatures(payload.as_bytes(), &co_signatures, &roster, step)?;
+            check_approver_signatures(payload.as_bytes(), &co_signatures, &roster, step, hybrid)?;
             Ok(roster)
         }
         Some(held) => {
@@ -1091,10 +1408,17 @@ pub fn verify_roster(
                         ),
                     ));
                 }
-                check_approver_signatures(payload.as_bytes(), &co_signatures, &roster, step)?;
+                check_approver_signatures(
+                    payload.as_bytes(),
+                    &co_signatures,
+                    &roster,
+                    step,
+                    hybrid,
+                )?;
                 return Ok(roster);
             }
-            let valid = check_approver_signatures(payload.as_bytes(), &co_signatures, held, step)?;
+            let valid =
+                check_approver_signatures(payload.as_bytes(), &co_signatures, held, step, hybrid)?;
             let required = held.required_signatures();
             if valid.len() < required {
                 return Err(Refusal::new(
@@ -1114,12 +1438,15 @@ pub fn verify_roster(
 /// exactly the key the roster lists for them. Any record that fails — not a
 /// member, a different key, a bad signature, listed twice — refuses the
 /// whole document (§6 step 7). `step` names the context in the refusal:
-/// manifest approvers, or roster co-signatures.
+/// manifest approvers, or roster co-signatures. `hybrid` (a v2 document)
+/// additionally demands the record's ML-DSA-65 signature verify under the
+/// record's `pqc_key`, which must match the key pair the roster lists.
 fn check_approver_signatures(
     payload: &[u8],
     records: &[Value],
     roster: &Roster,
     step: Step,
+    hybrid: bool,
 ) -> Result<Vec<String>, Refusal> {
     let refuse = |reason: String| Refusal::new(step, reason);
     let mut valid: Vec<String> = Vec::new();
@@ -1128,18 +1455,38 @@ fn check_approver_signatures(
         if valid.iter().any(|v| v == key_id) {
             return Err(refuse(format!("'{key_id}' appears more than once")));
         }
-        let Some(expected) = roster.key_for(key_id) else {
+        let Some(entry) = roster.approvers.iter().find(|a| a.key_id == key_id) else {
             return Err(refuse(format!("'{key_id}' is not in the roster")));
         };
         let key = record["key"].as_str().unwrap_or_default();
-        if key != expected {
+        if key != entry.key {
             return Err(refuse(format!(
-                "'{key_id}' signed with {key}; the roster lists {expected}"
+                "'{key_id}' signed with {key}; the roster lists {}",
+                entry.key
             )));
         }
         let signature = record["signature"].as_str().unwrap_or_default();
         if !verify_signature(key, payload, signature) {
             return Err(refuse(format!("'{key_id}' signature INVALID")));
+        }
+        if hybrid {
+            let pqc_key = record["pqc_key"].as_str().unwrap_or_default();
+            if let Some(expected) = &entry.pqc_key {
+                if pqc_key != expected {
+                    return Err(refuse(format!(
+                        "'{key_id}' signed with pqc_key {pqc_key}; the roster lists {expected}"
+                    )));
+                }
+            }
+            if !is_pqc_key(pqc_key) {
+                return Err(refuse(format!(
+                    "'{key_id}' pqc_key must be {PQC_KEY_HEX_LEN} lowercase hex"
+                )));
+            }
+            let pqc_signature = record["pqc_signature"].as_str().unwrap_or_default();
+            if !verify_pqc_signature(pqc_key, payload, pqc_signature) {
+                return Err(refuse(format!("'{key_id}' ML-DSA signature INVALID")));
+            }
         }
         valid.push(key_id.to_string());
     }
@@ -1149,6 +1496,41 @@ fn check_approver_signatures(
 // ---------------------------------------------------------------------------
 // Manifest — the §6 algorithm
 // ---------------------------------------------------------------------------
+
+/// One platform artifact of an app release (§4.7): the wrapper build's bytes
+/// on the update host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppArtifact {
+    /// One of [`APP_TARGETS`].
+    pub target: String,
+    /// The artifact's path under the host's app route,
+    /// `{base}/app/<version>/<path>`.
+    pub path: String,
+    /// 64 lowercase hex — SHA-256 of the artifact's bytes.
+    pub sha256: String,
+    /// Artifact length in bytes, `1..=MAX_APP_ARTIFACT_BYTES`.
+    pub size: u64,
+}
+
+/// The signed app-release section of a manifest (§4.7): a newer build of
+/// this wrapper and its per-platform artifacts. It lives inside the signed
+/// canonical core, so the release and approver signatures cover it — a
+/// tampered artifact list fails verification like any other core edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRelease {
+    /// The advertised wrapper build version (X.Y.Z), independent of the
+    /// manifest's content `version`.
+    pub version: Version,
+    /// Sorted ascending by `target`, unique.
+    pub artifacts: Vec<AppArtifact>,
+}
+
+impl AppRelease {
+    /// The artifact built for `target`, when the release ships one.
+    pub fn artifact_for(&self, target: &str) -> Option<&AppArtifact> {
+        self.artifacts.iter().find(|a| a.target == target)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
@@ -1168,6 +1550,9 @@ pub struct Manifest {
     pub security: bool,
     pub categories: Vec<String>,
     pub files: Vec<FileEntry>,
+    /// The signed app-release section when the manifest advertises a newer
+    /// build of this wrapper (§4.7); `None` for every manifest without it.
+    pub app: Option<AppRelease>,
     /// `key_rotation.new_release_key` when present (rotation ⇒ `security`).
     pub new_release_key: Option<String>,
     pub core_digest: String,
@@ -1294,6 +1679,33 @@ pub fn verify_manifest(
             "release signature INVALID",
         ));
     }
+    if is_v2_schema(document["schema"].as_str().unwrap_or_default())
+        && !verify_pqc_signature(
+            release["pqc_key"].as_str().unwrap_or_default(),
+            payload.as_bytes(),
+            release["pqc_signature"].as_str().unwrap_or_default(),
+        )
+    {
+        return Err(Refusal::new(
+            Step::ReleaseSignature,
+            "release ML-DSA signature INVALID",
+        ));
+    }
+
+    // Schema-generation consistency (§4: a v2 manifest must pair with a v2
+    // roster, a v1 manifest with a v1 roster).
+    let manifest_v2 = is_v2_schema(document["schema"].as_str().unwrap_or_default());
+    let roster_v2 = is_v2_schema(roster_document["schema"].as_str().unwrap_or_default());
+    if manifest_v2 != roster_v2 {
+        return Err(Refusal::new(
+            Step::Structure,
+            format!(
+                "manifest schema generation {} does not match roster schema generation {} — a v2 manifest must pair with a v2 roster, a v1 manifest with a v1 roster",
+                if manifest_v2 { "v2" } else { "v1" },
+                if roster_v2 { "v2" } else { "v1" }
+            ),
+        ));
+    }
 
     // 6. Roster under the same key (or the key this verified rotation names);
     //    with nothing held, the pinned anchor only.
@@ -1318,11 +1730,13 @@ pub fn verify_manifest(
         .as_array()
         .cloned()
         .unwrap_or_default();
+    let hybrid = is_v2_schema(document["schema"].as_str().unwrap_or_default());
     let valid_approvers = check_approver_signatures(
         payload.as_bytes(),
         &approver_records,
         &roster,
         Step::Approver,
+        hybrid,
     )?;
 
     // 8. Quorum (§7): fixed logic over the verified roster's size.
@@ -1358,6 +1772,27 @@ pub fn verify_manifest(
                     .collect()
             })
             .unwrap_or_default(),
+        app: match document.get("app") {
+            Some(a) => Some(AppRelease {
+                version: Version::parse(a["version"].as_str().unwrap_or_default()).ok_or_else(
+                    || Refusal::new(Step::Structure, "manifest.app.version is not X.Y.Z"),
+                )?,
+                artifacts: a["artifacts"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .map(|e| AppArtifact {
+                                target: e["target"].as_str().unwrap_or_default().to_string(),
+                                path: e["path"].as_str().unwrap_or_default().to_string(),
+                                sha256: e["sha256"].as_str().unwrap_or_default().to_string(),
+                                size: e["size"].as_u64().unwrap_or_default(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            }),
+            None => None,
+        },
         new_release_key,
         core_digest: core_digest(&payload),
         roster,
@@ -1447,8 +1882,8 @@ pub fn verify_chain_hop(
     baseline: Baseline,
     known_categories: &[&str],
 ) -> Result<Decision, Refusal> {
-    let manifest = parse_document(manifest_bytes, MANIFEST_SCHEMA)?;
-    let roster = parse_document(roster_bytes, ROSTER_SCHEMA)?;
+    let manifest = parse_manifest_document(manifest_bytes)?;
+    let roster = parse_roster_document(roster_bytes)?;
     let decision = verify_manifest(
         &manifest,
         &roster,

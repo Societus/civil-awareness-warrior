@@ -99,6 +99,21 @@ fn doc(name: &str) -> Value {
             fixture!("manifest_0.1.11_rotation_unknown_category.json")
         }
         "manifest_0.1.9.json" => fixture!("manifest_0.1.9.json"),
+        // v2 hybrid-generation documents.
+        "roster_v2hyb_k1.json" => fixture!("roster_v2hyb_k1.json"),
+        "roster_v2hyb_replacement.json" => fixture!("roster_v2hyb_replacement.json"),
+        "manifest_0.2.0_v2.json" => fixture!("manifest_0.2.0_v2.json"),
+        "manifest_0.2.0_v2_edsig_only.json" => fixture!("manifest_0.2.0_v2_edsig_only.json"),
+        "manifest_0.2.0_v2_badpqcsig.json" => fixture!("manifest_0.2.0_v2_badpqcsig.json"),
+        "manifest_0.2.0_v2_tampered.json" => fixture!("manifest_0.2.0_v2_tampered.json"),
+        "manifest_0.2.0_v2_approver_badpqcsig.json" => {
+            fixture!("manifest_0.2.0_v2_approver_badpqcsig.json")
+        }
+        "manifest_0.2.1_v2_rotation.json" => fixture!("manifest_0.2.1_v2_rotation.json"),
+        // Self-update app-release section (§4.7).
+        "manifest_0.2.0_v2_app.json" => fixture!("manifest_0.2.0_v2_app.json"),
+        "manifest_0.2.0_v2_app_tampered.json" => fixture!("manifest_0.2.0_v2_app_tampered.json"),
+        "manifest_0.2.0_v2_app_security.json" => fixture!("manifest_0.2.0_v2_app_security.json"),
         other => panic!("no fixture {other}"),
     })
     .expect("fixture parses as JSON")
@@ -122,6 +137,10 @@ fn raw(name: &str) -> &'static [u8] {
         "roster_v2_five.json" => fixture!("roster_v2_five.json"),
         "roster_v2_five_k2.json" => fixture!("roster_v2_five_k2.json"),
         "roster_v2_five_nocosig.json" => fixture!("roster_v2_five_nocosig.json"),
+        "manifest_0.2.0_v2.json" => fixture!("manifest_0.2.0_v2.json"),
+        "manifest_0.2.1_v2_rotation.json" => fixture!("manifest_0.2.1_v2_rotation.json"),
+        "roster_v2hyb_k1.json" => fixture!("roster_v2hyb_k1.json"),
+        "roster_v2hyb_replacement.json" => fixture!("roster_v2hyb_replacement.json"),
         other => panic!("no fixture {other}"),
     }
     .as_bytes()
@@ -1885,5 +1904,340 @@ fn a_roster_replacement_is_a_hop_that_keeps_the_key_and_raises_the_quorum() {
         r,
         Step::Roster,
         "lacks approver co-signatures from the current roster",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v2 — hybrid Ed25519 + ML-DSA-65
+// ---------------------------------------------------------------------------
+
+#[test]
+fn valid_v2_hybrid_update_applies() {
+    let d = verify(
+        "manifest_0.2.0_v2.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    )
+    .expect("valid v2 hybrid update");
+    assert_eq!(d.action, Action::Apply);
+    assert_eq!(d.manifest.version, Version::new(0, 2, 0));
+    assert_eq!(d.manifest.valid_approvers, vec!["alice"]);
+    assert_eq!(d.manifest.required_approvers, 1);
+    for a in &d.manifest.roster.approvers {
+        assert!(
+            a.pqc_key.is_some(),
+            "every v2 approver carries an ML-DSA key"
+        );
+    }
+    assert_eq!(d.manifest.roster.signed_by, key("release"));
+}
+
+#[test]
+fn v2_release_requires_both_signatures() {
+    let r = verify(
+        "manifest_0.2.0_v2_badpqcsig.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    );
+    refused(r, Step::ReleaseSignature, "ML-DSA signature INVALID");
+}
+
+#[test]
+fn v2_half_signed_release_is_refused() {
+    let r = verify(
+        "manifest_0.2.0_v2_edsig_only.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    );
+    refused(r, Step::Structure, "pqc_key");
+}
+
+#[test]
+fn v2_tampered_core_is_refused() {
+    let r = verify(
+        "manifest_0.2.0_v2_tampered.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    );
+    refused(r, Step::ReleaseSignature, "INVALID");
+}
+
+#[test]
+fn v2_approver_bad_mldsa_signature_refuses() {
+    let r = verify(
+        "manifest_0.2.0_v2_approver_badpqcsig.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    );
+    refused(r, Step::Approver, "ML-DSA signature INVALID");
+}
+
+#[test]
+fn v2_manifest_with_v1_roster_is_refused() {
+    let r = verify(
+        "manifest_0.2.0_v2.json",
+        "roster_v1_k1.json",
+        &key("release"),
+        None,
+        INSTALLED,
+    );
+    refused(r, Step::Structure, "generation");
+}
+
+#[test]
+fn v1_manifest_with_v2_roster_is_refused() {
+    let r = verify(
+        "manifest_0.1.10.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        None,
+        INSTALLED,
+    );
+    refused(r, Step::Structure, "generation");
+}
+
+/// The migration rule: a v2 roster replacement may chain from a held v1
+/// roster. Its ed25519 half binds to that held roster as any replacement
+/// does; the ML-DSA half verifies self-consistently, because a v1 roster
+/// lists no pqc_key for the new approvers to bind against.
+#[test]
+fn v2_roster_replacement_from_a_v1_held_roster_is_accepted() {
+    let v1 = held("roster_v1_k1.json");
+    let r = verify_roster(
+        &doc("roster_v2hyb_replacement.json"),
+        &key("release"),
+        None,
+        Some(&v1),
+        None,
+    )
+    .expect("v2 replacement chained from a held v1 roster");
+    assert_eq!(r.seq, 2);
+    assert_eq!(r.approvers.len(), 3);
+    for a in &r.approvers {
+        assert!(a.pqc_key.is_some());
+    }
+}
+
+#[test]
+fn v2_rotation_names_both_key_halves_and_verifies() {
+    let d = verify(
+        "manifest_0.2.1_v2_rotation.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    )
+    .expect("v2 rotation verified");
+    assert_eq!(d.manifest.new_release_key, Some(key("release2")));
+}
+
+#[test]
+fn malformed_v2_shapes_are_refused() {
+    // A v2 release record must carry a real ML-DSA key and signature.
+    let mut d = doc("manifest_0.2.0_v2.json");
+    d["signatures"]["release"]["pqc_key"] = json!("00");
+    assert!(validate_manifest(&d).is_err());
+    let mut d = doc("manifest_0.2.0_v2.json");
+    d["signatures"]["release"]["pqc_signature"] = json!("00");
+    assert!(validate_manifest(&d).is_err());
+    // The same shape rule for a roster approver's ML-DSA key.
+    let mut r = doc("roster_v2hyb_k1.json");
+    r["approvers"][0]["pqc_key"] = json!("00");
+    assert!(validate_roster(&r).is_err());
+}
+
+#[test]
+fn verify_pqc_signature_rejects_malformed_and_wrong_bytes() {
+    let d = doc("manifest_0.2.0_v2.json");
+    let rel = &d["signatures"]["release"];
+    let pqc_key = rel["pqc_key"].as_str().unwrap().to_string();
+    let pqc_sig = rel["pqc_signature"].as_str().unwrap().to_string();
+    // Malformed inputs refuse rather than panic.
+    assert!(!verify_pqc_signature("", b"payload", ""));
+    assert!(!verify_pqc_signature(&pqc_key, b"payload", ""));
+    assert!(!verify_pqc_signature("", b"payload", &pqc_sig));
+
+    let payload = signed_string(&d).unwrap();
+    assert!(verify_pqc_signature(&pqc_key, payload.as_bytes(), &pqc_sig));
+    // One flipped character anywhere in the signature breaks it…
+    let mut chars: Vec<char> = pqc_sig.chars().collect();
+    let mid = chars.len() / 2;
+    chars[mid] = if chars[mid] == 'A' { 'B' } else { 'A' };
+    let flipped: String = chars.into_iter().collect();
+    assert_ne!(flipped, pqc_sig);
+    assert!(!verify_pqc_signature(
+        &pqc_key,
+        payload.as_bytes(),
+        &flipped
+    ));
+    // …and so does any other payload.
+    assert!(!verify_pqc_signature(&pqc_key, b"other", &pqc_sig));
+}
+
+#[test]
+fn parse_manifest_and_roster_accept_either_generation() {
+    assert!(parse_manifest_document(raw("manifest_0.1.10.json")).is_ok());
+    assert!(parse_manifest_document(raw("manifest_0.2.0_v2.json")).is_ok());
+    assert!(parse_roster_document(raw("roster_v1_k1.json")).is_ok());
+    assert!(parse_roster_document(raw("roster_v2hyb_k1.json")).is_ok());
+    // The domain tags keep the two document kinds apart.
+    assert!(parse_roster_document(raw("manifest_0.2.0_v2.json")).is_err());
+    assert!(parse_manifest_document(raw("roster_v2hyb_k1.json")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Self-update app-release section (§4.7)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn app_section_parses_into_the_trusted_manifest() {
+    let d = verify(
+        "manifest_0.2.0_v2_app.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    )
+    .expect("valid v2 update with an app section");
+    assert_eq!(d.action, Action::Apply);
+    let app = d.manifest.app.as_ref().expect("app section");
+    assert_eq!(app.version, Version::new(0, 2, 0));
+    assert_eq!(app.artifacts.len(), 4);
+    // Every platform target the spec names ships an artifact.
+    for target in APP_TARGETS {
+        let a = app
+            .artifact_for(target)
+            .unwrap_or_else(|| panic!("no artifact for {target}"));
+        assert_eq!(a.target, *target);
+        assert!(a.size >= 1);
+        assert!(a.sha256.len() == 64 && a.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+    assert!(app.artifact_for("plan9-x86").is_none());
+    // The content side is untouched by the section.
+    assert_eq!(d.manifest.version, Version::new(0, 2, 0));
+    assert_eq!(d.manifest.files.len(), 2);
+    // A manifest without the section stays valid: `app` is optional.
+    let plain = verify(
+        "manifest_0.2.0_v2.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    )
+    .expect("valid v2 update");
+    assert!(plain.manifest.app.is_none());
+}
+
+#[test]
+fn app_section_tampering_breaks_the_signatures() {
+    // The artifact sha256 was flipped after signing: the section lives
+    // inside the signed core, so the whole manifest refuses — a tampered
+    // artifact list can never ride a valid signature.
+    let r = verify(
+        "manifest_0.2.0_v2_app_tampered.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    );
+    refused(r, Step::ReleaseSignature, "INVALID");
+}
+
+#[test]
+fn security_app_section_verifies() {
+    let d = verify(
+        "manifest_0.2.0_v2_app_security.json",
+        "roster_v2hyb_k1.json",
+        &key("release"),
+        Some(&held("roster_v2hyb_k1.json")),
+        INSTALLED,
+    )
+    .expect("valid security update with an app section");
+    assert!(d.manifest.security);
+    assert!(d.manifest.app.is_some());
+    assert_eq!(d.manifest.version, Version::new(0, 2, 0));
+}
+
+#[test]
+fn malformed_app_shapes_are_refused() {
+    let base = || doc("manifest_0.2.0_v2_app.json");
+
+    let mut d = base();
+    d["app"]["unknown"] = json!(1);
+    assert!(validate_manifest(&d).is_err(), "unknown app member");
+
+    let mut d = base();
+    d["app"] = json!({"version": "0.2.0"});
+    assert!(validate_manifest(&d).is_err(), "missing artifacts");
+
+    let mut d = base();
+    d["app"]["version"] = json!("0.2");
+    assert!(validate_manifest(&d).is_err(), "bad app version");
+
+    let mut d = base();
+    d["app"]["artifacts"] = json!([]);
+    assert!(validate_manifest(&d).is_err(), "empty artifacts");
+
+    let mut d = base();
+    d["app"]["artifacts"][0]["target"] = json!("plan9-x86");
+    assert!(validate_manifest(&d).is_err(), "unknown target");
+
+    let mut d = base();
+    {
+        let arts = d["app"]["artifacts"].as_array_mut().unwrap();
+        arts.swap(0, 1);
+    }
+    assert!(validate_manifest(&d).is_err(), "unsorted targets");
+
+    let mut d = base();
+    d["app"]["artifacts"][1]["sha256"] = json!("0".repeat(63));
+    assert!(validate_manifest(&d).is_err(), "short sha256");
+
+    let mut d = base();
+    d["app"]["artifacts"][0]["size"] = json!(0);
+    assert!(validate_manifest(&d).is_err(), "zero-size artifact");
+
+    let mut d = base();
+    d["app"]["artifacts"][0]["size"] = json!(MAX_APP_ARTIFACT_BYTES + 1);
+    assert!(validate_manifest(&d).is_err(), "oversize artifact");
+
+    let mut d = base();
+    d["app"]["artifacts"][0]["path"] = json!("../evil.bin");
+    assert!(validate_manifest(&d).is_err(), "traversal path");
+
+    let mut d = base();
+    d["app"]["artifacts"][0]["path"] = json!("/absolute.bin");
+    assert!(validate_manifest(&d).is_err(), "absolute path");
+}
+
+#[test]
+fn app_only_manifest_is_structurally_valid() {
+    // An app-only manifest (no content files, no rotation) is a legitimate
+    // wrapper update: the empty-files rule accepts `app` beside `key_rotation`.
+    let mut d = doc("manifest_0.2.0_v2_app.json");
+    d["files"] = json!([]);
+    d["categories"] = json!([]);
+    assert!(
+        validate_manifest(&d).is_ok(),
+        "an app-only manifest is a legitimate wrapper update"
+    );
+    // And without the section it is still refused.
+    let mut d = doc("manifest_0.2.0_v2_app.json");
+    d["files"] = json!([]);
+    d["categories"] = json!([]);
+    d.as_object_mut().unwrap().remove("app");
+    assert!(
+        validate_manifest(&d).is_err(),
+        "no files, no key_rotation, no app"
     );
 }

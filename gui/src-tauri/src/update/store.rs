@@ -42,6 +42,14 @@ pub const TRUST_BAK_FILE: &str = "trust.json.bak";
 pub const BASELINE_FILE: &str = "baselined.json";
 pub const LOG_FILE: &str = "update.log";
 pub const POINTER_FILE: &str = "current.json";
+/// The pending app update (self-update, MANIFEST.md §4.7): the marker that
+/// names a verified wrapper build waiting in `app-update.bin` for the next
+/// start to install. Written only after the artifact passed the same
+/// `size` + `sha256` gate as content files; consumed (and the artifact
+/// removed) when the next start applies it or drops it.
+pub const APP_UPDATE_FILE: &str = "app-update.json";
+/// The staged app artifact itself, beside the marker.
+pub const APP_ARTIFACT_FILE: &str = "app-update.bin";
 /// The update log is a diagnostic tail, not an archive: past this size it
 /// is cut back to its newest [`LOG_KEEP_BYTES`].
 const LOG_CAP_BYTES: u64 = 128 * 1024;
@@ -216,6 +224,70 @@ pub fn baseline_path(data_dir: &Path) -> PathBuf {
 
 pub fn log_path(data_dir: &Path) -> PathBuf {
     update_dir(data_dir).join(LOG_FILE)
+}
+
+/// The pending app update's marker file.
+pub fn app_update_path(data_dir: &Path) -> PathBuf {
+    update_dir(data_dir).join(APP_UPDATE_FILE)
+}
+
+/// The pending app update's staged artifact.
+pub fn app_artifact_path(data_dir: &Path) -> PathBuf {
+    update_dir(data_dir).join(APP_ARTIFACT_FILE)
+}
+
+/// A verified wrapper build waiting to install at the next start. The
+/// artifact's bytes are gated like content files (`size` + `sha256`) before
+/// the marker is written, so the marker only ever names bytes the client
+/// fetched and hashed in one piece.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAppUpdate {
+    /// The advertised wrapper build (X.Y.Z).
+    pub version: String,
+    /// The platform target this artifact was built for (one of
+    /// [`super::verify::APP_TARGETS`]).
+    pub target: String,
+    /// The artifact's path relative to the update dir — always
+    /// [`APP_ARTIFACT_FILE`]; kept as a field so a future layout can move it.
+    pub path: String,
+    /// 64 lowercase hex — re-checked before the next start executes the bytes.
+    pub sha256: String,
+    pub size: u64,
+    /// The manifest's `security` flag when the artifact was staged: a
+    /// security build keeps its notice loud until installed (plan §5).
+    pub security: bool,
+    /// Apply attempts so far — the startup path stops retrying a pending
+    /// update that keeps failing after a small cap, so a broken apply never
+    /// loops across starts.
+    #[serde(default)]
+    pub attempts: u64,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+/// The pending app update, when one is staged and its marker parses. A
+/// corrupt marker is "no pending update": the next check re-stages (the
+/// staging pass overwrites the marker), so this never needs healing here.
+pub fn load_app_update(data_dir: &Path) -> Option<PendingAppUpdate> {
+    let bytes = fs::read(app_update_path(data_dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save_app_update(data_dir: &Path, marker: &PendingAppUpdate) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(marker).map_err(|e| format!("app-update marker: {e}"))?;
+    atomic_write(&app_update_path(data_dir), &bytes)
+}
+
+/// Remove the pending app update: the marker and the staged artifact.
+pub fn clear_app_update(data_dir: &Path) -> Result<(), String> {
+    for path in [app_update_path(data_dir), app_artifact_path(data_dir)] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not remove {}: {e}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 /// Load the trust store, putting the last-known-good copy back in place

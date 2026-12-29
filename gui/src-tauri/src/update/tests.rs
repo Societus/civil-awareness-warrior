@@ -6,6 +6,7 @@
 use super::*;
 use crate::update::loader::MapFetcher;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 
 const BASE: &str = "https://updates.example.test/updates";
@@ -66,6 +67,16 @@ fn fixture(name: &str) -> &'static str {
         "manifest_0.1.9.json" => include_str!("fixtures/manifest_0.1.9.json"),
         "manifest_0.1.8_downgrade.json" => include_str!("fixtures/manifest_0.1.8_downgrade.json"),
         "manifest_0.1.13_tampered.json" => include_str!("fixtures/manifest_0.1.13_tampered.json"),
+        // Self-update app-release section (§4.7).
+        "manifest_0.2.0_v2_app.json" => include_str!("fixtures/manifest_0.2.0_v2_app.json"),
+        "manifest_0.2.0_v2_app_tampered.json" => {
+            include_str!("fixtures/manifest_0.2.0_v2_app_tampered.json")
+        }
+        "manifest_0.2.0_v2_app_security.json" => {
+            include_str!("fixtures/manifest_0.2.0_v2_app_security.json")
+        }
+        // The v2 (hybrid) roster the app fixtures' clients hold.
+        "roster_v2hyb_k1.json" => include_str!("fixtures/roster_v2hyb_k1.json"),
         other => panic!("no fixture {other}"),
     }
 }
@@ -124,6 +135,10 @@ fn seed_installed(dir: &Path, version: &str) {
 struct Host {
     urls: UpdateUrls,
     files: Vec<(String, Vec<u8>)>,
+    /// The installed content version the most recent `.manifest()` served
+    /// for; `.roster()` registers the roster at the same `?from=` the
+    /// client will request for it, so manifest and roster URLs line up.
+    installed: Version,
 }
 
 impl Host {
@@ -131,11 +146,15 @@ impl Host {
         Host {
             urls: UpdateUrls::new(BASE).unwrap(),
             files: Vec::new(),
+            // A placeholder — `.manifest()` always runs before `.roster()`
+            // in these tests and overwrites it.
+            installed: Version::new(0, 1, 9),
         }
     }
 
     /// Serve fixture `name` as the manifest for a client at `installed`.
     fn manifest(mut self, installed: &Version, name: &str) -> Host {
+        self.installed = *installed;
         self.files.push((
             self.urls.manifest_url(installed),
             fixture(name).as_bytes().to_vec(),
@@ -144,8 +163,10 @@ impl Host {
     }
 
     fn roster(mut self, name: &str) -> Host {
-        self.files
-            .push((self.urls.roster_url(), fixture(name).as_bytes().to_vec()));
+        self.files.push((
+            self.urls.roster_url(&self.installed),
+            fixture(name).as_bytes().to_vec(),
+        ));
         self
     }
 
@@ -1430,7 +1451,7 @@ async fn a_client_two_rotations_behind_walks_the_published_chain_and_applies_the
     // order — nothing fetched twice, nothing skipped.
     let u = urls();
     assert_eq!(requested[0], u.manifest_url(&V_0_1_9));
-    assert_eq!(requested[1], u.roster_url());
+    assert_eq!(requested[1], u.roster_url(&V_0_1_9));
     assert_eq!(
         chain_requests(&requested),
         vec![
@@ -2608,4 +2629,353 @@ fn release_key_precedence_and_wire_shapes_for_the_ui() {
     assert_eq!(v["installed"], "0.1.9");
     assert_eq!(NOTICE_EVENT, "lh-update-notice");
     assert_eq!(UpdateManager::default().last(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Self-update app-release section (MANIFEST.md §4.7)
+// ---------------------------------------------------------------------------
+
+/// A client already holding the v2 roster — the app fixtures are v2
+/// (hybrid), and a v1-anchored client could not adopt them without a chain
+/// walk. The store only needs the roster; the binary pin stays the release
+/// key the fixtures were signed under.
+fn seed_v2_trust(dir: &Path) {
+    let roster: Value = serde_json::from_str(fixture("roster_v2hyb_k1.json")).unwrap();
+    store::save_trust(
+        dir,
+        &store::TrustStore {
+            roster: Some(roster),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+/// The artifact the app fixture ships for `target`, with its bytes (the
+/// `app-update/artifact.bin` content entry — every target serves the same
+/// test artifact).
+fn app_artifact_for(manifest: &str, target: &str) -> (String, Vec<u8>) {
+    let doc: Value = serde_json::from_str(fixture(manifest)).unwrap();
+    let artifact = doc["app"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["target"].as_str() == Some(target))
+        .unwrap_or_else(|| panic!("fixture {manifest} ships no artifact for {target}"));
+    (
+        artifact["path"].as_str().unwrap().to_string(),
+        content_bytes("app-update/artifact.bin"),
+    )
+}
+
+/// Self-update: a manifest advertising a newer wrapper build stages this
+/// platform's artifact with the same `size` + `sha256` rigor as content
+/// files and persists the pending marker — and does NOT apply it: the
+/// content update proceeds as usual, the app update waits for the next
+/// start. A second check does not re-fetch the staged artifact.
+#[tokio::test]
+async fn a_newer_app_update_is_staged_pending_and_never_applied_now() {
+    let Some(target) = app_update::current_target() else {
+        // No app-release target on this platform: the section is skipped.
+        return;
+    };
+    let dir = temp_dir("app-update-stage");
+    seed_installed(&dir, "0.1.9");
+    seed_v2_trust(&dir);
+    let (path, bytes) = app_artifact_for("manifest_0.2.0_v2_app.json", target);
+    let app_version = Version::parse("0.2.0").unwrap();
+    let app_url = UpdateUrls::new(BASE).unwrap().app_url(&app_version, &path);
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.2.0_v2_app.json")
+        .roster("roster_v2hyb_k1.json")
+        .content_of("0.2.0", "manifest_0.2.0_v2_app.json")
+        .at(app_url.clone(), bytes.clone());
+    let (report, notices) = run(&dir, host, &k1()).await;
+
+    // The content update applied as usual…
+    assert_eq!(applied(&report).0, "0.2.0");
+    // …and the app update is staged, not applied.
+    let marker = store::load_app_update(&dir).expect("pending app update");
+    assert_eq!(marker.version, "0.2.0");
+    assert_eq!(marker.target, target);
+    assert_eq!(marker.size, bytes.len() as u64);
+    assert_eq!(marker.sha256, hex::encode(Sha256::digest(&bytes)));
+    assert!(!marker.security);
+    assert_eq!(marker.attempts, 0);
+    assert!(store::app_artifact_path(&dir).is_file());
+    // The quiet badge goes out; the pending marker — not trust.notice —
+    // carries it across restarts.
+    assert!(
+        notices.contains(&NoticeOut::NewVersion {
+            version: "0.2.0".to_string()
+        }),
+        "{notices:?}"
+    );
+    assert!(store::load_trust(&dir).unwrap().notice.is_none());
+    assert!(log(&dir).contains("APP: staged 0.2.0"));
+
+    // Idempotent: the next check re-verifies the same documents and does
+    // NOT re-fetch the artifact that already passed the gate.
+    let host = Host::new()
+        .manifest(&v("0.2.0"), "manifest_0.2.0_v2_app.json")
+        .roster("roster_v2hyb_k1.json")
+        .content_of("0.2.0", "manifest_0.2.0_v2_app.json")
+        .at(app_url.clone(), bytes);
+    let fetcher = host.build();
+    let mut notices2 = Vec::new();
+    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |n| {
+        notices2.push(n.clone())
+    })
+    .await;
+    assert!(
+        matches!(report.outcome, Outcome::UpToDate { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        notices2.contains(&NoticeOut::NewVersion {
+            version: "0.2.0".to_string()
+        }),
+        "{notices2:?}"
+    );
+    assert!(
+        !fetcher.requested.lock().unwrap().contains(&app_url),
+        "the staged artifact was re-fetched"
+    );
+    let after = store::load_app_update(&dir).unwrap();
+    assert_eq!(after.attempts, 0);
+    assert_eq!(after.at_ms, marker.at_ms, "the marker was rewritten");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Self-update, failure leg: a security manifest whose artifact the host
+/// does not serve stages nothing — and the loud pending notice is emitted
+/// AND persisted (plan §5: loud at every start until the build installs).
+/// The ack-class confirmation the content action wrote upgrades to the
+/// pending loud incident: an uninstalled update outranks a confirmation.
+#[tokio::test]
+async fn a_security_app_update_that_cannot_stage_stays_loud() {
+    if app_update::current_target().is_none() {
+        // No app-release target on this platform: the section is skipped.
+        return;
+    }
+    let dir = temp_dir("app-update-loud");
+    seed_installed(&dir, "0.1.9");
+    seed_v2_trust(&dir);
+    // The host serves the security manifest + content, but not the artifact.
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.2.0_v2_app_security.json")
+        .roster("roster_v2hyb_k1.json")
+        .content_of("0.2.0", "manifest_0.2.0_v2_app_security.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+
+    // The content security update applied as usual…
+    assert_eq!(applied(&report).0, "0.2.0");
+    // …but nothing is staged for the app leg, and the loud notice went out…
+    assert!(store::load_app_update(&dir).is_none());
+    assert!(
+        notices.contains(&NoticeOut::SecurityRequired {
+            version: "0.2.0".to_string(),
+            applied: false,
+        }),
+        "{notices:?}"
+    );
+    // …and is persisted over the applied confirmation.
+    let trust = store::load_trust(&dir).unwrap();
+    assert!(
+        matches!(&trust.notice, Some(Notice::SecurityRequired { version }) if version == "0.2.0"),
+        "{:?}",
+        trust.notice
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A tampered app section cannot ride a valid signature: the artifact list
+/// lives inside the signed core, so the whole manifest is refused and
+/// nothing is staged or loaded.
+#[tokio::test]
+async fn a_tampered_app_section_is_refused() {
+    let dir = temp_dir("app-update-tampered");
+    seed_installed(&dir, "0.1.9");
+    seed_v2_trust(&dir);
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.2.0_v2_app_tampered.json")
+        .roster("roster_v2hyb_k1.json");
+    let (report, notices) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail } if detail.contains("release signature INVALID")),
+        "{:?}",
+        report.outcome
+    );
+    assert!(store::load_app_update(&dir).is_none());
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(store::installed_version(&dir), V_0_1_9);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The startup gate and what the UI shows beside it: `security_update_pending`
+/// is Some only while a loud notice names a version this client does not run
+/// yet — or an uninstalled security app-update marker does. An applied
+/// notice is ack-class history, a badge is not the loud gate, and a quiet or
+/// superseded marker never gates. `pending_update_notice` is the notice to
+/// show for that state.
+#[test]
+fn security_update_pending_predicate() {
+    let dir = temp_dir("pending-predicate");
+    // Nothing installed, no store: nothing pending, nothing to show.
+    assert!(security_update_pending(&dir).is_none());
+    assert_eq!(pending_update_notice(&dir), None);
+
+    // A persisted loud notice for a wrapper above the installed one.
+    seed_installed(&dir, "9.0.0");
+    store::save_trust(
+        &dir,
+        &store::TrustStore {
+            notice: Some(Notice::SecurityRequired {
+                version: "9.0.1".to_string(),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(security_update_pending(&dir).as_deref(), Some("9.0.1"));
+    assert_eq!(
+        pending_update_notice(&dir),
+        Some(NoticeOut::SecurityRequired {
+            version: "9.0.1".to_string(),
+            applied: false,
+        })
+    );
+
+    // The volunteer installs that wrapper: the notice resolves at once.
+    seed_installed(&dir, "9.0.1");
+    assert!(security_update_pending(&dir).is_none());
+    assert_eq!(pending_update_notice(&dir), None);
+
+    // Applied is ack-class history, not a pending update: no gate.
+    store::save_trust(
+        &dir,
+        &store::TrustStore {
+            notice: Some(Notice::SecurityApplied {
+                version: "9.0.1".to_string(),
+                rotated: false,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(security_update_pending(&dir).is_none());
+
+    // A badge still shows — but it is not the loud gate.
+    store::save_trust(
+        &dir,
+        &store::TrustStore {
+            notice: Some(Notice::NewVersion {
+                version: "9.0.2".to_string(),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(security_update_pending(&dir).is_none());
+    assert_eq!(
+        pending_update_notice(&dir),
+        Some(NoticeOut::NewVersion {
+            version: "9.0.2".to_string()
+        })
+    );
+
+    // No trust store at all: an uninstalled SECURITY marker gates by itself.
+    let _ = fs::remove_file(store::trust_path(&dir));
+    store::save_app_update(
+        &dir,
+        &store::PendingAppUpdate {
+            version: "9.0.3".to_string(),
+            target: "linux-x86_64".to_string(),
+            path: "app-update.bin".to_string(),
+            sha256: "00".repeat(64),
+            size: 1,
+            security: true,
+            attempts: 0,
+            at_ms: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(security_update_pending(&dir).as_deref(), Some("9.0.3"));
+
+    // A quiet marker never gates…
+    store::save_app_update(
+        &dir,
+        &store::PendingAppUpdate {
+            version: "9.0.3".to_string(),
+            target: "linux-x86_64".to_string(),
+            path: "app-update.bin".to_string(),
+            sha256: "00".repeat(64),
+            size: 1,
+            security: false,
+            attempts: 0,
+            at_ms: 0,
+        },
+    )
+    .unwrap();
+    assert!(security_update_pending(&dir).is_none());
+
+    // …and neither does a security marker the installed version covers.
+    store::save_app_update(
+        &dir,
+        &store::PendingAppUpdate {
+            version: "9.0.0".to_string(),
+            target: "linux-x86_64".to_string(),
+            path: "app-update.bin".to_string(),
+            sha256: "00".repeat(64),
+            size: 1,
+            security: true,
+            attempts: 0,
+            at_ms: 0,
+        },
+    )
+    .unwrap();
+    assert!(security_update_pending(&dir).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// UPD-RT U8, the gate leg: a lost trust store is an incident, not an
+/// update — `security_update_pending` ignores it (`load_trust` refuses the
+/// placeholder) while `pending_update_notice` still surfaces TrustLost —
+/// and a real uninstalled security marker on disk gates through the noise.
+#[test]
+fn security_update_pending_ignores_a_lost_store_without_a_marker() {
+    let dir = temp_dir("pending-trust-lost");
+    fs::create_dir_all(store::update_dir(&dir)).unwrap();
+    fs::write(store::baseline_path(&dir), "{}").unwrap();
+    // The placeholder a loss writes: a store that is notice-only.
+    fs::write(
+        store::trust_path(&dir),
+        serde_json::to_vec(&store::TrustStore {
+            notice: Some(Notice::TrustLost),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(store::load_trust(&dir).is_err(), "the placeholder refuses");
+    assert!(security_update_pending(&dir).is_none());
+    assert_eq!(pending_update_notice(&dir), Some(NoticeOut::TrustLost));
+
+    store::save_app_update(
+        &dir,
+        &store::PendingAppUpdate {
+            version: "9.0.3".to_string(),
+            target: "linux-x86_64".to_string(),
+            path: "app-update.bin".to_string(),
+            sha256: "00".repeat(64),
+            size: 1,
+            security: true,
+            attempts: 0,
+            at_ms: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(security_update_pending(&dir).as_deref(), Some("9.0.3"));
+    let _ = fs::remove_dir_all(&dir);
 }

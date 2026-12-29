@@ -67,7 +67,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, Timelike};
 use lh_contributor_client::api::{ApiClient, Credentials, LlmCapability, LlmEndpointKind};
@@ -86,6 +86,7 @@ use tokio::sync::watch;
 use crate::operator_bridge::{self, BridgeProbe};
 use crate::settings::{self, FieldError, GuiSettings, LlmMode};
 use crate::sidecar::{self, LaneState, LaneStatus, DEFAULT_MODEL};
+use crate::update::NoticeOut;
 use crate::web_auth;
 
 pub const TRAY_ID: &str = "lh-contributor-tray";
@@ -96,6 +97,13 @@ const RUNTIME_TICK_SECS: u64 = 1;
 /// How often the schedule watcher checks the run window. Coarse on purpose
 /// — a run-window pause is a politeness gesture, not a hard cutoff.
 const SCHEDULE_POLL_SECS: u64 = 15;
+/// Security-gate enforcement cadence — stop a live loop when a security
+/// update goes pending, resume it once the notice resolves.
+const SECURITY_TICK_SECS: u64 = 15;
+/// Wake/login notification watcher cadence and the smallest wall-vs-
+/// monotonic gap that counts as a wake.
+const WAKE_TICK_SECS: u64 = 30;
+const WAKE_GAP_SECS: u64 = 60;
 /// Persist the cross-session runtime total every N 1 s ticks; pauses, run
 /// endings and quit flush eagerly, so a crash loses at most this much.
 const RUNTIME_PERSIST_TICKS: u64 = 30;
@@ -116,6 +124,12 @@ const LEASE_ATTEMPTS_MAX_ENTRIES: usize = 256;
 /// Why the current pause exists (UiStatus.pause_reason). 0 = not paused.
 pub const PAUSE_USER: u8 = 1;
 pub const PAUSE_SCHEDULE: u8 = 2;
+/// Stopped by the security-update gate — a pending security update (loud
+/// notice or staged `security` app build) refuses the loop until the
+/// update is installed. Distinct from user/schedule: the schedule
+/// watcher's auto-resume must never clear it, and the security tick
+/// resumes it once the notice resolves.
+pub const PAUSE_SECURITY_UPDATE: u8 = 3;
 /// Local-model chat/completions timeout (SDK default; the classify lane is
 /// generous with CPU inference on purpose).
 const LLM_TIMEOUT_SECS: u64 = 240;
@@ -167,7 +181,8 @@ impl Phase {
     }
 }
 
-fn now_ms() -> i64 {
+/// Shared wall-clock ms for the tray click-gate (tray_status) and the runtime bookkeeping.
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -249,6 +264,9 @@ pub struct AppState {
     auto_restore_waited_ticks: AtomicU8,
     /// Restore ticks the current run has been seen Running.
     auto_restore_running_ticks: AtomicU8,
+    /// Last security-pending state the tray tooltip was synced to (change
+    /// tracking so the tooltip is only written on transitions).
+    tray_security_pending: AtomicBool,
 }
 
 impl AppState {
@@ -281,6 +299,7 @@ impl AppState {
             auto_restore_attempts: AtomicU8::new(0),
             auto_restore_waited_ticks: AtomicU8::new(0),
             auto_restore_running_ticks: AtomicU8::new(0),
+            tray_security_pending: AtomicBool::new(false),
         }
     }
 
@@ -989,6 +1008,23 @@ pub async fn begin_run(st: &Arc<AppState>) -> Result<(), String> {
     if st.phase() == Phase::Starting {
         return Err("startup already in progress".to_string());
     }
+    // Security-update gate — the single enforcement point: Start/Resume, the
+    // tray Resume arm, the web dashboard's start and the schedule/auto-restore
+    // ticks all funnel through begin_run, so a pending security update refuses
+    // every one of them; the security tick resumes a loop once the notice
+    // resolves.
+    if let Some(version) = crate::update::security_update_pending(&st.data_dir) {
+        let msg = format!(
+            "a security update ({version}) is pending — install it before contributing resumes"
+        );
+        *guard(&st.last_error) = Some(msg.clone());
+        st.set_phase(Phase::Paused);
+        st.pause_reason
+            .store(PAUSE_SECURITY_UPDATE, Ordering::Relaxed);
+        st.set_pause_label();
+        sync_tray_tooltip(st, true);
+        return Err(msg);
+    }
 
     *guard(&st.last_error) = None;
     st.set_phase(Phase::Starting);
@@ -1242,6 +1278,27 @@ pub fn refresh_tray_menu(app: &AppHandle) {
     }
 }
 
+/// Point the tray tooltip at the live security state, so a tray paused for a
+/// security update says WHY without opening the dashboard. Only writes on
+/// transitions (and when a tray exists — tests have none).
+fn sync_tray_tooltip(st: &AppState, pending: bool) {
+    if st.tray_security_pending.swap(pending, Ordering::Relaxed) == pending {
+        return;
+    }
+    let Some(app) = st.app.as_ref() else {
+        return;
+    };
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let tooltip = if pending {
+        "Civil Awareness Warrior — security update pending (contributing paused)"
+    } else {
+        "Civil Awareness Warrior"
+    };
+    let _ = tray.set_tooltip(Some(tooltip));
+}
+
 pub fn graceful_shutdown_and_exit(app: &AppHandle) {
     let st = app.state::<Arc<AppState>>();
     if let Some(run) = guard(&st.active).as_mut() {
@@ -1302,6 +1359,26 @@ pub fn start_background_tasks(st: &Arc<AppState>) {
             schedule_tick(&s).await;
         }
     });
+    let s = st.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(SECURITY_TICK_SECS)).await;
+            security_tick(&s).await;
+        }
+    });
+    // Wake/login notification watcher: app start is the "login" event; a
+    // wall-vs-monotonic gap later is a wake (see WakeWatcher).
+    let s = st.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut watcher = WakeWatcher::new();
+        wake_notify(&s, &mut watcher).await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(WAKE_TICK_SECS)).await;
+            if watcher.poll() {
+                wake_notify(&s, &mut watcher).await;
+            }
+        }
+    });
     // Suspend/crash self-heal: a loop task that died while the user still
     // wanted it running comes back here (see the loop_wanted_running doc).
     let s = st.clone();
@@ -1343,6 +1420,139 @@ async fn schedule_tick(st: &Arc<AppState>) {
     }
 }
 
+/// Security-gate enforcement: a pending security update stops a live loop
+/// (it must not keep leasing chunks on a build the channel has flagged) and
+/// syncs the tray tooltip; once the notice resolves, a loop the gate paused
+/// comes back on its own — but only inside the run window, so the schedule
+/// keeps its politeness. A user pause (PAUSE_USER) is never touched.
+async fn security_tick(st: &Arc<AppState>) {
+    let pending = crate::update::security_update_pending(&st.data_dir);
+    sync_tray_tooltip(st, pending.is_some());
+    if pending.is_some() && st.phase() == Phase::Running {
+        let _ = st.stop_loop(PAUSE_SECURITY_UPDATE);
+        return;
+    }
+    if st.phase() == Phase::Paused
+        && st.pause_reason.load(Ordering::Relaxed) == PAUSE_SECURITY_UPDATE
+        && st.in_window_now()
+    {
+        st.reset_restore_ladder();
+        let _ = begin_run(st).await;
+    }
+}
+
+/// Sleep-gap detection + notification dedup for the wake/login tray
+/// notification. The wall clock keeps running across a suspend while the
+/// monotonic clock stops, so a wall-vs-monotonic gap larger than
+/// WAKE_GAP_SECS means the machine slept. `notified` is the pending-update
+/// identity already told this app run (dedup — a version gets its one
+/// telling; an app restart re-arms).
+struct WakeWatcher {
+    last_wall: SystemTime,
+    last_mono: Instant,
+    notified: Option<String>,
+}
+
+impl WakeWatcher {
+    fn new() -> Self {
+        Self {
+            last_wall: SystemTime::now(),
+            last_mono: Instant::now(),
+            notified: None,
+        }
+    }
+
+    /// Samples both clocks, rolls the baseline forward, and reports whether
+    /// the wall-vs-monotonic gap since the last sample counts as a wake.
+    fn poll(&mut self) -> bool {
+        let wall = SystemTime::now();
+        let mono = Instant::now();
+        let wall_elapsed = wall.duration_since(self.last_wall).unwrap_or_default();
+        let mono_elapsed = mono.saturating_duration_since(self.last_mono);
+        self.last_wall = wall;
+        self.last_mono = mono;
+        sleep_gap_secs(wall_elapsed, mono_elapsed) > WAKE_GAP_SECS
+    }
+}
+
+/// The wall-clock seconds that elapsed BEYOND the monotonic clock between
+/// two samples. Both clocks advancing together yields ~0; a suspend freezes
+/// the monotonic clock (CLOCK_MONOTONIC on Linux, QPC on Windows,
+/// mach_absolute_time on macOS) while the wall clock runs, so the gap
+/// approximates the sleep duration. Saturating — a wall-clock step backward
+/// (an NTP correction) yields 0, never a false wake.
+fn sleep_gap_secs(wall_elapsed: Duration, mono_elapsed: Duration) -> u64 {
+    wall_elapsed.saturating_sub(mono_elapsed).as_secs()
+}
+
+/// The dedup identity of a pending update notice — the applied
+/// acknowledgment and the trust-lost incident are not pending updates.
+fn pending_notice_key(notice: &NoticeOut) -> Option<String> {
+    match notice {
+        NoticeOut::SecurityRequired {
+            version,
+            applied: false,
+        } => Some(format!("security:{version}")),
+        NoticeOut::NewVersion { version } => Some(format!("new:{version}")),
+        _ => None,
+    }
+}
+
+/// Urgent-but-not-terrifying wording; security first (the run loop is gated
+/// on it, so the body says so).
+fn notification_text(notice: &NoticeOut) -> Option<(String, String)> {
+    match notice {
+        NoticeOut::SecurityRequired { version, applied: false } => Some((
+            "Security update available".to_string(),
+            format!(
+                "Contributing is paused until you update — open Civil Awareness Warrior to install the security update for {version}."
+            ),
+        )),
+        NoticeOut::NewVersion { version } => Some((
+            "Update available".to_string(),
+            format!("A new version of Civil Awareness Warrior ({version}) is ready when you're ready."),
+        )),
+        _ => None,
+    }
+}
+
+/// The dedup decision: notify for this pending update and record the key, or
+/// this pending version was already told this app run (a cleared pending
+/// state re-arms; the caller handles that).
+fn wake_notify_decision(notified: Option<&str>, key: Option<String>) -> Option<String> {
+    let key = key?;
+    if notified != Some(key.as_str()) {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// One wake/login notification pass: the pending update (security
+/// preferred), deduped per version for this app run; nothing pending re-arms
+/// the dedup so a later arrival notifies.
+async fn wake_notify(st: &Arc<AppState>, watcher: &mut WakeWatcher) {
+    let notice = crate::update::pending_update_notice(&st.data_dir);
+    let key = notice.as_ref().and_then(pending_notice_key);
+    let Some(key) = wake_notify_decision(watcher.notified.as_deref(), key) else {
+        if notice.is_none() {
+            watcher.notified = None;
+        }
+        return;
+    };
+    let Some((title, body)) = notice.as_ref().and_then(notification_text) else {
+        return;
+    };
+    watcher.notified = Some(key);
+    let Some(app) = st.app.as_ref() else {
+        return; // no app handle — tests: the decision was made, nothing to post
+    };
+    use tauri_plugin_notification::NotificationExt;
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("wake notification: {e}");
+    }
+}
+
 /// Stop auto-restoring and say why. The next Start/Resume re-arms it.
 fn park_auto_restore(st: &AppState, attempts: u8, error: &str) {
     st.set_loop_wanted_running(false);
@@ -1374,6 +1584,12 @@ async fn restore_tick(st: &Arc<AppState>) {
         return;
     }
     if st.pause_reason.load(Ordering::Relaxed) == PAUSE_USER {
+        return;
+    }
+    // A pending security update refuses every begin_run — don't burn the
+    // restore ladder on it; the security tick resumes the loop once the
+    // update installs.
+    if crate::update::security_update_pending(&st.data_dir).is_some() {
         return;
     }
     match st.phase() {
@@ -1875,9 +2091,13 @@ pub struct UiStatus {
     pub last_health_ok_ms: Option<i64>,
     pub dry_run: bool,
     pub concurrency: u32,
-    /// Why the loop is paused: "user" (explicit Pause / quit grace) or
-    /// "schedule" (stopped by the run window); null unless phase == paused.
+    /// Why the loop is paused: "user" (explicit Pause / quit grace),
+    /// "schedule" (stopped by the run window) or "security_update" (a pending
+    /// security update gates the loop); null unless phase == paused.
     pub pause_reason: Option<&'static str>,
+    /// A security update is pending (loud notice or staged `security` app build):
+    /// the run loop is gated until the update is installed.
+    pub security_update_required: bool,
     pub schedule_enabled: bool,
     /// Whether local wall-clock time is currently inside the run window
     /// (always true when no schedule is set).
@@ -2358,10 +2578,12 @@ pub fn status_payload(st: &AppState) -> UiStatus {
         concurrency: settings.concurrency,
         pause_reason: match st.pause_reason.load(Ordering::Relaxed) {
             PAUSE_USER if phase == Phase::Paused => Some("user"),
+            PAUSE_SECURITY_UPDATE if phase == Phase::Paused => Some("security_update"),
             PAUSE_SCHEDULE if phase == Phase::Paused => Some("schedule"),
             _ => None,
         },
         schedule_enabled: settings.schedule.enabled,
+        security_update_required: crate::update::security_update_pending(&st.data_dir).is_some(),
         schedule_in_window: st.in_window_now(),
         total_runtime_secs: st.runtime_total.load(Ordering::Relaxed) + live_tail_secs,
         staging: AppState::staging_mode(&settings),
@@ -3992,6 +4214,289 @@ mod tests {
             st.pause_user().is_err(),
             "pause only acts on a running loop"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_gap_detects_suspend_not_normal_ticks() {
+        // Matching clocks — a normal 1 s tick advances both, no wake.
+        assert_eq!(
+            sleep_gap_secs(Duration::from_secs(30), Duration::from_secs(30)),
+            0
+        );
+        // A suspend freezes the monotonic clock while the wall clock runs,
+        // so the gap approximates the sleep duration.
+        assert_eq!(
+            sleep_gap_secs(Duration::from_secs(3600), Duration::from_secs(5)),
+            3595
+        );
+        // Saturating: a wall step backward is never a wake.
+        assert_eq!(
+            sleep_gap_secs(Duration::from_secs(0), Duration::from_secs(60)),
+            0
+        );
+        // Past the threshold: a wake.
+        assert_eq!(
+            sleep_gap_secs(Duration::from_secs(61), Duration::from_secs(0)),
+            61
+        );
+        assert!(sleep_gap_secs(Duration::from_secs(61), Duration::from_secs(0)) > WAKE_GAP_SECS);
+        // At the threshold: not > WAKE_GAP_SECS — the boundary is exclusive.
+        assert_eq!(
+            sleep_gap_secs(Duration::from_secs(60), Duration::from_secs(0)),
+            60
+        );
+        assert!(sleep_gap_secs(Duration::from_secs(60), Duration::from_secs(0)) <= WAKE_GAP_SECS);
+    }
+
+    #[test]
+    fn wake_notification_dedups_per_pending_version() {
+        // Only pending updates get a dedup identity.
+        assert_eq!(
+            pending_notice_key(&NoticeOut::SecurityRequired {
+                version: "0.2.0".to_string(),
+                applied: false,
+            }),
+            Some("security:0.2.0".to_string())
+        );
+        assert_eq!(
+            pending_notice_key(&NoticeOut::NewVersion {
+                version: "0.2.1".to_string(),
+            }),
+            Some("new:0.2.1".to_string())
+        );
+        // The applied acknowledgment and the trust-lost / content-applied
+        // notices are not pending updates.
+        assert_eq!(
+            pending_notice_key(&NoticeOut::SecurityRequired {
+                version: "0.2.0".to_string(),
+                applied: true,
+            }),
+            None
+        );
+        assert_eq!(pending_notice_key(&NoticeOut::TrustLost), None);
+        assert_eq!(
+            pending_notice_key(&NoticeOut::ContentApplied {
+                version: "0.2.0".to_string()
+            }),
+            None
+        );
+
+        // Dedup decision: first sighting notifies, a repeat of the same
+        // version stays silent, a different version notifies again.
+        assert_eq!(
+            wake_notify_decision(None, Some("k".to_string())),
+            Some("k".to_string())
+        );
+        assert_eq!(wake_notify_decision(Some("k"), Some("k".to_string())), None);
+        assert_eq!(
+            wake_notify_decision(Some("k1"), Some("k2".to_string())),
+            Some("k2".to_string())
+        );
+
+        // Wording: security first — the run loop is gated on it, so the
+        // body says contributing is paused.
+        let (title, body) = notification_text(&NoticeOut::SecurityRequired {
+            version: "0.2.0".to_string(),
+            applied: false,
+        })
+        .expect("security notices have text");
+        assert_eq!(title, "Security update available");
+        assert!(
+            body.contains("paused"),
+            "security body should say contributing is paused: {body}"
+        );
+        // An ordinary update is gentler.
+        let (title, _) = notification_text(&NoticeOut::NewVersion {
+            version: "0.2.1".to_string(),
+        })
+        .expect("new-version notices have text");
+        assert_eq!(title, "Update available");
+        // Non-pending notices are never announced.
+        assert_eq!(notification_text(&NoticeOut::TrustLost), None);
+    }
+
+    #[test]
+    fn begin_run_refuses_while_a_security_update_is_pending() {
+        let dir = std::env::temp_dir().join("lhc-gui-security-gate");
+        let _ = fs::remove_dir_all(&dir);
+        let st = Arc::new(AppState::new(
+            dir.clone(),
+            GuiSettings::defaults_from_env(),
+            None,
+        ));
+        // Stage a pending SECURITY update in the app-update store.
+        crate::update::store::save_app_update(
+            &dir,
+            &crate::update::store::PendingAppUpdate {
+                version: "99.0.0".into(),
+                target: "linux-x86_64".into(),
+                path: "app-update.bin".into(),
+                sha256: "00".repeat(64),
+                size: 1,
+                security: true,
+                attempts: 0,
+                at_ms: 0,
+            },
+        )
+        .unwrap();
+        let err = tauri::async_runtime::block_on(begin_run(&st)).unwrap_err();
+        assert!(err.contains("security update"), "gate message: {err}");
+        assert_eq!(st.phase(), Phase::Paused);
+        assert_eq!(
+            st.pause_reason.load(Ordering::Relaxed),
+            PAUSE_SECURITY_UPDATE
+        );
+        let last = guard(&st.last_error).clone().unwrap_or_default();
+        assert!(last.contains("security update"), "last_error: {last}");
+        assert!(
+            !st.loop_wanted_running.load(Ordering::Relaxed),
+            "a security-gated start must not set the run intent"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_pause_reason_round_trips_through_status() {
+        let dir = std::env::temp_dir().join("lhc-gui-security-gate-status");
+        let _ = fs::remove_dir_all(&dir);
+        let st = Arc::new(AppState::new(
+            dir.clone(),
+            GuiSettings::defaults_from_env(),
+            None,
+        ));
+        assert!(!status_payload(&st).security_update_required);
+        crate::update::store::save_app_update(
+            &dir,
+            &crate::update::store::PendingAppUpdate {
+                version: "99.0.0".into(),
+                target: "linux-x86_64".into(),
+                path: "app-update.bin".into(),
+                sha256: "00".repeat(64),
+                size: 1,
+                security: true,
+                attempts: 0,
+                at_ms: 0,
+            },
+        )
+        .unwrap();
+        assert!(status_payload(&st).security_update_required);
+        st.set_phase(Phase::Paused);
+        st.pause_reason
+            .store(PAUSE_SECURITY_UPDATE, Ordering::Relaxed);
+        assert_eq!(status_payload(&st).pause_reason, Some("security_update"));
+        st.pause_reason.store(PAUSE_USER, Ordering::Relaxed);
+        assert_eq!(status_payload(&st).pause_reason, Some("user"));
+        st.pause_reason.store(PAUSE_SCHEDULE, Ordering::Relaxed);
+        assert_eq!(status_payload(&st).pause_reason, Some("schedule"));
+        st.set_phase(Phase::Running);
+        assert_eq!(status_payload(&st).pause_reason, None);
+        crate::update::store::clear_app_update(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_watcher_does_not_override_the_security_pause() {
+        let dir = std::env::temp_dir().join("lhc-gui-schedule-security");
+        let _ = fs::remove_dir_all(&dir);
+        let mut base = GuiSettings::defaults_from_env();
+        // from == to is always inside the window.
+        base.schedule = ScheduleCfg {
+            enabled: true,
+            active_from: "00:00".to_string(),
+            active_until: "00:00".to_string(),
+        };
+        let st = Arc::new(AppState::new(dir.clone(), base.clone(), None));
+        assert!(st.in_window_now());
+
+        // Paused for security with no marker on disk: the schedule resume
+        // branch only answers to PAUSE_SCHEDULE, so the security pause is
+        // left exactly as it is.
+        st.set_phase(Phase::Paused);
+        st.pause_reason
+            .store(PAUSE_SECURITY_UPDATE, Ordering::Relaxed);
+        tauri::async_runtime::block_on(schedule_tick(&st));
+        assert_eq!(st.phase(), Phase::Paused);
+        assert_eq!(
+            st.pause_reason.load(Ordering::Relaxed),
+            PAUSE_SECURITY_UPDATE
+        );
+
+        // Stage the marker, then let the schedule tick try to resume a
+        // PAUSE_SCHEDULE loop: its resume branch calls begin_run, which the
+        // security gate refuses — phase stays Paused and the reason is
+        // rewritten to PAUSE_SECURITY_UPDATE.
+        crate::update::store::save_app_update(
+            &dir,
+            &crate::update::store::PendingAppUpdate {
+                version: "99.0.0".into(),
+                target: "linux-x86_64".into(),
+                path: "app-update.bin".into(),
+                sha256: "00".repeat(64),
+                size: 1,
+                security: true,
+                attempts: 0,
+                at_ms: 0,
+            },
+        )
+        .unwrap();
+        st.pause_reason.store(PAUSE_SCHEDULE, Ordering::Relaxed);
+        tauri::async_runtime::block_on(schedule_tick(&st));
+        assert_eq!(st.phase(), Phase::Paused);
+        assert_eq!(
+            st.pause_reason.load(Ordering::Relaxed),
+            PAUSE_SECURITY_UPDATE
+        );
+
+        crate::update::store::clear_app_update(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_tick_stops_live_loop_and_resumes_when_resolved() {
+        let dir = std::env::temp_dir().join("lhc-gui-security-tick");
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = GuiSettings::defaults_from_env();
+        s.coordinator_url = "http://127.0.0.1:1".to_string(); // unroutable on purpose
+        let st = Arc::new(AppState::new(dir.clone(), s, None));
+        crate::update::store::save_app_update(
+            &dir,
+            &crate::update::store::PendingAppUpdate {
+                version: "99.0.0".into(),
+                target: "linux-x86_64".into(),
+                path: "app-update.bin".into(),
+                sha256: "00".repeat(64),
+                size: 1,
+                security: true,
+                attempts: 0,
+                at_ms: 0,
+            },
+        )
+        .unwrap();
+
+        // A live loop must not keep leasing on a flagged build: the tick
+        // politely stops it with the security reason (stop_loop ran).
+        st.set_phase(Phase::Running);
+        tauri::async_runtime::block_on(security_tick(&st));
+        assert_eq!(st.phase(), Phase::Stopping);
+        assert_eq!(
+            st.pause_reason.load(Ordering::Relaxed),
+            PAUSE_SECURITY_UPDATE
+        );
+
+        // Notice resolved: the tick resumes the loop through begin_run —
+        // past the gate now, so the pause reason resets and the phase moves
+        // on. The resumed run targets an unroutable coordinator and dies
+        // harmlessly in its spawned task; the assertions only need the loop
+        // past the gate.
+        crate::update::store::clear_app_update(&dir).unwrap();
+        st.set_phase(Phase::Paused);
+        st.pause_reason
+            .store(PAUSE_SECURITY_UPDATE, Ordering::Relaxed);
+        tauri::async_runtime::block_on(security_tick(&st));
+        assert_ne!(st.phase(), Phase::Paused);
+        assert_eq!(st.pause_reason.load(Ordering::Relaxed), 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

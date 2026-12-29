@@ -43,6 +43,8 @@ def load_module(name, path):
 
 up = load_module("update_pack", TOOL)
 M, R = up.MANIFEST_SCHEMA, up.ROSTER_SCHEMA
+# v2 = hybrid Ed25519 + ML-DSA-65 (post-quantum) schema generation
+M2, R2 = up.MANIFEST_SCHEMA_V2, up.ROSTER_SCHEMA_V2
 
 assert up.is_test_dir(KEYS), "TEST keys must live under a test/tmp path"
 
@@ -55,6 +57,9 @@ for n in NAMES:
     if not (KEYS / f"{n}.pem").exists():
         up.generate_test_key(KEYS / f"{n}.pem")  # refuses to overwrite on its own
         (KEYS / f"{n}.TEST-KEY").write_text("TEST KEY — update verifier fixtures. Never use for a release.\n")
+    if not (KEYS / f"{n}.mldsa.pem").exists():
+        up.generate_test_mldsa_key(KEYS / f"{n}.mldsa.pem")
+        (KEYS / f"{n}.TEST-KEY").write_text("TEST KEY — update verifier fixtures. Never use for a release.\n")
 
 
 def key(n):
@@ -63,6 +68,14 @@ def key(n):
 
 def pub(n):
     return up.derive_public_key_hex(key(n))
+
+
+def mkey(n):
+    return KEYS / f"{n}.mldsa.pem"
+
+
+def mpub(n):
+    return up.derive_mldsa_public_key_hex(mkey(n))
 
 
 K1, K2 = pub("release"), pub("release2")
@@ -74,6 +87,10 @@ CONTENT = {
     "data/notes.txt": b"hello\n",
     "plugins/x.bin": b"plug\n",
     "resolver/x.js": b"1\n",
+    # Self-update (MANIFEST.md §4.7): the app-release artifact bytes. Not a
+    # content file (no manifest references it via files[]); it is here only so
+    # content.json carries its exact bytes + hash for the e2e tests to serve.
+    "app-update/artifact.bin": b"caw-self-update-test-artifact-v0.2.0\n",
 }
 
 
@@ -129,6 +146,65 @@ def roster_of(entries, seq, release, cosigners=()):
          "approvers": sorted(({"key_id": i, "key": k} for i, k in entries),
                              key=lambda a: a["key_id"])}
     return signed(c, R, release, cosigners)
+
+
+# --- v2 builders (hybrid Ed25519 + ML-DSA-65) --------------------------------
+def core_v2(files, version="0.2.0", security=False, rotate_to=None, rotate_pqc=None, app=None):
+    if rotate_to is not None:
+        security = True  # plan §6: a rotation shows the loud notice (§4.3 forces it)
+    c = {"schema": M2, "version": version, "issued_at": ISSUED, "security": security,
+         "categories": sorted({f["category"] for f in files}),
+         "files": sorted(files, key=lambda f: f["path"])}
+    if rotate_to is not None:
+        c["key_rotation"] = {"new_release_key": rotate_to, "new_release_pqc_key": rotate_pqc}
+    if app is not None:
+        c["app"] = copy.deepcopy(app)
+    return c
+
+
+def signed_v2(c, domain, release, approvers=()):
+    """Envelope signed on the issuer's hybrid path (Ed25519 + ML-DSA-65), so
+    these fixtures are cross-checked against the tool that would publish them."""
+    doc = {**copy.deepcopy(c), "signatures": {"approvers": [], "release": None}}
+    up.add_release_signature(doc, domain, key(release), mldsa_key_path=mkey(release))
+    for a in approvers:
+        up.add_approver_signature(doc, domain, key(a), a, mldsa_key_path=mkey(a))
+    return doc
+
+
+def manifest_v2(c, release, approvers=()):
+    return signed_v2(c, M2, release, approvers)
+
+
+# --- self-update app-release section (MANIFEST.md §4.7) ----------------------
+# The artifact bytes are the CONTENT["app-update/artifact.bin"] entry above:
+# every target serves the same test artifact (a real release ships one build
+# per target). The section is sorted ascending by target, unique — §4.7.
+APP_ARTIFACT_SHA = hashlib.sha256(CONTENT["app-update/artifact.bin"]).hexdigest()
+APP_ARTIFACT_SIZE = len(CONTENT["app-update/artifact.bin"])
+
+
+def app_artifact(target, name):
+    return {"target": target, "path": name,
+            "sha256": APP_ARTIFACT_SHA, "size": APP_ARTIFACT_SIZE}
+
+
+APP_SECTION = {
+    "version": "0.2.0",
+    "artifacts": [
+        app_artifact("linux-aarch64", "civil-awareness-warrior_0.2.0_arm64.deb"),
+        app_artifact("linux-x86_64", "civil-awareness-warrior_0.2.0_amd64.AppImage"),
+        app_artifact("macos-universal", "civil-awareness-warrior_0.2.0_universal.dmg"),
+        app_artifact("windows-x86_64", "civil-awareness-warrior_0.2.0_x64-setup.exe"),
+    ],
+}
+
+
+def roster_v2(members, seq, release, cosigners=()):
+    c = {"schema": R2, "seq": seq, "issued_at": ISSUED,
+         "approvers": sorted(({"key_id": m, "key": pub(m), "pqc_key": mpub(m)} for m in members),
+                             key=lambda a: a["key_id"])}
+    return signed_v2(c, R2, release, cosigners)
 
 
 def write(name, doc):
@@ -300,6 +376,56 @@ k, s = up.sign_core(key("release"), M, c)
 m["signatures"]["release"] = {"key": k, "signature": s}
 up.add_approver_signature(m, M, key("alice"), "alice")
 written.append(write("manifest_0.1.13_traversal.json", m))
+
+# --- v2 (hybrid) fixtures ----------------------------------------------------
+BOTH2 = [F_RULES, F_DATA]
+
+
+def flip_first(h):
+    return ("00" if h[0] != "0" else "11") + h[2:]
+
+
+# v2 baseline roster: two approvers (quorum 1) with pqc_key, dual-signed by K1.
+written.append(write("roster_v2hyb_k1.json", roster_v2(["alice", "bob"], 1, "release")))
+# the valid hybrid manifest: release and approver each sign Ed25519 AND ML-DSA-65.
+written.append(write("manifest_0.2.0_v2.json", manifest_v2(core_v2(BOTH2), "release", ["alice"])))
+# half-signed v2: the release Ed25519 record without its ML-DSA half — structural refusal.
+m = manifest_v2(core_v2(BOTH2), "release", ["alice"])
+del m["signatures"]["release"]["pqc_key"]
+del m["signatures"]["release"]["pqc_signature"]
+written.append(write("manifest_0.2.0_v2_edsig_only.json", m))
+# release ML-DSA INVALID: the pqc_signature corrupted after signing.
+m = manifest_v2(core_v2(BOTH2), "release", ["alice"])
+m["signatures"]["release"]["pqc_signature"] = flip_first(m["signatures"]["release"]["pqc_signature"])
+written.append(write("manifest_0.2.0_v2_badpqcsig.json", m))
+# tampered after signing (version bumped in the core, signatures untouched).
+m = manifest_v2(core_v2(BOTH2), "release", ["alice"])
+m["version"] = "0.2.1"
+written.append(write("manifest_0.2.0_v2_tampered.json", m))
+# approver ML-DSA INVALID: alice's pqc half corrupted — quorum not met.
+m = manifest_v2(core_v2(BOTH2), "release", ["alice"])
+m["signatures"]["approvers"][0]["pqc_signature"] = flip_first(m["signatures"]["approvers"][0]["pqc_signature"])
+written.append(write("manifest_0.2.0_v2_approver_badpqcsig.json", m))
+# a v2 seq-2 replacement co-signed by alice (hybrid): the v1-held → v2 migration case.
+written.append(write("roster_v2hyb_replacement.json",
+                     roster_v2(["alice", "bob", "carol"], 2, "release", ["alice"])))
+# a v2 rotation naming both halves of the new release key (Ed25519 + ML-DSA-65).
+written.append(write("manifest_0.2.1_v2_rotation.json",
+                     manifest_v2(core_v2([], version="0.2.1", rotate_to=K2, rotate_pqc=mpub("release2")),
+                                 "release", ["alice"])))
+# Self-update (MANIFEST.md §4.7): a v2 manifest carrying the signed app-release
+# section — a newer wrapper build (0.2.0) with per-platform artifacts. The
+# artifact bytes are test data; the e2e tests serve them from content.json.
+written.append(write("manifest_0.2.0_v2_app.json",
+                     manifest_v2(core_v2(BOTH2, app=APP_SECTION), "release", ["alice"])))
+# Tampered app section: the artifact sha256 flipped after signing — the
+# signatures no longer cover the core, so the whole manifest refuses.
+m = manifest_v2(core_v2(BOTH2, app=APP_SECTION), "release", ["alice"])
+m["app"]["artifacts"][1]["sha256"] = flip_first(m["app"]["artifacts"][1]["sha256"])
+written.append(write("manifest_0.2.0_v2_app_tampered.json", m))
+# Security app section: the loud-notice path for a pending self-update.
+written.append(write("manifest_0.2.0_v2_app_security.json",
+                     manifest_v2(core_v2(BOTH2, security=True, app=APP_SECTION), "release", ["alice"])))
 
 # --- public keys + content bytes (so tests can serve the exact files) -------
 (OUT / "keys.json").write_text(up.render_document({n: pub(n) for n in NAMES}), encoding="utf-8")

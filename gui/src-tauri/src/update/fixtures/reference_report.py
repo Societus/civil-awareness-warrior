@@ -65,6 +65,11 @@ cases = [
     ("manifest_0.1.13_rotation_unloud.json", roster, K1, {"rules", "data"}),
     ("manifest_0.1.13_categories_mismatch.json", roster, K1, {"rules", "data"}),
     ("manifest_0.1.13_traversal.json", roster, K1, {"rules", "data"}),
+    # Self-update app-release section (MANIFEST.md §4.7): v2 hybrid manifests.
+    ("manifest_0.2.0_v2_app.json", doc("roster_v2hyb_k1.json"), K1, {"rules", "data"}),
+    ("manifest_0.2.0_v2_app_security.json", doc("roster_v2hyb_k1.json"), K1, {"rules", "data"}),
+    # Tampered app section: the signatures no longer cover the core.
+    ("manifest_0.2.0_v2_app_tampered.json", doc("roster_v2hyb_k1.json"), K1, {"rules", "data"}),
 ]
 for name, r, rk, allow in cases:
     ok, report, new_key = up.verify_manifest(doc(name), rk, r, allowlist=allow)

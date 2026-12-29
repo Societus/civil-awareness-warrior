@@ -417,6 +417,9 @@
 
 	const activityText = $derived.by(() => {
 		if (phase === 'paused') {
+			if (status?.pause_reason === 'security_update') {
+				return 'Paused — a security update is pending; contributing resumes once you install it';
+			}
 			if (status?.pause_reason === 'schedule') {
 				return 'Paused — outside your active window; resumes automatically when the window opens';
 			}

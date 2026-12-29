@@ -56,8 +56,9 @@ const REPLACED_PREFIX: &str = ".replaced-";
 /// | document     | URL                                            |
 /// |--------------|------------------------------------------------|
 /// | manifest     | `{base}/manifest.json?from=<installed>`         |
-/// | roster       | `{base}/roster.json`                           |
+/// | roster       | `{base}/roster.json?from=<installed>`           |
 /// | files        | `{base}/content/<version>/<manifest path>`     |
+/// | app artifact | `{base}/app/<app version>/<artifact path>` (self-update, §4.7) |
 /// | step index   | `{base}/steps/index.json`                      |
 /// | step bundle  | `{base}/steps/<n>/manifest.json`, `…/roster.json` |
 ///
@@ -102,8 +103,12 @@ impl UpdateUrls {
         format!("{}/manifest.json?from={installed}", self.base)
     }
 
-    pub fn roster_url(&self) -> String {
-        format!("{}/roster.json", self.base)
+    /// The roster carries the same `?from=<installed>` as the manifest so the
+    /// host routes BOTH documents to the schema generation (v1 or v2 hybrid)
+    /// this client can verify — a v2-capable client must not be handed a v1
+    /// roster it cannot pair with its v2 manifest, nor a v1 client a v2 roster.
+    pub fn roster_url(&self, installed: &Version) -> String {
+        format!("{}/roster.json?from={installed}", self.base)
     }
 
     /// The rotation-chain index (MANIFEST.md §8.2 step bundles).
@@ -127,6 +132,15 @@ impl UpdateUrls {
         // (ASCII `[A-Za-z0-9._-]`, no `..`, no empty segment): nothing in it
         // can be reinterpreted as a URL component, so it joins verbatim.
         format!("{}/content/{version}/{path}", self.base)
+    }
+
+    /// The app-release artifact route (self-update, MANIFEST.md §4.7):
+    /// `{base}/app/<app version>/<path>`. The `<app version>` is the wrapper
+    /// build the manifest's `app` section advertises — not the manifest's
+    /// content `version` — and `path` passed the artifact's segment rules at
+    /// verification, so it joins verbatim like the content route above.
+    pub fn app_url(&self, version: &Version, path: &str) -> String {
+        format!("{}/app/{version}/{path}", self.base)
     }
 }
 
@@ -725,8 +739,8 @@ mod tests {
             "https://updates.example.test/updates/manifest.json?from=0.1.9"
         );
         assert_eq!(
-            u.roster_url(),
-            "https://updates.example.test/updates/roster.json"
+            u.roster_url(&Version::new(0, 1, 9)),
+            "https://updates.example.test/updates/roster.json?from=0.1.9"
         );
         assert_eq!(
             u.file_url(&Version::new(0, 1, 10), "rules/us-az/rules.json"),
