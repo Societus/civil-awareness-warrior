@@ -222,7 +222,7 @@ pub fn verify_contract(
 /// anything that is not exactly one parseable ed25519 private key.
 #[cfg(test)]
 pub fn load_signing_key_pem(pem_text: &str) -> Result<SigningKey, String> {
-    use ed25519_dalek::pkcs8::DecodePrivateKey;
+    use ed25519_dalek::pkcs8::KeypairBytes;
 
     let trimmed = pem_text.trim();
     if trimmed.is_empty() {
@@ -236,8 +236,9 @@ pub fn load_signing_key_pem(pem_text: &str) -> Result<SigningKey, String> {
             block.tag()
         ));
     }
-    SigningKey::from_pkcs8_der(block.contents())
-        .map_err(|e| format!("unreadable ed25519 private key: {e}"))
+    let keypair = KeypairBytes::try_from(block.contents())
+        .map_err(|e| format!("unreadable ed25519 private key: {e}"))?;
+    SigningKey::try_from(keypair).map_err(|e| format!("unreadable ed25519 private key: {e}"))
 }
 
 /// 64-char lowercase hex public half of a signing key — what the operator

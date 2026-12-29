@@ -82,7 +82,7 @@ base64 = "0.23"
 # back are the same versions the client lib compiles (zero extra build).
 # Direct deps so this crate may call them (same zero-cost precedent as
 # chrono).
-ed25519-dalek = { version = "2" }
+ed25519-dalek = { version = "3" }
 # v2 hybrid update-channel signatures: ML-DSA-65 (FIPS 204) verification is
 # added beside ed25519. Pure-Rust RustCrypto impl, MSRV 1.87 (below this
 # crate's toolchain). `alloc` only — the wrapper only VERIFIES (never
@@ -91,12 +91,16 @@ ed25519-dalek = { version = "2" }
 ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
 hex = "0.4"
 # Operator-bridge deposit secret (CAW-BRIDGE-2 / FE-FIX1b): the console's
-# `handoff-deposit.secret` is read from the console config dir. The SAME
-# crate the console resolves it with (directories::ProjectDirs) at the
-# SAME major (5.x) is a correctness requirement, not style: the 6.x era of
-# dirs/directories moved Windows `config_dir` from RoamingAppData to
-# LocalAppData, and the two readers must resolve one identical path on
-# every OS or every deposit refuses.
+# `handoff-deposit.secret` is read from the console config dir. Both readers
+# (this crate's directories::ProjectDirs and the console's, in
+# lh-tracker/operator-console) must resolve one identical path on every OS
+# or every deposit refuses. Verified 2026-12-29 against registry sources:
+# gui is on 6.0, console on 5.0, and directories 5.0.1 -> 6.0.0 has a
+# byte-identical src/ tree (dirs-sys 0.4.1 -> 0.5.0 changes no Windows path
+# resolution), so both still agree — the earlier "same major (5.x), 6.x
+# moved config_dir to LocalAppData" warning was wrong for this step. Any
+# future major move on EITHER side: re-verify the resolved config_dir per
+# OS before merging; major parity is a proxy, not the mechanism.
 directories = "6.0"
 
 [target.'cfg(windows)'.dependencies]
@@ -114,5 +118,5 @@ windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_S
 # (sdk::crypto); the Verifier trait and the `hex` crate it hands back are
 # the same versions the client lib compiles (zero extra build). Direct deps
 # so this crate may call them (same zero-cost precedent as chrono).
-ed25519-dalek = { version = "2" }
+ed25519-dalek = { version = "3" }
 hex = "0.4"
