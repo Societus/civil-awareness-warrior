@@ -153,6 +153,10 @@ impl UpdateUrls {
 pub struct ChainWalk {
     /// The release key held at the current step.
     pub key: String,
+    /// The release ML-DSA-65 key held at the current step (§12.6), advanced
+    /// by the same rotations as `key`; `None` while this build pins no
+    /// release PQ key (v2 steps then refuse, v1 steps are unaffected).
+    pub pqc_key: Option<String>,
     /// The roster held at the current step; `None` until the first hop on
     /// a client that holds nothing yet (then the anchor is all it may
     /// baseline on — which is why step 1 must carry the anchor's roster).
@@ -178,12 +182,14 @@ pub struct ChainWalk {
 impl ChainWalk {
     pub fn new(
         key: String,
+        pqc_key: Option<String>,
         roster: Option<Roster>,
         anchor: Option<RosterAnchor>,
         baseline: Baseline,
     ) -> ChainWalk {
         ChainWalk {
             key,
+            pqc_key,
             roster,
             anchor,
             baseline,
@@ -261,6 +267,7 @@ pub async fn walk_chain(
             &manifest_bytes,
             &roster_bytes,
             &walk.key,
+            walk.pqc_key.as_deref(),
             walk.roster.as_ref(),
             walk.anchor.as_ref(),
             walk.baseline,
@@ -295,6 +302,11 @@ pub async fn walk_chain(
         if let Some(new_key) = &hop.decision.manifest.new_release_key {
             walk.key = new_key.clone();
             walk.rotations.push(hop.decision.manifest.version);
+        }
+        // The PQ half advances with its Ed25519 pair (§12.6), so the next
+        // hop's v2 documents anchor against the generation just adopted.
+        if let Some(new_pqc_key) = &hop.decision.manifest.new_release_pqc_key {
+            walk.pqc_key = Some(new_pqc_key.clone());
         }
         walk.roster = Some(hop.decision.manifest.roster.clone());
         walk.baseline
@@ -718,6 +730,7 @@ mod tests {
             &doc,
             &roster,
             release,
+            None,
             Some(&held),
             None,
             Baseline::new(Version::new(0, 1, 9), None),

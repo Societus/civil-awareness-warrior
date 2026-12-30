@@ -387,6 +387,11 @@ def flip_first(h):
 
 # v2 baseline roster: two approvers (quorum 1) with pqc_key, dual-signed by K1.
 written.append(write("roster_v2hyb_k1.json", roster_v2(["alice", "bob"], 1, "release")))
+# the rotation's §8.1-step-5 re-sign: the same roster re-signed under K2's
+# BOTH halves — its envelope pqc_key is mpub("release2"), exactly the key the
+# v2 rotation below names, so the rotation-window anchor test pairs the two
+# (what the issuer publishes mid-rotation looks like this).
+written.append(write("roster_v2hyb_k2.json", roster_v2(["alice", "bob"], 1, "release2")))
 # the valid hybrid manifest: release and approver each sign Ed25519 AND ML-DSA-65.
 written.append(write("manifest_0.2.0_v2.json", manifest_v2(core_v2(BOTH2), "release", ["alice"])))
 # half-signed v2: the release Ed25519 record without its ML-DSA half — structural refusal.

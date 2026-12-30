@@ -70,6 +70,13 @@ pub struct TrustStore {
     /// The adopted release public key (64 hex). `None` → the binary pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_key: Option<String>,
+    /// The adopted release ML-DSA-65 public key (3904 hex), adopted from
+    /// `key_rotation.new_release_pqc_key` alongside `release_key` (§12.6 —
+    /// the release PQ key is anchored like the Ed25519 one). `None` → the
+    /// binary pin. A store written before v2 anchoring loads without it and
+    /// keeps using the pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_pqc_key: Option<String>,
     /// The roster document the client holds. It was fully verified under the
     /// then-held key when it was stored; it is the baseline every later
     /// roster is checked against (seq, co-signatures).
@@ -765,6 +772,7 @@ mod tests {
 
         let store = TrustStore {
             release_key: Some("ab".repeat(32)),
+            release_pqc_key: Some("ab".repeat(1952)),
             roster: Some(roster_doc(ROSTER_V1)),
             notice: Some(Notice::SecurityRequired {
                 version: "0.1.10".to_string(),

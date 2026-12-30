@@ -102,6 +102,7 @@ fn doc(name: &str) -> Value {
         // v2 hybrid-generation documents.
         "roster_v2hyb_k1.json" => fixture!("roster_v2hyb_k1.json"),
         "roster_v2hyb_replacement.json" => fixture!("roster_v2hyb_replacement.json"),
+        "roster_v2hyb_k2.json" => fixture!("roster_v2hyb_k2.json"),
         "manifest_0.2.0_v2.json" => fixture!("manifest_0.2.0_v2.json"),
         "manifest_0.2.0_v2_edsig_only.json" => fixture!("manifest_0.2.0_v2_edsig_only.json"),
         "manifest_0.2.0_v2_badpqcsig.json" => fixture!("manifest_0.2.0_v2_badpqcsig.json"),
@@ -141,6 +142,7 @@ fn raw(name: &str) -> &'static [u8] {
         "manifest_0.2.1_v2_rotation.json" => fixture!("manifest_0.2.1_v2_rotation.json"),
         "roster_v2hyb_k1.json" => fixture!("roster_v2hyb_k1.json"),
         "roster_v2hyb_replacement.json" => fixture!("roster_v2hyb_replacement.json"),
+        "roster_v2hyb_k2.json" => fixture!("roster_v2hyb_k2.json"),
         other => panic!("no fixture {other}"),
     }
     .as_bytes()
@@ -169,6 +171,25 @@ fn at(installed: Version) -> Baseline {
     Baseline::new(installed, None)
 }
 
+/// The release ML-DSA-65 key of the hybrid fixture generation — what a
+/// v2-capable test build pins (§12.6).
+fn hybrid_pqc_key() -> String {
+    doc("roster_v2hyb_k1.json")["signatures"]["release"]["pqc_key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The next generation's release ML-DSA-65 key, as the K2 re-sign fixture
+/// carries it in its envelope (§12.4: a rotation names this key in the
+/// signed core; §12.6: the client accepts it only in that window).
+fn rot_pqc_key() -> String {
+    doc("roster_v2hyb_k2.json")["signatures"]["release"]["pqc_key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 fn verify(
     manifest: &str,
     roster: &str,
@@ -180,6 +201,7 @@ fn verify(
         &doc(manifest),
         &doc(roster),
         current_key,
+        Some(&hybrid_pqc_key()),
         held,
         Some(&anchor()),
         baseline,
@@ -307,6 +329,7 @@ fn float_rewrite_rides_the_signature_but_is_refused_by_the_type_check() {
         &tampered,
         &doc("roster_v1_k1.json"),
         &key("release"),
+        None,
         None,
         Some(&anchor()),
         INSTALLED,
@@ -804,6 +827,7 @@ fn a_weak_key_is_refused_structurally_wherever_a_document_names_one() {
         &doc("roster_v1_k2.json"),
         &key("release"),
         None,
+        None,
         Some(&anchor()),
         INSTALLED,
         KNOWN,
@@ -864,6 +888,7 @@ fn a_weak_roster_entry_cannot_forge_an_approver_signature() {
         &manifest,
         &roster,
         &key("release"),
+        None,
         None,
         Some(&anchor()),
         INSTALLED,
@@ -967,6 +992,8 @@ fn rotation_chain_in_order() {
         &doc("roster_v1_k2.json"),
         &k1,
         None,
+        None,
+        None,
         Some(&current),
         Some(&anchor()),
     );
@@ -1014,8 +1041,16 @@ fn roster_replacement_needs_current_approver_co_signatures_at_current_quorum() {
     let held = held("roster_v1_k1.json");
     // Legitimate: seq 1 → 2, co-signed by alice (a CURRENT member; v1's
     // quorum is 1).
-    let r = verify_roster(&doc("roster_v2_five.json"), &k, None, Some(&held), None)
-        .expect("legitimate replacement");
+    let r = verify_roster(
+        &doc("roster_v2_five.json"),
+        &k,
+        None,
+        None,
+        None,
+        Some(&held),
+        None,
+    )
+    .expect("legitimate replacement");
     assert_eq!(r.seq, 2);
     assert_eq!(
         r.required_signatures(),
@@ -1027,6 +1062,8 @@ fn roster_replacement_needs_current_approver_co_signatures_at_current_quorum() {
     let r = verify_roster(
         &doc("roster_v2_five_nocosig.json"),
         &k,
+        None,
+        None,
         None,
         Some(&held),
         None,
@@ -1041,6 +1078,8 @@ fn roster_replacement_needs_current_approver_co_signatures_at_current_quorum() {
     let r = verify_roster(
         &doc("roster_v2_five_newcomer.json"),
         &k,
+        None,
+        None,
         None,
         Some(&held),
         None,
@@ -1072,7 +1111,15 @@ fn roster_rollback_and_same_seq_swap_are_refused() {
     let v2 = held("roster_v2_five.json");
 
     // Lower seq than held.
-    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, Some(&v2), None);
+    let r = verify_roster(
+        &doc("roster_v1_k1.json"),
+        &k,
+        None,
+        None,
+        None,
+        Some(&v2),
+        None,
+    );
     refused(
         Err(r.expect_err("rollback")),
         Step::Roster,
@@ -1080,7 +1127,15 @@ fn roster_rollback_and_same_seq_swap_are_refused() {
     );
 
     // Same seq, different approvers (release-only swap under the same label).
-    let r = verify_roster(&doc("roster_v1_swapped.json"), &k, None, Some(&v1), None);
+    let r = verify_roster(
+        &doc("roster_v1_swapped.json"),
+        &k,
+        None,
+        None,
+        None,
+        Some(&v1),
+        None,
+    );
     refused(
         Err(r.expect_err("same-seq swap")),
         Step::Roster,
@@ -1094,6 +1149,8 @@ fn roster_rollback_and_same_seq_swap_are_refused() {
         &doc("roster_v1_k2.json"),
         &k,
         Some(&key("release2")),
+        None,
+        None,
         Some(&v1),
         None,
     )
@@ -1110,6 +1167,8 @@ fn roster_release_key_rules() {
         &k,
         None,
         None,
+        None,
+        None,
         Some(&anchor()),
     );
     refused(
@@ -1120,6 +1179,8 @@ fn roster_release_key_rules() {
     let r = verify_roster(
         &doc("roster_v1_mallory.json"),
         &k,
+        None,
+        None,
         None,
         None,
         Some(&anchor()),
@@ -1148,8 +1209,16 @@ fn first_roster_is_the_pinned_anchor_only() {
     let anchor = anchor();
 
     // The anchor itself: the baseline.
-    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None, Some(&anchor))
-        .expect("the pinned roster baselines");
+    let r = verify_roster(
+        &doc("roster_v1_k1.json"),
+        &k,
+        None,
+        None,
+        None,
+        None,
+        Some(&anchor),
+    )
+    .expect("the pinned roster baselines");
     assert_eq!(r.seq, 1);
     assert_eq!(r.required_signatures(), 1);
 
@@ -1157,6 +1226,8 @@ fn first_roster_is_the_pinned_anchor_only() {
     let r = verify_roster(
         &doc("roster_v1_swapped.json"),
         &k,
+        None,
+        None,
         None,
         None,
         Some(&anchor),
@@ -1174,6 +1245,8 @@ fn first_roster_is_the_pinned_anchor_only() {
         &k,
         None,
         None,
+        None,
+        None,
         Some(&anchor_for("roster_v1_swapped.json")),
     )
     .expect("valid under its own digest — only the pin refuses it");
@@ -1185,7 +1258,7 @@ fn first_roster_is_the_pinned_anchor_only() {
         "roster_v2_five_nocosig.json",
         "roster_v1_poison.json",
     ] {
-        let r = verify_roster(&doc(name), &k, None, None, Some(&anchor));
+        let r = verify_roster(&doc(name), &k, None, None, None, None, Some(&anchor));
         refused(
             Err(r.expect_err(name)),
             Step::Roster,
@@ -1207,7 +1280,15 @@ fn first_roster_is_the_pinned_anchor_only() {
         assert_ne!(digest, anchor.core_digest, "issued_at is covered");
         RosterAnchor::new(&digest, 1).unwrap()
     };
-    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None, Some(&reissued));
+    let r = verify_roster(
+        &doc("roster_v1_k1.json"),
+        &k,
+        None,
+        None,
+        None,
+        None,
+        Some(&reissued),
+    );
     refused(
         Err(r.expect_err("digest mismatch")),
         Step::Roster,
@@ -1215,7 +1296,7 @@ fn first_roster_is_the_pinned_anchor_only() {
     );
 
     // No anchor pinned: no baseline at all — never "the release key decides".
-    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None, None);
+    let r = verify_roster(&doc("roster_v1_k1.json"), &k, None, None, None, None, None);
     refused(
         Err(r.expect_err("unpinned build")),
         Step::Roster,
@@ -1227,8 +1308,16 @@ fn first_roster_is_the_pinned_anchor_only() {
     // chain walk.
     let v2 = anchor_for("roster_v2_five.json");
     assert_eq!(v2.seq, 2);
-    let r = verify_roster(&doc("roster_v2_five.json"), &k, None, None, Some(&v2))
-        .expect("re-pinned build baselines on its own anchor");
+    let r = verify_roster(
+        &doc("roster_v2_five.json"),
+        &k,
+        None,
+        None,
+        None,
+        None,
+        Some(&v2),
+    )
+    .expect("re-pinned build baselines on its own anchor");
     assert_eq!(r.seq, 2);
 
     // Mid-rotation at first contact: the issuer's K2 re-sign of the anchor
@@ -1237,6 +1326,8 @@ fn first_roster_is_the_pinned_anchor_only() {
         &doc("roster_v1_k2.json"),
         &k,
         Some(&key("release2")),
+        None,
+        None,
         None,
         Some(&anchor),
     )
@@ -1248,7 +1339,7 @@ fn first_roster_is_the_pinned_anchor_only() {
     let mut bad = doc("roster_v1_k1.json");
     bad["signatures"]["approvers"] =
         json!([{"key_id": "bob", "key": key("bob"), "signature": "00".repeat(64)}]);
-    let r = verify_roster(&bad, &k, None, None, Some(&anchor));
+    let r = verify_roster(&bad, &k, None, None, None, None, Some(&anchor));
     refused(
         Err(r.expect_err("bad co-sig")),
         Step::Roster,
@@ -1271,6 +1362,7 @@ fn attacker_package_is_refused_by_the_anchor_not_by_its_signatures() {
         &doc("roster_v1_swapped.json"),
         &k,
         None,
+        None,
         Some(&attacker),
         INSTALLED,
         KNOWN,
@@ -1284,6 +1376,7 @@ fn attacker_package_is_refused_by_the_anchor_not_by_its_signatures() {
         &doc("manifest_0.1.13_outsider.json"),
         &doc("roster_v1_swapped.json"),
         &k,
+        None,
         None,
         Some(&anchor()),
         INSTALLED,
@@ -1455,6 +1548,7 @@ fn hop(
         raw(manifest),
         raw(roster),
         current_key,
+        None,
         held,
         Some(&anchor()),
         Baseline::new(floor, None),
@@ -1724,6 +1818,7 @@ fn chain_hops_verify_under_the_key_and_roster_held_at_that_step() {
         &serde_json::to_vec(&stripped).unwrap(),
         raw("roster_v1_k3.json"),
         &k2,
+        None,
         Some(&current),
         Some(&anchor()),
         Baseline::new(Version::new(0, 1, 11), None),
@@ -2017,6 +2112,8 @@ fn v2_roster_replacement_from_a_v1_held_roster_is_accepted() {
         &doc("roster_v2hyb_replacement.json"),
         &key("release"),
         None,
+        Some(&hybrid_pqc_key()),
+        None,
         Some(&v1),
         None,
     )
@@ -2039,6 +2136,205 @@ fn v2_rotation_names_both_key_halves_and_verifies() {
     )
     .expect("v2 rotation verified");
     assert_eq!(d.manifest.new_release_key, Some(key("release2")));
+    assert_eq!(
+        d.manifest.new_release_pqc_key.as_deref(),
+        Some(rot_next_named_by_rotation().as_str()),
+        "a v2 rotation names the next generation's release ML-DSA key (§12.4)"
+    );
+}
+
+/// `new_release_pqc_key` as the rotation fixture names it in its signed
+/// core (a different key from the envelope of any roster the K1 generation
+/// signed).
+fn rot_next_named_by_rotation() -> String {
+    doc("manifest_0.2.1_v2_rotation.json")["key_rotation"]["new_release_pqc_key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// §12.5/§12.6: the release ML-DSA half is anchored, not self-asserted. The
+/// envelope's `pqc_key` is unsigned (`document_core` strips `signatures`),
+/// so an attacker who can forge the Ed25519 half could otherwise supply a
+/// self-chosen ML-DSA key pair and satisfy the "hybrid" check alone.
+#[test]
+fn v2_release_mldsa_key_is_anchored_to_the_pinned_key() {
+    let k = key("release");
+    // Attack shape: a well-formed envelope key this build does not pin.
+    let r = verify_manifest(
+        &doc("manifest_0.2.0_v2.json"),
+        &doc("roster_v2hyb_k1.json"),
+        &k,
+        Some(&rot_pqc_key()),
+        Some(&held("roster_v2hyb_k1.json")),
+        None,
+        INSTALLED,
+        KNOWN,
+    );
+    refused(
+        r,
+        Step::ReleaseSignature,
+        "is not the anchored release ML-DSA key",
+    );
+
+    // The same rule on the roster path.
+    let r = verify_roster(
+        &doc("roster_v2hyb_k1.json"),
+        &k,
+        None,
+        Some(&rot_pqc_key()),
+        None,
+        Some(&held("roster_v2hyb_k1.json")),
+        None,
+    );
+    refused(
+        Err(r.expect_err("unanchored roster")),
+        Step::Roster,
+        "is not the anchored release ML-DSA key",
+    );
+
+    // Control: the pinned key verifies on both paths.
+    verify_manifest(
+        &doc("manifest_0.2.0_v2.json"),
+        &doc("roster_v2hyb_k1.json"),
+        &k,
+        Some(&hybrid_pqc_key()),
+        Some(&held("roster_v2hyb_k1.json")),
+        None,
+        INSTALLED,
+        KNOWN,
+    )
+    .expect("the anchored manifest ML-DSA half verifies");
+    verify_roster(
+        &doc("roster_v2hyb_k1.json"),
+        &k,
+        None,
+        Some(&hybrid_pqc_key()),
+        None,
+        Some(&held("roster_v2hyb_k1.json")),
+        None,
+    )
+    .expect("the anchored roster ML-DSA half verifies");
+}
+
+/// A build that pins no release ML-DSA key refuses every v2 document and
+/// still verifies v1 — fail closed per generation, never per channel.
+#[test]
+fn v2_documents_refuse_while_no_release_pqc_key_is_pinned() {
+    let k = key("release");
+    let r = verify_manifest(
+        &doc("manifest_0.2.0_v2.json"),
+        &doc("roster_v2hyb_k1.json"),
+        &k,
+        None,
+        Some(&held("roster_v2hyb_k1.json")),
+        None,
+        INSTALLED,
+        KNOWN,
+    );
+    refused(
+        r,
+        Step::ReleaseSignature,
+        "no release ML-DSA key is pinned in this build",
+    );
+    // v1 is unaffected by the missing PQ anchor.
+    verify_manifest(
+        &doc("manifest_0.1.10.json"),
+        &doc("roster_v1_k1.json"),
+        &k,
+        None,
+        None,
+        Some(&anchor()),
+        INSTALLED,
+        KNOWN,
+    )
+    .expect("v1 needs no PQ anchor");
+}
+
+/// §8.1 step 5 + §12.6: in the rotation window the roster re-signed under
+/// the NEW key may carry the NEW release ML-DSA key in its envelope — the
+/// one place the next generation's PQ key is accepted, because the
+/// rotation's signed core (release + quorum verified) names it. A window is
+/// not a bypass: any other envelope key refuses.
+#[test]
+fn v2_rotation_window_accepts_only_the_named_pqc_key() {
+    let held = held("roster_v2hyb_k1.json");
+    let k1 = key("release");
+    let k2 = key("release2");
+
+    // Wire-faithful pairing (what the issuer publishes mid-rotation): the
+    // K2 re-sign's envelope carries exactly the key the rotation names.
+    assert_eq!(
+        rot_pqc_key(),
+        rot_next_named_by_rotation(),
+        "the k2 re-sign envelope and the rotation's named key are one key"
+    );
+
+    // The full pairing through the manifest: the rotation names the key,
+    // its roster re-sign carries it, and the hop verifies end to end.
+    let d = verify_chain_hop(
+        raw("manifest_0.2.1_v2_rotation.json"),
+        raw("roster_v2hyb_k2.json"),
+        &k1,
+        Some(&hybrid_pqc_key()),
+        Some(&held),
+        None,
+        Baseline::new(Version::new(0, 1, 9), None),
+        KNOWN,
+    )
+    .expect("the v2 rotation window verifies through the real pairing");
+    assert_eq!(
+        d.manifest.new_release_pqc_key.as_deref(),
+        Some(rot_next_named_by_rotation().as_str())
+    );
+    assert_eq!(d.manifest.roster.signed_by, k2);
+
+    // The roster alone, mid-rotation: equal-seq re-sign under K2 with the
+    // rotation-named PQ key in the envelope.
+    verify_roster(
+        &doc("roster_v2hyb_k2.json"),
+        &k1,
+        Some(&k2),
+        Some(&hybrid_pqc_key()),
+        Some(&rot_next_named_by_rotation()),
+        Some(&held),
+        None,
+    )
+    .expect("the rotation window accepts the named next-generation PQ key");
+
+    // Outside the window (no rotation) the K2 re-sign refuses at the
+    // signing-key step — a future generation is never acceptable without
+    // the rotation that names it, whatever its envelope carries.
+    let r = verify_roster(
+        &doc("roster_v2hyb_k2.json"),
+        &k1,
+        None,
+        Some(&hybrid_pqc_key()),
+        None,
+        Some(&held),
+        None,
+    );
+    refused(
+        Err(r.expect_err("K2 roster without a rotation")),
+        Step::Roster,
+        "not the held release key",
+    );
+
+    // In the window but naming a different PQ key refuses too.
+    let r = verify_roster(
+        &doc("roster_v2hyb_k2.json"),
+        &k1,
+        Some(&k2),
+        Some(&hybrid_pqc_key()),
+        Some(&hybrid_pqc_key()),
+        Some(&held),
+        None,
+    );
+    refused(
+        Err(r.expect_err("unanchored roster")),
+        Step::Roster,
+        "is not the anchored release ML-DSA key",
+    );
 }
 
 #[test]

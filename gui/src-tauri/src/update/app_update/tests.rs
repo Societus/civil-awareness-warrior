@@ -47,6 +47,7 @@ fn manifest_with_app(app: Option<AppRelease>, security: bool) -> Manifest {
         files: Vec::new(),
         app,
         new_release_key: None,
+        new_release_pqc_key: None,
         core_digest: String::new(),
         roster: Roster {
             seq: 1,

@@ -68,6 +68,7 @@ fn fixture(name: &str) -> &'static str {
         "manifest_0.1.8_downgrade.json" => include_str!("fixtures/manifest_0.1.8_downgrade.json"),
         "manifest_0.1.13_tampered.json" => include_str!("fixtures/manifest_0.1.13_tampered.json"),
         // Self-update app-release section (§4.7).
+        "manifest_0.2.0_v2.json" => include_str!("fixtures/manifest_0.2.0_v2.json"),
         "manifest_0.2.0_v2_app.json" => include_str!("fixtures/manifest_0.2.0_v2_app.json"),
         "manifest_0.2.0_v2_app_tampered.json" => {
             include_str!("fixtures/manifest_0.2.0_v2_app_tampered.json")
@@ -77,6 +78,7 @@ fn fixture(name: &str) -> &'static str {
         }
         // The v2 (hybrid) roster the app fixtures' clients hold.
         "roster_v2hyb_k1.json" => include_str!("fixtures/roster_v2hyb_k1.json"),
+        "roster_v2hyb_k2.json" => include_str!("fixtures/roster_v2hyb_k2.json"),
         other => panic!("no fixture {other}"),
     }
 }
@@ -249,7 +251,7 @@ async fn run(dir: &Path, host: Host, pin: &str) -> (CheckReport, Vec<NoticeOut>)
 /// A check by a build that pins the v1 roster (as every test here does
 /// unless it says otherwise).
 async fn run_with(dir: &Path, fetcher: MapFetcher, pin: &str) -> (CheckReport, Vec<NoticeOut>) {
-    run_anchored(dir, fetcher, pin, Some(&anchor())).await
+    run_anchored(dir, fetcher, pin, "", Some(&anchor())).await
 }
 
 /// A check by a build that pins no roster at all.
@@ -258,21 +260,46 @@ async fn run_unanchored(
     fetcher: MapFetcher,
     pin: &str,
 ) -> (CheckReport, Vec<NoticeOut>) {
-    run_anchored(dir, fetcher, pin, None).await
+    run_anchored(dir, fetcher, pin, "", None).await
 }
 
 async fn run_anchored(
     dir: &Path,
     fetcher: MapFetcher,
     pin: &str,
+    pqc_pin: &str,
     anchor: Option<&verify::RosterAnchor>,
 ) -> (CheckReport, Vec<NoticeOut>) {
     let mut notices = Vec::new();
-    let report = run_check_pinned(dir, BASE, pin, anchor, &fetcher, &mut |n| {
+    let report = run_check_pinned(dir, BASE, pin, pqc_pin, anchor, &fetcher, &mut |n| {
         notices.push(n.clone())
     })
     .await;
     (report, notices)
+}
+
+/// The release ML-DSA-65 key of the hybrid fixture generation (§12.6) —
+/// what a v2-capable test build pins beside the release key.
+fn hybrid_pqc_pin() -> String {
+    let doc: Value = serde_json::from_str(fixture("roster_v2hyb_k1.json")).unwrap();
+    doc["signatures"]["release"]["pqc_key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A check by a build that pins the hybrid generation's release ML-DSA key:
+/// what a v2-capable build carries once the release PQ key ceremony has run
+/// (§12.7).
+async fn run_hybrid(dir: &Path, host: Host, pin: &str) -> (CheckReport, Vec<NoticeOut>) {
+    run_anchored(
+        dir,
+        host.build(),
+        pin,
+        hybrid_pqc_pin().as_str(),
+        Some(&anchor()),
+    )
+    .await
 }
 
 /// Every e2e check runs with the built-in floor pinned to `V_0_1_9`: the
@@ -284,12 +311,13 @@ async fn run_check_pinned(
     data_dir: &Path,
     base_url: &str,
     pin: &str,
+    pqc_pin: &str,
     anchor: Option<&verify::RosterAnchor>,
     fetcher: &dyn Fetcher,
     on_notice: &mut (dyn FnMut(&NoticeOut) + Send),
 ) -> CheckReport {
     store::pin_built_in_floor_for_tests(V_0_1_9);
-    run_check(data_dir, base_url, pin, anchor, fetcher, on_notice).await
+    run_check(data_dir, base_url, pin, pqc_pin, anchor, fetcher, on_notice).await
 }
 
 /// The roster anchor the build under test pins: roster v1 as issued.
@@ -686,7 +714,7 @@ async fn a_lost_trust_store_is_refused_never_rebaselined_and_never_falls_back_to
         .content_of("0.1.13", "manifest_0.1.13_outsider.json")
         .build();
     let mut notices = Vec::new();
-    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |n| {
+    let report = run_check_pinned(&dir, BASE, &k1(), "", Some(&anchor()), &fetcher, &mut |n| {
         notices.push(n.clone())
     })
     .await;
@@ -1348,7 +1376,7 @@ async fn run_observed(
 ) -> (CheckReport, Vec<NoticeOut>, Vec<String>) {
     let fetcher = host.build();
     let mut notices = Vec::new();
-    let report = run_check_pinned(dir, BASE, pin, Some(&anchor()), &fetcher, &mut |n| {
+    let report = run_check_pinned(dir, BASE, pin, "", Some(&anchor()), &fetcher, &mut |n| {
         notices.push(n.clone())
     })
     .await;
@@ -2216,7 +2244,16 @@ async fn an_applied_security_notice_survives_no_listener_until_acked() {
         .content_of("0.1.10", "manifest_0.1.10_security.json");
     // The check runs with NO listener: every emission dies in the void.
     let fetcher = host.build();
-    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(
+        &dir,
+        BASE,
+        &k1(),
+        "",
+        Some(&anchor()),
+        &fetcher,
+        &mut |_| {},
+    )
+    .await;
     assert_eq!(applied(&report), ("0.1.10", true, false, 2, 13));
     assert_eq!(
         report.notice,
@@ -2292,7 +2329,16 @@ async fn a_rotation_adopted_with_no_listener_is_shown_by_a_late_mount() {
         .manifest(&Version::new(0, 1, 11), "manifest_0.1.11_rotation.json")
         .roster("roster_v1_k1.json");
     let fetcher = host.build();
-    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(
+        &dir,
+        BASE,
+        &k1(),
+        "",
+        Some(&anchor()),
+        &fetcher,
+        &mut |_| {},
+    )
+    .await;
     assert_eq!(
         report.outcome,
         Outcome::KeyAdopted {
@@ -2334,7 +2380,16 @@ async fn a_chain_walk_rotation_notice_survives_no_listener_and_the_quiet_apply_u
     // ahead with quiet 0.1.14 content on top. The check runs with NO
     // listener: every emission dies in the void.
     let fetcher = host_at_k3(&V_0_1_9).build();
-    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(
+        &dir,
+        BASE,
+        &k1(),
+        "",
+        Some(&anchor()),
+        &fetcher,
+        &mut |_| {},
+    )
+    .await;
     assert_eq!(applied(&report), ("0.1.14", false, false, 2, 13));
     assert_eq!(
         store::load_trust(&dir).unwrap().notice,
@@ -2406,7 +2461,16 @@ async fn a_trust_lost_client_refuses_loud_until_the_store_is_restored() {
         .manifest(&V_0_1_9, "manifest_0.1.10.json")
         .roster("roster_v1_k1.json");
     let fetcher = host.build();
-    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |_| {}).await;
+    let report = run_check_pinned(
+        &dir,
+        BASE,
+        &k1(),
+        "",
+        Some(&anchor()),
+        &fetcher,
+        &mut |_| {},
+    )
+    .await;
     assert!(
         matches!(&report.outcome, Outcome::Refused { detail }
             if detail.contains("trust store lost — reinstall or restore")),
@@ -2443,7 +2507,7 @@ async fn a_trust_lost_client_refuses_loud_until_the_store_is_restored() {
         .manifest(&V_0_1_9, "manifest_0.1.10.json")
         .roster("roster_v1_k1.json");
     let fetcher = host.build();
-    let (report, notices) = run_anchored(&dir, fetcher, &k1(), Some(&anchor())).await;
+    let (report, notices) = run_anchored(&dir, fetcher, &k1(), "", Some(&anchor())).await;
     assert!(matches!(report.outcome, Outcome::Refused { .. }));
     assert_eq!(notices, vec![NoticeOut::TrustLost]);
     assert_eq!(store::lost_notice(&dir), Some(store::Notice::TrustLost));
@@ -2530,6 +2594,7 @@ async fn a_bad_update_url_fails_without_touching_anything() {
         &dir,
         "http://mirror.example.org/updates",
         &k1(),
+        "",
         Some(&anchor()),
         &fetcher,
         &mut |_| {},
@@ -2575,6 +2640,33 @@ fn release_key_precedence_and_wire_shapes_for_the_ui() {
         release_key_now(&TrustStore::default(), &format!("  {pin}  ")).as_deref(),
         Some(pin.as_str()),
         "trimmed"
+    );
+    // The release ML-DSA key mirrors the precedence exactly (§12.6): the
+    // adopted key first, the pin only for a client that never rotated, and
+    // no pin at all while the PQ ceremony has not run.
+    let pqc_pin = "ab".repeat(1952);
+    assert_eq!(
+        release_pqc_key_now(&TrustStore::default(), &pqc_pin).as_deref(),
+        Some(pqc_pin.as_str())
+    );
+    assert_eq!(
+        release_pqc_key_now(&TrustStore::default(), ""),
+        None,
+        "no PQ ceremony → v2 documents refuse, v1 keeps working"
+    );
+    let adopted_pqc = TrustStore {
+        release_pqc_key: Some("cd".repeat(1952)),
+        ..TrustStore::default()
+    };
+    assert_eq!(
+        release_pqc_key_now(&adopted_pqc, &pqc_pin).as_deref(),
+        Some("cd".repeat(1952).as_str()),
+        "adopted beats the pin"
+    );
+    assert_eq!(
+        release_pqc_key_now(&TrustStore::default(), &"AB".repeat(1952)),
+        None,
+        "pins are lowercase hex"
     );
     // Post re-pin build (roster v2 replacement landed): the anchor is baked in —
     // seq 2 with the replacement roster digest, exactly the re-pin values. The
@@ -2651,6 +2743,71 @@ fn seed_v2_trust(dir: &Path) {
     .unwrap();
 }
 
+/// `commit_trust` adopts the rotation's two halves together (§12.6): a v2
+/// rotation names both (§12.4), and the store never ends up with one half
+/// of a generation.
+#[test]
+fn commit_trust_adopts_both_rotation_halves() {
+    let roster = verify::Roster::from_stored(
+        &serde_json::from_str::<Value>(fixture("roster_v2hyb_k1.json")).unwrap(),
+    )
+    .unwrap();
+    let manifest = |new_release_key, new_release_pqc_key| verify::Manifest {
+        version: Version::parse("0.2.1").unwrap(),
+        issued_at: 0,
+        security: true,
+        categories: vec![],
+        files: vec![],
+        app: None,
+        new_release_key,
+        new_release_pqc_key,
+        core_digest: "0".repeat(64),
+        roster: roster.clone(),
+        valid_approvers: vec![],
+        required_approvers: 1,
+    };
+    let mut trust = TrustStore::default();
+    commit_trust(&mut trust, &manifest(Some(k2()), Some("ab".repeat(1952))));
+    assert_eq!(trust.release_key.as_deref(), Some(k2().as_str()));
+    assert_eq!(
+        trust.release_pqc_key.as_deref(),
+        Some("ab".repeat(1952).as_str()),
+        "the PQ half is adopted with its Ed25519 pair"
+    );
+
+    // A manifest without a rotation adopts nothing.
+    let mut trust = TrustStore::default();
+    commit_trust(&mut trust, &manifest(None, None));
+    assert_eq!(trust.release_key, None);
+    assert_eq!(trust.release_pqc_key, None);
+}
+
+/// §12.5/§12.6 e2e: a v2 update presented to a build that pins no release
+/// ML-DSA key (the empty `PINNED_RELEASE_PQC_KEY_HEX`, pre-ceremony) is
+/// refused — the hybrid check never degrades to self-consistency.
+#[tokio::test]
+async fn a_v2_update_refuses_while_no_release_pqc_key_is_pinned() {
+    let dir = temp_dir("v2-unpinned");
+    seed_installed(&dir, "0.1.9");
+    seed_v2_trust(&dir);
+    let host = Host::new()
+        .manifest(&V_0_1_9, "manifest_0.2.0_v2.json")
+        .roster("roster_v2hyb_k1.json");
+    let (report, _) = run(&dir, host, &k1()).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Refused { detail }
+            if detail.contains("no release ML-DSA key is pinned in this build")),
+        "{:?}",
+        report.outcome
+    );
+    // Nothing changed: the roster it held is still the only trust.
+    let trust = store::load_trust(&dir).unwrap();
+    assert_eq!(trust.release_pqc_key, None);
+    assert_eq!(trust.release_key, None);
+    assert_eq!(store::installed_version(&dir), V_0_1_9);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The artifact the app fixture ships for `target`, with its bytes (the
 /// `app-update/artifact.bin` content entry — every target serves the same
 /// test artifact).
@@ -2690,7 +2847,7 @@ async fn a_newer_app_update_is_staged_pending_and_never_applied_now() {
         .roster("roster_v2hyb_k1.json")
         .content_of("0.2.0", "manifest_0.2.0_v2_app.json")
         .at(app_url.clone(), bytes.clone());
-    let (report, notices) = run(&dir, host, &k1()).await;
+    let (report, notices) = run_hybrid(&dir, host, &k1()).await;
 
     // The content update applied as usual…
     assert_eq!(applied(&report).0, "0.2.0");
@@ -2723,9 +2880,15 @@ async fn a_newer_app_update_is_staged_pending_and_never_applied_now() {
         .at(app_url.clone(), bytes);
     let fetcher = host.build();
     let mut notices2 = Vec::new();
-    let report = run_check_pinned(&dir, BASE, &k1(), Some(&anchor()), &fetcher, &mut |n| {
-        notices2.push(n.clone())
-    })
+    let report = run_check_pinned(
+        &dir,
+        BASE,
+        &k1(),
+        hybrid_pqc_pin().as_str(),
+        Some(&anchor()),
+        &fetcher,
+        &mut |n| notices2.push(n.clone()),
+    )
     .await;
     assert!(
         matches!(report.outcome, Outcome::UpToDate { .. }),
@@ -2767,7 +2930,7 @@ async fn a_security_app_update_that_cannot_stage_stays_loud() {
         .manifest(&V_0_1_9, "manifest_0.2.0_v2_app_security.json")
         .roster("roster_v2hyb_k1.json")
         .content_of("0.2.0", "manifest_0.2.0_v2_app_security.json");
-    let (report, notices) = run(&dir, host, &k1()).await;
+    let (report, notices) = run_hybrid(&dir, host, &k1()).await;
 
     // The content security update applied as usual…
     assert_eq!(applied(&report).0, "0.2.0");

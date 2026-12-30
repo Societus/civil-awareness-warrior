@@ -71,6 +71,19 @@ pub use verify::{Action, Decision, Manifest, RosterAnchor, Version};
 pub const PINNED_RELEASE_KEY_HEX: &str =
     "82576d4c5c541e767a426023255f3ba5f9096a2f51bd295eeb07aeb713de0d1f";
 
+/// The release ML-DSA-65 public key (3904 lowercase hex) this build anchors
+/// the v2 release signature's PQ half against (MANIFEST.md §12.5/§12.6).
+///
+/// **Empty until the release PQ key ceremony** (§12.7: the v2 flip is
+/// coordinated with the re-pin ceremony — a human step, §9; never through
+/// chat). While it is empty every v2 document is refused — an ML-DSA half
+/// verified under the envelope's own key is attacker-chosen, not verified —
+/// and v1 documents still verify, so the channel keeps serving v1 clients.
+/// Later generations arrive as verified `key_rotation` manifests that name
+/// **both** halves (`new_release_key` + `new_release_pqc_key`, §12.4) and
+/// live in the trust store beside the adopted Ed25519 key.
+pub const PINNED_RELEASE_PQC_KEY_HEX: &str = "";
+
 /// The core digest (64 lowercase hex, `core_digest(signed_string(roster))`)
 /// of the FIRST approver roster, pinned beside the key.
 ///
@@ -153,6 +166,23 @@ fn is_pinned_key(hex: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The release ML-DSA-65 key the client anchors v2 release signatures
+/// against: the adopted one, else the binary pin (§12.6 — mirrored from
+/// [`release_key_now`]). `None` while the pin is empty (no release PQ key
+/// ceremony yet): v2 documents then refuse, and v1 documents verify as
+/// before.
+pub fn release_pqc_key_now(trust: &TrustStore, pin: &str) -> Option<String> {
+    if let Some(adopted) = trust
+        .release_pqc_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        return Some(adopted.to_string());
+    }
+    Some(pin.trim().to_string()).filter(|k| verify::is_pqc_key(k))
+}
+
 // ---------------------------------------------------------------------------
 // Results
 // ---------------------------------------------------------------------------
@@ -214,12 +244,14 @@ fn report(installed: &Version, outcome: Outcome, notice: Option<NoticeOut>) -> C
 // ---------------------------------------------------------------------------
 
 /// Run one full check against `base_url`. The client trusts the adopted
-/// release key in its store, else `pin` (the binary's); with no roster held
-/// it can adopt only `anchor` (the binary's). `on_notice` receives every
-/// notice the check produces; the caller decides how to surface it (the
-/// app emits a Tauri event).
+/// release key in its store, else `pin` (the binary's); the release
+/// ML-DSA-65 key it anchors v2 documents against is the adopted PQ key, else
+/// `pqc_pin` (empty = no release PQ key ceremony yet: v2 documents refuse);
+/// with no roster held it can adopt only `anchor` (the binary's).
+/// `on_notice` receives every notice the check produces; the caller decides
+/// how to surface it (the app emits a Tauri event).
 ///
-/// Either pin missing → [`Outcome::NotConfigured`], nothing fetched. A
+/// Either key pin missing → [`Outcome::NotConfigured`], nothing fetched. A
 /// baselined client whose trust store is gone → [`Outcome::Refused`] with
 /// [`store::TrustLost`]'s reason, nothing fetched; the ONE write such a
 /// loss makes is the trust-lost notice placeholder (U8) — a roster-less
@@ -228,6 +260,7 @@ pub async fn run_check(
     data_dir: &Path,
     base_url: &str,
     pin: &str,
+    pqc_pin: &str,
     anchor: Option<&RosterAnchor>,
     fetcher: &dyn Fetcher,
     on_notice: &mut (dyn FnMut(&NoticeOut) + Send),
@@ -279,6 +312,10 @@ pub async fn run_check(
             return report(&installed, Outcome::NotConfigured, None);
         }
     };
+    // The release ML-DSA key v2 documents are anchored against (§12.6): the
+    // adopted one, else the binary pin — `None` (empty pin, no ceremony
+    // yet) refuses v2 documents inside the verifier and leaves v1 working.
+    let mut current_pqc_key = release_pqc_key_now(&trust, pqc_pin);
     trust.last_check_ms = Some(store::now_ms());
     // UPD-RT U6: nothing older than the floor verifies — the newest of the
     // content in place, this wrapper's built-in version, and the high-water
@@ -337,6 +374,7 @@ pub async fn run_check(
     if let (Some(latest), Some(anchor)) = (behind.as_ref(), anchor) {
         let walk = loader::ChainWalk::new(
             current_key.clone(),
+            current_pqc_key.clone(),
             store::held_roster(data_dir, &trust),
             Some(anchor.clone()),
             baseline,
@@ -417,12 +455,15 @@ pub async fn run_check(
             );
         }
     };
+    // …and so may the release PQ key the walk adopted hop by hop.
+    current_pqc_key = release_pqc_key_now(&trust, pqc_pin);
 
     // 2. Verify, then 3–5 on the result.
     match verify_documents(
         &manifest_bytes,
         &roster_bytes,
         &current_key,
+        current_pqc_key.as_deref(),
         data_dir,
         &trust,
         anchor,
@@ -1221,10 +1262,12 @@ async fn act_on_content(
 /// holds (the pinned anchor standing in for a roster it has yet to adopt).
 /// `baseline` carries the installed version and the no-downgrade floor
 /// (UPD-RT U6).
+#[allow(clippy::too_many_arguments)] // the anchored PQ key rides beside the Ed25519 one
 fn verify_documents(
     manifest_bytes: &[u8],
     roster_bytes: &[u8],
     current_key: &str,
+    expected_pqc_key: Option<&str>,
     data_dir: &Path,
     trust: &TrustStore,
     anchor: Option<&RosterAnchor>,
@@ -1237,6 +1280,7 @@ fn verify_documents(
         &manifest,
         &roster,
         current_key,
+        expected_pqc_key,
         held.as_ref(),
         anchor,
         baseline,
@@ -1251,6 +1295,11 @@ fn commit_trust(trust: &mut TrustStore, manifest: &Manifest) {
     trust.raise_high_water(&manifest.version);
     if let Some(new_key) = &manifest.new_release_key {
         trust.release_key = Some(new_key.clone());
+    }
+    // The PQ half is adopted with its Ed25519 pair (§12.6): a v2 rotation
+    // names both (§12.4), so a generation never lands without its PQ key.
+    if let Some(new_pqc_key) = &manifest.new_release_pqc_key {
+        trust.release_pqc_key = Some(new_pqc_key.clone());
     }
     trust.roster = Some(manifest.roster.document.clone());
 }
@@ -1511,6 +1560,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<CheckReport, String> {
         &data_dir,
         &update_base_url(),
         PINNED_RELEASE_KEY_HEX,
+        PINNED_RELEASE_PQC_KEY_HEX,
         pinned_roster_anchor().as_ref(),
         &fetcher,
         &mut |notice: &NoticeOut| {

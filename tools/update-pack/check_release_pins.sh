@@ -14,6 +14,12 @@
 #                             chunk-contract key (PUBLIC_KEY_HEX_DEFAULT in
 #                             settings.rs — one key must never satisfy both
 #                             signature roles)
+#   PINNED_RELEASE_PQC_KEY_HEX
+#                             3904 lowercase hex: not empty, not one of the
+#                             TEST fixture keys. The release ML-DSA-65 key
+#                             the v2 release signature's PQ half is anchored
+#                             against (MANIFEST.md §12.5/§12.6); without it
+#                             every v2 document refuses on every install.
 #   PINNED_ROSTER_DIGEST_HEX  64 lowercase hex
 #   PINNED_ROSTER_SEQ         a decimal integer >= 1
 #
@@ -73,6 +79,23 @@ if printf '%s' "$CONTRACT" | grep -Eq '^[0-9a-fA-F]{64}$' && [ "${CONTRACT,,}" =
     fail "PINNED_RELEASE_KEY_HEX equals the chunk-contract key PUBLIC_KEY_HEX_DEFAULT — one key must never satisfy both signature roles; the release key is its own key (MANIFEST.md §9)"
 fi
 
+# --- the release ML-DSA key (v2 hybrid, §12) ---------------------------------
+declare_once "$MOD" PINNED_RELEASE_PQC_KEY_HEX
+PQC="$(const_str "$MOD" PINNED_RELEASE_PQC_KEY_HEX)"
+if [ -z "$PQC" ]; then
+    fail "PINNED_RELEASE_PQC_KEY_HEX is empty — every v2 document would refuse on every install of this build (MANIFEST.md §12.5/§12.6: the release ML-DSA half must be anchored); run the release PQ key ceremony (§12.7, §9) and pin the release ML-DSA key before releasing"
+fi
+if ! printf '%s' "$PQC" | grep -Eq '^[0-9a-f]{3904}$'; then
+    fail "PINNED_RELEASE_PQC_KEY_HEX must be 3904 lowercase hex (an ML-DSA-65 public key), got a string of length ${#PQC}"
+fi
+# The fixture ML-DSA keys live inside the signed v2 documents (envelope
+# pqc_key members), not in keys.json (which holds only the 64-hex Ed25519
+# fixtures) — so a PQ pin is checked against every fixture document.
+FIXTURES="$(dirname "$FIXTURE_KEYS")"
+if grep -rFq "\"$PQC\"" "$FIXTURES"/*.json; then
+    fail "PINNED_RELEASE_PQC_KEY_HEX is a TEST fixture key (under $FIXTURES) — a release must never trust the test keys"
+fi
+
 # --- the roster anchor ------------------------------------------------------
 declare_once "$MOD" PINNED_ROSTER_DIGEST_HEX
 DIGEST="$(const_str "$MOD" PINNED_ROSTER_DIGEST_HEX)"
@@ -94,4 +117,4 @@ if [ "$SEQ" -eq 0 ]; then
     fail "PINNED_ROSTER_SEQ must be >= 1 (roster v1 is seq 1), got 0"
 fi
 
-echo "update-channel pins: release key $KEY; roster digest $DIGEST at seq $SEQ — real values (whether they are the right ones is the release checklist's question)"
+echo "update-channel pins: release key $KEY; release ML-DSA key ${PQC:0:16}…; roster digest $DIGEST at seq $SEQ — real values (whether they are the right ones is the release checklist's question)"

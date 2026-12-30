@@ -957,7 +957,7 @@ fn is_hex128(s: &str) -> bool {
 }
 
 /// ML-DSA-65 (FIPS 204) key/signature shapes for v2.
-fn is_pqc_key(s: &str) -> bool {
+pub(crate) fn is_pqc_key(s: &str) -> bool {
     is_hex(s, PQC_KEY_HEX_LEN)
 }
 
@@ -1268,6 +1268,12 @@ fn roster_members(document: &Value) -> (u64, Vec<Approver>) {
 ///   verified rotation named `new_key`, by that key: the issuer re-signs the
 ///   roster under the new key as the rotation is published (§8.1 step 5), so
 ///   the client must accept it in the same update that adopts the key.
+///   Likewise the release ML-DSA half (v2): its envelope `pqc_key` must be
+///   `expected_pqc_key` — or `new_pqc_key`, the key the same rotation names
+///   (§12.5/§12.6: the release PQ key is anchored like the Ed25519 one, and
+///   the rotation window is the one place the next generation's key may
+///   appear). `expected_pqc_key` of `None` refuses every v2 roster: an
+///   unanchored ML-DSA half is attacker-chosen, not verified.
 /// * The held release key must not appear among the approvers. (A rotation
 ///   that names an approver key is refused by the manifest step, so the
 ///   two roles can never merge from either direction.)
@@ -1291,6 +1297,8 @@ pub fn verify_roster(
     document: &Value,
     current_key: &str,
     new_key: Option<&str>,
+    expected_pqc_key: Option<&str>,
+    new_pqc_key: Option<&str>,
     held: Option<&Roster>,
     anchor: Option<&RosterAnchor>,
 ) -> Result<Roster, Refusal> {
@@ -1318,17 +1326,39 @@ pub fn verify_roster(
             "roster release signature INVALID",
         ));
     }
-    if is_v2_schema(document["schema"].as_str().unwrap_or_default())
-        && !verify_pqc_signature(
-            release["pqc_key"].as_str().unwrap_or_default(),
+    if is_v2_schema(document["schema"].as_str().unwrap_or_default()) {
+        let pqc_key = release["pqc_key"].as_str().unwrap_or_default();
+        // §12.5/§12.6: the release ML-DSA key is anchored, not self-asserted.
+        // The `pqc_key` lives in the unsigned envelope, so nothing signed
+        // vouches for it — the client's pin (or the rotation it verified)
+        // must. Without an anchor there is no verification of this half at
+        // all, so a v2 roster refuses.
+        let anchored = match expected_pqc_key {
+            Some(expected) => pqc_key == expected || new_pqc_key == Some(pqc_key),
+            None => false,
+        };
+        if !anchored {
+            return Err(Refusal::new(
+                Step::Roster,
+                match expected_pqc_key {
+                    Some(_) => format!(
+                        "roster release ML-DSA key {}… is not the anchored release ML-DSA key",
+                        pqc_key.get(..16).unwrap_or_default()
+                    ),
+                    None => "no release ML-DSA key is pinned in this build — a v2 roster cannot verify unanchored".to_string(),
+                },
+            ));
+        }
+        if !verify_pqc_signature(
+            pqc_key,
             payload.as_bytes(),
             release["pqc_signature"].as_str().unwrap_or_default(),
-        )
-    {
-        return Err(Refusal::new(
-            Step::Roster,
-            "roster ML-DSA release signature INVALID",
-        ));
+        ) {
+            return Err(Refusal::new(
+                Step::Roster,
+                "roster ML-DSA release signature INVALID",
+            ));
+        }
     }
 
     let (seq, approvers) = roster_members(document);
@@ -1555,6 +1585,10 @@ pub struct Manifest {
     pub app: Option<AppRelease>,
     /// `key_rotation.new_release_key` when present (rotation ⇒ `security`).
     pub new_release_key: Option<String>,
+    /// `key_rotation.new_release_pqc_key` when present (v2 rotations name
+    /// both halves, §12.4): the next generation's release ML-DSA-65 key,
+    /// adopted into the trust store with `new_release_key` (§12.6).
+    pub new_release_pqc_key: Option<String>,
     pub core_digest: String,
     /// The roster the approver signatures were counted against.
     pub roster: Roster,
@@ -1620,13 +1654,17 @@ impl Baseline {
 /// MANIFEST.md §6 — the normative algorithm, with the wrapper's policy steps
 /// (`version` ordering, known categories) in their places.
 ///
-/// `current_key` is the release key the client holds now; `held` the roster
+/// `current_key` is the release key the client holds now; `expected_pqc_key`
+/// the release ML-DSA-65 key it anchors (the adopted one, else the binary
+/// pin; `None` refuses every v2 document — §12.5/§12.6); `held` the roster
 /// it trusts (if any); `anchor` the roster this build pins, consulted only
 /// when nothing is held; `baseline` what `version` is compared against.
+#[allow(clippy::too_many_arguments)] // the anchored PQ key rides beside the Ed25519 one
 pub fn verify_manifest(
     document: &Value,
     roster_document: &Value,
     current_key: &str,
+    expected_pqc_key: Option<&str>,
     held: Option<&Roster>,
     anchor: Option<&RosterAnchor>,
     baseline: Baseline,
@@ -1639,6 +1677,12 @@ pub fn verify_manifest(
     let payload = signed_string(document)?;
 
     let new_release_key = document["key_rotation"]["new_release_key"]
+        .as_str()
+        .map(str::to_string);
+    // v2 rotations name both halves (§12.4 — structure enforces the pair);
+    // the new PQ key rides the signed core, so the quorum vouches for it
+    // before it is ever adopted (§12.6).
+    let new_release_pqc_key = document["key_rotation"]["new_release_pqc_key"]
         .as_str()
         .map(str::to_string);
 
@@ -1679,17 +1723,35 @@ pub fn verify_manifest(
             "release signature INVALID",
         ));
     }
-    if is_v2_schema(document["schema"].as_str().unwrap_or_default())
-        && !verify_pqc_signature(
-            release["pqc_key"].as_str().unwrap_or_default(),
+    if is_v2_schema(document["schema"].as_str().unwrap_or_default()) {
+        let pqc_key = release["pqc_key"].as_str().unwrap_or_default();
+        // §12.5/§12.6: the release ML-DSA key is anchored. The manifest's
+        // envelope `pqc_key` is unsigned (the core excludes `signatures`),
+        // so it must be the key the client pins — the rotation's new key
+        // appears in the roster's envelope, never in the retiring
+        // generation's own manifest envelope.
+        if expected_pqc_key != Some(pqc_key) {
+            return Err(Refusal::new(
+                Step::ReleaseSignature,
+                match expected_pqc_key {
+                    Some(_) => format!(
+                        "release ML-DSA key {}… is not the anchored release ML-DSA key",
+                        pqc_key.get(..16).unwrap_or_default()
+                    ),
+                    None => "no release ML-DSA key is pinned in this build — a v2 manifest cannot verify unanchored".to_string(),
+                },
+            ));
+        }
+        if !verify_pqc_signature(
+            pqc_key,
             payload.as_bytes(),
             release["pqc_signature"].as_str().unwrap_or_default(),
-        )
-    {
-        return Err(Refusal::new(
-            Step::ReleaseSignature,
-            "release ML-DSA signature INVALID",
-        ));
+        ) {
+            return Err(Refusal::new(
+                Step::ReleaseSignature,
+                "release ML-DSA signature INVALID",
+            ));
+        }
     }
 
     // Schema-generation consistency (§4: a v2 manifest must pair with a v2
@@ -1708,11 +1770,15 @@ pub fn verify_manifest(
     }
 
     // 6. Roster under the same key (or the key this verified rotation names);
-    //    with nothing held, the pinned anchor only.
+    //    with nothing held, the pinned anchor only. The release PQ half
+    //    anchors the same way: the held key — or, in the rotation window,
+    //    the new key the verified manifest's signed core names (§12.6).
     let roster = verify_roster(
         roster_document,
         current_key,
         new_release_key.as_deref(),
+        expected_pqc_key,
+        new_release_pqc_key.as_deref(),
         held,
         anchor,
     )?;
@@ -1794,6 +1860,7 @@ pub fn verify_manifest(
             None => None,
         },
         new_release_key,
+        new_release_pqc_key,
         core_digest: core_digest(&payload),
         roster,
         valid_approvers,
@@ -1873,10 +1940,12 @@ pub fn action_for(
 ///   leaves the hop holding that roster *and* the new key — a roster that
 ///   no longer verifies under the key it holds would refuse every later
 ///   document and strand the client (§8.1 step 5: re-sign at rotation).
+#[allow(clippy::too_many_arguments)] // the anchored PQ key rides beside the Ed25519 one
 pub fn verify_chain_hop(
     manifest_bytes: &[u8],
     roster_bytes: &[u8],
     current_key: &str,
+    expected_pqc_key: Option<&str>,
     held: Option<&Roster>,
     anchor: Option<&RosterAnchor>,
     baseline: Baseline,
@@ -1888,6 +1957,7 @@ pub fn verify_chain_hop(
         &manifest,
         &roster,
         current_key,
+        expected_pqc_key,
         held,
         anchor,
         baseline,

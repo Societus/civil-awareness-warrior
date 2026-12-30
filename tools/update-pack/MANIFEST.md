@@ -852,7 +852,16 @@ A v2 document verifies iff **all** of:
 
 1. Structure: every v2 member set is exact (§12.4); PQC hex lengths are exact (§12.3).
 2. Ed25519 half verifies under the bound key (as v1, §6).
-3. **ML-DSA-65 half verifies** under the `pqc_key` in the same envelope, over the same signed string.
+3. **ML-DSA-65 half verifies under the anchored release key:** the envelope's `pqc_key` MUST equal
+   the release ML-DSA key the client anchors (its adopted key, else the binary pin
+   `PINNED_RELEASE_PQC_KEY_HEX`, §12.6), and the ML-DSA-65 signature MUST verify under it over the
+   same signed string. For the **roster envelope only**, in the rotation window, the key the same
+   update's `key_rotation.new_release_pqc_key` names is also accepted (§8.1 step 5: the issuer
+   re-signs the roster under the new key as the rotation is published). The **manifest envelope
+   itself never carries the next generation's key** — a manifest is signed by the retiring
+   generation and its envelope must equal the current anchor. The `pqc_key` lives in the unsigned
+   envelope, so it is never self-asserted: a build that pins no release ML-DSA key refuses every
+   v2 document (v1 is unaffected).
 4. **Generation consistency:** a v2 manifest pairs only with a v2 roster, and a v1 manifest only with
    a v1 roster. A v2/v1 mix is refused (the two generations pin different key material).
 5. Everything v1 checks (quorum §7, rotation no-op refusal, allowlist, content hashes) still applies,
@@ -863,11 +872,15 @@ structurally and at verification time. There is no "Ed25519-only v2": the ML-DSA
 
 ### 12.6 Trust binding (what pins what)
 
-- **Release PQC key is not separately pinned.** The client pins the Ed25519 release key (as v1). The
-  release `pqc_key` is bound transitively: the Ed25519 release signature asserts
-  `key == <pinned release key>`, and the ML-DSA half is self-consistent under the `pqc_key` in the
-  same envelope. A rotation to a new release key must carry **both** the new Ed25519 and the new
-  ML-DSA key (§12.4), so the chain never leaves a generation without its PQ half.
+- **The release PQC key is anchored like the Ed25519 one.** The client pins the Ed25519 release key
+  (as v1) **and** the release ML-DSA-65 key (`PINNED_RELEASE_PQC_KEY_HEX`, beside
+  `PINNED_RELEASE_KEY_HEX`). The release `pqc_key` lives in the unsigned envelope —
+  `document_core` strips `signatures`, so no signature vouches for it — and is therefore never
+  self-asserted: every v2 release signature verifies only under the anchored key. A rotation to a
+  new release key must carry **both** the new Ed25519 and the new ML-DSA key (§12.4) inside the
+  signed core, where the release signature and the approver quorum vouch for them; the client
+  adopts the pair into its trust store, so the chain never leaves a generation without its PQ
+  half — and never lets a forger choose one.
 - **Roster approver PQC keys** are bound by the release-signed roster: an approver's `pqc_key` is
   trusted only because the release key signed the roster listing it.
 - **`RosterAnchor` stays a SHA-256 digest** — no algorithm axis. The digest covers the canonical
@@ -880,8 +893,10 @@ structurally and at verification time. There is no "Ed25519-only v2": the ML-DSA
   (a v2 document is accepted iff the hybrid check passes; a v1 document iff the v1 check passes). v1
   fixtures and vectors are unchanged.
 - **Transitional window.** While a v1 roster is still held, a v2 replacement can be co-signed: the
-  Ed25519 half binds the held roster and the ML-DSA half is self-consistent (a v1 roster carries no
-  `pqc_key` to bind). Once the v2 roster is held, `pqc_key` binds strictly.
+  Ed25519 half binds the held roster, and the ML-DSA half verifies under the **anchored** release
+  ML-DSA key (§12.6 — the v2 flip is coordinated with the release PQ key ceremony, so the pin
+  names the key the issuer signs v2 documents with). Once the v2 roster is held, `pqc_key` binds
+  strictly.
 - **Serving.** The tracker serves `?from=<installed>`: clients below `0.2.0` get the v1 documents,
   clients at/above `0.2.0` get v2. The v2 flip is coordinated with the re-pin ceremony (a human step,
   §9); routing alone does not re-pin.
