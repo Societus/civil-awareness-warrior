@@ -641,3 +641,29 @@ async fn lease_poll_query_params_carry_capabilities() {
     assert_eq!(body["slot_id"], 7);
     assert_eq!(body["capabilities"], json!(["state_walk", "search"]));
 }
+
+/// Wire spellings of FailureType must match the coordinator's zod enum
+/// verbatim. The derived snake_case rendered Http4xx as "http4xx" (serde
+/// does not split at the digit) and the Worker rejected the fail report
+/// with 400 invalid_request — the lease was never settled.
+#[test]
+fn failure_type_wire_spellings_match_coordinator_enum() {
+    let pairs = [
+        (FailureType::SourceUnreachable, "source_unreachable"),
+        (FailureType::Http4xx, "http_4xx"),
+        (FailureType::Http5xx, "http_5xx"),
+        (FailureType::BotWalled, "bot_walled"),
+        (FailureType::JsOnly, "js_only"),
+        (FailureType::SchemaDrift, "schema_drift"),
+        (
+            FailureType::ContractUnknownParser,
+            "contract_unknown_parser",
+        ),
+        (FailureType::ClientError, "client_error"),
+        (FailureType::ClientTimeout, "client_timeout"),
+        (FailureType::AbortedByUser, "aborted_by_user"),
+    ];
+    for (ft, wire) in pairs {
+        assert_eq!(serde_json::to_value(ft).unwrap(), json!(wire));
+    }
+}

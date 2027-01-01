@@ -462,7 +462,11 @@ pub struct HeartbeatResponse {
 #[serde(rename_all = "snake_case")]
 pub enum FailureType {
     SourceUnreachable,
+    /// Wire spelling is `http_4xx`: snake_case would yield "http4xx" (serde
+    /// does not split at the digit), which the coordinator enum rejects.
+    #[serde(rename = "http_4xx", alias = "http4xx")]
     Http4xx,
+    #[serde(rename = "http_5xx", alias = "http5xx")]
     Http5xx,
     BotWalled,
     JsOnly,
