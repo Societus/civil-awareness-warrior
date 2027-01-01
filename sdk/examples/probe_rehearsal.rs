@@ -14,14 +14,19 @@
 //! (rotating Chrome fingerprints). No retries, no politeness delay — this
 //! is a measurement tool, not a worker.
 
+#[cfg(all(feature = "impersonation", impersonation_available))]
 use lh_contributor_client::chunk::fetch::{FetchRequest, SourceFetch};
+#[cfg(all(feature = "impersonation", impersonation_available))]
 use sha2::{Digest, Sha256};
+#[cfg(all(feature = "impersonation", impersonation_available))]
 use std::time::Duration;
 
+#[cfg(all(feature = "impersonation", impersonation_available))]
 fn json_escape(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+#[cfg(all(feature = "impersonation", impersonation_available))]
 async fn probe(lane: &SourceFetch, url: &str, plain_ua: &str) -> String {
     let parsed = match url::Url::parse(url) {
         Ok(u) => u,
@@ -81,6 +86,7 @@ async fn probe(lane: &SourceFetch, url: &str, plain_ua: &str) -> String {
     }
 }
 
+#[cfg(all(feature = "impersonation", impersonation_available))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let urls: Vec<String> = std::env::args().skip(1).collect();
@@ -105,4 +111,15 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", probe(&plain, url, &ua).await);
     }
     Ok(())
+}
+
+/// A `--no-default-features` (or aarch64-linux) build has no impersonation
+/// lane, so the two-lane rehearsal is impossible; fail with the reason
+/// instead of a compile error.
+#[cfg(not(all(feature = "impersonation", impersonation_available)))]
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    anyhow::bail!(
+        "probe_rehearsal needs the impersonation lane: build with default features on a target where it is available"
+    );
 }
