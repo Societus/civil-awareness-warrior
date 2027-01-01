@@ -24,7 +24,8 @@ Civil Awareness Warrior is a volunteer-run desktop app (Windows, macOS, Linux) f
 ## Trust & safety
 
 - **Signature verification before execution.** Every lease contract is ed25519-verified against the coordinator's pinned public key; a contract that fails verification is rejected and nothing unsigned runs.
-- **Fetches are pinned to the contract.** Requests go only to the source URLs the contract names, redirects are refused rather than followed (no SSRF or host drift), response bodies are capped at 16 MiB, and per-host request budgets are enforced.
+- **Fetches are pinned to the contract.** Requests go only to hosts named by the chunk's own signed URLs — a URL outside that per-chunk allowlist is refused. Redirects are refused rather than followed, response bodies are capped at 16 MiB, and per-host request budgets are enforced. Every destination must be a public address: private, loopback, link-local and other non-public addresses are refused after DNS resolution (and checked again in the DNS resolver that the HTTP client uses), so a compromised contract cannot reach your LAN.
+- **Browser TLS fingerprint on source fetches (on by default).** Source fetches present a recent Chrome TLS/HTTP-2 fingerprint and Chrome headers so bot-walled public records answer like they would to a browser; a fetch that the browser lane cannot complete falls back to the plain client and the result records which lane answered. It is a transport detail only — no browser profile or account is read, and your home IP is still the address the source sees. Turn it off in Settings → **Browser TLS for source fetches**, or with `--no-impersonation` / `LH_IMPERSONATE=0`.
 - **Binaries and models are digest-pinned, verify-before-use.** The llama.cpp release the app installs is pinned and checked against its sha256; downloaded GGUF models are sha256-verified before use.
 - **Credentials stay small and hashed.** Your credentials file is written `0600`; the coordinator stores only a hash of your access token, never the token itself.
 - **Statically audited.** A two-pass static security audit (coordinator + client) is complete; all findings and their mitigations are implemented.
@@ -130,6 +131,8 @@ npx tauri dev     # dev mode: hot-reloading app window
 ## Privacy
 
 The app fetches only the public records a contract names — zoning codes, governance documents, environmental data. Nothing leaves your machine except the staged results for the chunk you explicitly worked, and those travel only through the coordinator's pipeline. LLM grading defaults to **None**: no text goes to any model unless you configure one, and then the only thing it ever sees is the text of the chunk you're working, graded on your own hardware.
+
+By default, source fetches present a recent Chrome TLS/HTTP-2 fingerprint and Chrome headers, so a bot-walled source answers the request like it would to a browser. That is a transport detail only: the app reads no browser profile and uses no account, and your home IP is still the address the source sees. Turn it off in Settings → **Browser TLS for source fetches** (or with `--no-impersonation` / `LH_IMPERSONATE=0`) to send the plain `lh-contributor` client identity instead.
 
 ---
 

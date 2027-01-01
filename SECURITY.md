@@ -34,7 +34,7 @@ What to expect:
 This codebase ships with a standing security posture rather than a promise to think about security later:
 
 - Chunk contracts are **ed25519 signature-verified before any execution** — nothing unsigned runs.
-- Fetch plans are pinned to contract-allowlisted hosts with size caps and redirects disabled.
+- Fetch plans are pinned to the chunk's allowlisted hosts — the host set the signed contract's own URLs name — with size caps and redirects disabled. Private, loopback, link-local and other non-public destinations are refused after DNS resolution, and the source clients' DNS resolver enforces the same check at connect time.
 - Downloaded binaries and models are **digest-pinned and verified before use**.
 - Credentials are stored `0600`; coordinator tokens are hashed at rest.
 - The coordinator and client have both been through a **two-pass static security audit** (hermes-security/method-1), and every finding from those audits is remediated in the shipping code.

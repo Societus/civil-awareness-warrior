@@ -692,9 +692,11 @@
 			</div>
 			<p class="fine" id="dlg-impersonate-desc">
 				Probes and page fetches present a real browser TLS/HTTP2 fingerprint (rotating recent
-				Chrome profiles) so bot-walled public records answer like they would to a browser. Any
-				fetch the browser lane cannot complete falls back to the plain client and the result
-				records which lane answered. Off sends every request with the plain client.
+				Chrome profiles) so bot-walled public records answer like they would to a browser.
+				On by default. It is a transport detail only — no browser profile is read, and your
+				home IP is still the address the source sees. Any fetch the browser lane cannot
+				complete falls back to the plain client and the result records which lane answered.
+				Off sends every request with the plain client.
 			</p>
 		</section>
 
