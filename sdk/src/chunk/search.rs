@@ -137,6 +137,10 @@ pub(crate) async fn execute(
                 format!("bad query url {url:?}: {e}"),
             )
         })?;
+        // Outbound guard: the `custom` endpoint is contract-named (must be on
+        // the chunk allowlist); the Brave endpoint is a code constant, so it
+        // skips the allowlist but still passes the public-destination check.
+        ctx.check_source_url_with(&parsed, qp.backend == "custom")?;
         let mut req = ctx.http.get(parsed);
         for (k, v) in &headers {
             req = req.header(k, v);

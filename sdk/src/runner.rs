@@ -239,6 +239,12 @@ impl Runner {
             // so a compromised source cannot redirect the client off-host
             // (SSRF / host-drift). Operators must use final URLs in contracts.
             .redirect(Policy::none())
+            // Destination guard: resolve only public addresses. The resolver
+            // runs inside the connector, so the address the socket dials is
+            // the checked one (no DNS-rebinding gap). No proxy: a proxy would
+            // resolve the target on another host and bypass the guard.
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(crate::netguard::PublicResolver))
             .build()
             .context("source http client")?;
         // Source fetch lane: browser-TLS impersonation (default ON) with the
@@ -314,10 +320,9 @@ impl Runner {
                 }
                 None => {
                     tokio::spawn(async move {
-                        if tokio::signal::ctrl_c().await.is_ok() {
-                            tracing::warn!("shutdown signal received; finishing in-flight work");
-                            let _ = shutdown_tx.send(true);
-                        }
+                        wait_for_shutdown_signal().await;
+                        tracing::warn!("shutdown signal received; finishing in-flight work");
+                        let _ = shutdown_tx.send(true);
                     });
                 }
             }
@@ -383,6 +388,37 @@ async fn sleep_or_shutdown(d: Duration, shutdown_rx: &mut watch::Receiver<bool>)
     tokio::select! {
         _ = tokio::time::sleep(d) => false,
         _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+    }
+}
+
+/// Resolve when the CLI's stop signal arrives: Ctrl-C (SIGINT), and on Unix
+/// also SIGTERM — what `docker stop`, `systemctl stop` and `kill` send. A
+/// SIGTERM with no handler terminates the process outright, leaving the
+/// in-flight lease to time out; handling it lets the slots finish and
+/// release cleanly.
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "cannot install SIGTERM handler; only Ctrl-C stops the worker"
+                );
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -602,6 +638,10 @@ async fn lease_round(
         lease_lost: lost_rx,
         dry_run: state.dry_run,
         content_dir: state.content_dir.clone(),
+        // Outbound guard: the chunk's own signed URLs are the whole
+        // allowlist; every destination must be a public address.
+        host_allowlist: crate::netguard::HostAllowlist::from_contract(&lease.contract),
+        deny_private_targets: true,
     };
 
     let executed = execute(&exec_ctx, &lease.contract).await;

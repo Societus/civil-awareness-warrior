@@ -245,6 +245,11 @@ impl SourceFetch {
             // redirect the client off-host (SSRF / host-drift posture is
             // unchanged by the impersonation lane).
             .redirect(wreq::redirect::Policy::none())
+            // Same SSRF guard as the plain lane: no proxy (a proxy would
+            // resolve the target on another host) and a resolver that drops
+            // every non-public address at connect time.
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(crate::netguard::PublicResolver))
             .emulation(wreq_util::Profile::Chrome139) // builder default; overridden per request
             .build()
             .map_err(|e| format!("wreq client build failed: {e}"))?;

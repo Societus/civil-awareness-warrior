@@ -450,6 +450,8 @@ mod tests {
             lease_lost: lost_rx,
             dry_run: true,
             content_dir,
+            host_allowlist: crate::netguard::HostAllowlist::from_hosts(["127.0.0.1"]),
+            deny_private_targets: false,
         }
     }
 

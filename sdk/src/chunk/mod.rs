@@ -20,6 +20,7 @@ use crate::api::{
 };
 use crate::error::ChunkFailure;
 use crate::llm::LlmLane;
+use crate::netguard::HostAllowlist;
 use crate::rate::RateLimiter;
 use crate::staging::BlobStager;
 use std::sync::Arc;
@@ -76,12 +77,55 @@ pub struct ExecContext {
     /// (`<content_dir>/rules/<id>/template.json`). `None` (CLI default)
     /// keeps behavior byte-identical to the pre-content SDK.
     pub content_dir: Option<std::path::PathBuf>,
+    /// Per-chunk host allowlist: every source fetch URL must be on it. The
+    /// runner fills it from the signed contract's own URLs; an empty list
+    /// allows nothing.
+    pub host_allowlist: HostAllowlist,
+    /// Refuse non-public source destinations (private, loopback, link-local,
+    /// CGNAT, multicast, reserved). Production always sets this true;
+    /// loopback-wiremock tests set it false because their mock server lives
+    /// on 127.0.0.1.
+    pub deny_private_targets: bool,
 }
 
 impl ExecContext {
     /// Non-blocking lease-liveness check for use between work units.
     pub fn lease_is_lost(&self) -> bool {
         *self.lease_lost.borrow()
+    }
+
+    /// Outbound guard for every source fetch URL: the host must be on the
+    /// chunk's allowlist and the destination must pass the public-target
+    /// check. Returns a terminal `client_error` chunk failure on refusal.
+    pub(crate) fn check_source_url(&self, url: &url::Url) -> Result<(), ChunkFailure> {
+        self.check_source_url_with(url, true)
+    }
+
+    /// Like [`Self::check_source_url`], but `enforce_allowlist = false`
+    /// skips the host check for a code-fixed backend URL (the search
+    /// executor's Brave endpoint, which is not contract-supplied). The
+    /// destination guard still applies.
+    pub(crate) fn check_source_url_with(
+        &self,
+        url: &url::Url,
+        enforce_allowlist: bool,
+    ) -> Result<(), ChunkFailure> {
+        if enforce_allowlist && !self.host_allowlist.allows_url(url) {
+            return Err(ChunkFailure::new(
+                FailureType::ClientError,
+                format!(
+                    "refusing outbound fetch to host {:?}: not on the chunk contract's allowlist ({})",
+                    url.host_str().unwrap_or(""),
+                    self.host_allowlist
+                ),
+            ));
+        }
+        crate::netguard::check_url_destination(url, self.deny_private_targets).map_err(|reason| {
+            ChunkFailure::new(
+                FailureType::ClientError,
+                format!("refusing outbound fetch to {url}: {reason}"),
+            )
+        })
     }
 }
 
@@ -223,6 +267,7 @@ pub(crate) async fn fetch_page(
     let parsed_url = url::Url::parse(url).map_err(|e| {
         ChunkFailure::new(FailureType::SchemaDrift, format!("bad url {url:?}: {e}"))
     })?;
+    ctx.check_source_url(&parsed_url)?;
 
     let fetched = ctx
         .source_fetch
@@ -351,6 +396,10 @@ mod tests {
             lease_lost: lost_rx,
             dry_run: true,
             content_dir: None,
+            // Wiremock binds 127.0.0.1; the allowlist carries its host and
+            // the private-address check is opt-out here only.
+            host_allowlist: crate::netguard::HostAllowlist::from_hosts(["127.0.0.1"]),
+            deny_private_targets: false,
         }
     }
 
@@ -447,6 +496,67 @@ mod tests {
         assert!(
             !err.details.is_empty(),
             "redirect must be refused, not followed"
+        );
+    }
+
+    /// Host allowlist: a URL outside the chunk's signed host set is refused
+    /// before any request goes out.
+    #[tokio::test]
+    async fn fetch_page_refuses_host_outside_allowlist() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(b"ok".to_vec(), "text/plain"))
+            .mount(&server)
+            .await;
+        let mut ctx = test_ctx();
+        ctx.host_allowlist = HostAllowlist::from_hosts(["allowed.example.gov"]);
+        let err = fetch_page(
+            &ctx,
+            reqwest::Method::GET,
+            &format!("{}/page", server.uri()),
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.failure_type, FailureType::ClientError);
+        assert!(
+            err.details
+                .contains("not on the chunk contract's allowlist"),
+            "got: {}",
+            err.details
+        );
+    }
+
+    /// SSRF guard: an allowlisted host that is a private IP literal is still
+    /// refused — before the request reaches the socket.
+    #[tokio::test]
+    async fn fetch_page_refuses_private_ip_literal() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(b"ok".to_vec(), "text/plain"))
+            .mount(&server)
+            .await;
+        let mut ctx = test_ctx();
+        ctx.deny_private_targets = true;
+        let err = fetch_page(
+            &ctx,
+            reqwest::Method::GET,
+            &format!("{}/page", server.uri()),
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.failure_type, FailureType::ClientError);
+        assert!(
+            err.details.contains("not a public destination"),
+            "got: {}",
+            err.details
         );
     }
 }

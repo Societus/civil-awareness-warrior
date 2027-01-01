@@ -64,6 +64,10 @@ fn exec_ctx_with_prefix(
         lease_lost: lost_rx,
         dry_run: true,
         content_dir: None,
+        // Wiremock binds 127.0.0.1; allow its host and opt out of the
+        // private-address refusal for these loopback fixtures only.
+        host_allowlist: lh_contributor_client::netguard::HostAllowlist::from_urls([_server.uri()]),
+        deny_private_targets: false,
     }
 }
 

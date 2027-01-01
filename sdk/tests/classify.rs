@@ -142,6 +142,13 @@ impl Harness {
             lease_lost: lost_rx,
             dry_run: true,
             content_dir: None,
+            // Classify does no source fetches; the fixture hosts cover the
+            // loopback mocks in case a contract ever grows one.
+            host_allowlist: lh_contributor_client::netguard::HostAllowlist::from_urls([
+                self.coordinator.uri(),
+                self.llm.uri(),
+            ]),
+            deny_private_targets: false,
         }
     }
 }
